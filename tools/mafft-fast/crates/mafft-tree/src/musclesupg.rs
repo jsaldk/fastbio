@@ -7,6 +7,7 @@
 /// for efficient cluster removal, and configurable distance update functions.
 
 mod candidates;
+mod v9;
 use candidates::Candidates;
 use mafft_types::fp::fmadd;
 use crate::distance::DistanceMatrix;
@@ -76,13 +77,33 @@ pub fn musclesupg_compact(dist: &DistanceMatrix, method: ClusterMethod) -> Compa
 }
 
 /// Build an O(N)-space [`CompactTree`] while mutating `dist` in-place.
+///
+/// Uses the parallel v9 top-16 shortlist algorithm by default (matching C
+/// `fast-mafft` v10 bit-for-bit). Set `FASTBIO_MAFFT_TOP16=0` or
+/// `FASTBIO_MAFFT_UPG=old` to force the serial uncached fallback for A/B
+/// benchmarking, or `FASTBIO_MAFFT_UPG_CHECK=1` to assert bitwise identity.
 pub fn musclesupg_compact_owned(dist: DistanceMatrix, method: ClusterMethod) -> CompactTree {
-    // Separate specializations keep the default merge loop free of cache work.
-    if matches!(std::env::var("FASTBIO_MAFFT_TOP16").as_deref(), Ok("1")) {
-        build_compact::<true>(dist, method)
-    } else {
-        build_compact::<false>(dist, method)
+    let disable_v9 = matches!(std::env::var("FASTBIO_MAFFT_TOP16").as_deref(), Ok("0"))
+        || matches!(std::env::var("FASTBIO_MAFFT_UPG").as_deref(), Ok("old"));
+    if disable_v9 {
+        return build_compact::<false>(dist, method);
     }
+    if dist.nseq >= 2 && (dist.nseq as u64) * 2 < u32::MAX as u64 {
+        if matches!(std::env::var("FASTBIO_MAFFT_UPG_CHECK").as_deref(), Ok("1")) {
+            let reference = build_compact::<false>(dist.clone(), method);
+            let fast = v9::build_v9(dist, method);
+            assert_eq!(reference.steps.len(), fast.steps.len(), "UPGMA v9 step count mismatch");
+            for (k, (r, f)) in reference.steps.iter().zip(&fast.steps).enumerate() {
+                assert_eq!(r.left_child, f.left_child, "UPGMA v9 left_child mismatch at step {k}");
+                assert_eq!(r.right_child, f.right_child, "UPGMA v9 right_child mismatch at step {k}");
+                assert_eq!(r.left_length.to_bits(), f.left_length.to_bits(), "UPGMA v9 left_len mismatch at step {k}");
+                assert_eq!(r.right_length.to_bits(), f.right_length.to_bits(), "UPGMA v9 right_len mismatch at step {k}");
+            }
+            return fast;
+        }
+        return v9::build_v9(dist, method);
+    }
+    build_compact::<true>(dist, method)
 }
 
 fn build_compact<const CACHE: bool>(mut dist: DistanceMatrix, method: ClusterMethod) -> CompactTree {
@@ -327,15 +348,56 @@ mod tests {
         for method in [ClusterMethod::Minimum, ClusterMethod::Average, ClusterMethod::default()] {
             let plain = build_compact::<false>(dm.clone(), method).to_topology();
             let cached = build_compact::<true>(dm.clone(), method).to_topology();
-            assert_eq!(plain.nseq, cached.nseq);
-            assert_eq!(plain.steps.len(), cached.steps.len());
-            for (p, c) in plain.steps.iter().zip(&cached.steps) {
-                assert_eq!(p.left, c.left);
-                assert_eq!(p.right, c.right);
-                assert_eq!(p.left_length.to_bits(), c.left_length.to_bits());
-                assert_eq!(p.right_length.to_bits(), c.right_length.to_bits());
+            let fast_v9 = v9::build_v9(dm.clone(), method).to_topology();
+            for other in [&cached, &fast_v9] {
+                assert_eq!(plain.nseq, other.nseq);
+                assert_eq!(plain.steps.len(), other.steps.len());
+                for (p, c) in plain.steps.iter().zip(&other.steps) {
+                    assert_eq!(p.left, c.left);
+                    assert_eq!(p.right, c.right);
+                    assert_eq!(p.left_length.to_bits(), c.left_length.to_bits());
+                    assert_eq!(p.right_length.to_bits(), c.right_length.to_bits());
+                }
             }
         }
+    }
+
+    #[test]
+    fn v9_parallel_matches_serial_with_ties_and_nonfinite() {
+        // Test parallel threshold (N=2200 > PARMIN=2048) with heavy ties.
+        let n = 2200usize;
+        let mut dm = DistanceMatrix::new(n);
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for i in 0..n {
+            let row = dm.row_mut(i);
+            for slot in row.iter_mut() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *slot = (state % 23) as f64 / 23.0;
+            }
+        }
+        let plain = build_compact::<false>(dm.clone(), ClusterMethod::default());
+        let fast = v9::build_v9(dm, ClusterMethod::default());
+        assert_eq!(plain.steps.len(), fast.steps.len());
+        for (k, (p, f)) in plain.steps.iter().zip(&fast.steps).enumerate() {
+            assert_eq!(p.left_child, f.left_child, "step {k} left_child");
+            assert_eq!(p.right_child, f.right_child, "step {k} right_child");
+            assert_eq!(p.left_length.to_bits(), f.left_length.to_bits(), "step {k} left_len");
+            assert_eq!(p.right_length.to_bits(), f.right_length.to_bits(), "step {k} right_len");
+        }
+
+        // Also check non-finite and signed-zero distances.
+        let mut nf = DistanceMatrix::new(7);
+        let vals = [f64::NAN, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 0.5];
+        let mut k = 0;
+        for i in 0..7 {
+            for j in (i + 1)..7 {
+                nf.set(i, j, vals[k % vals.len()]);
+                k += 1;
+            }
+        }
+        compare_top16(&nf);
     }
 
     #[test]
