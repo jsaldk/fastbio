@@ -346,6 +346,96 @@ fn unordered_mst_edges_follow_prim_root() {
 }
 
 #[test]
+fn p450_regression_count_non_zeros_includes_gap_sym_for_swap_order() {
+    use famsa_fast::params::{GAP_SYM, NO_AMINOACIDS_AND_GAPS};
+    use famsa_fast::profile::{align_two_profiles, DpScratch, Profile};
+
+    let mut params = Params::default();
+    params.adjust_for_n_seqs(4);
+    let mut scratch = DpScratch::default();
+
+    // p1: width 10, 2 internal gap columns where GAP_SYM (index 30) is nonzero.
+    // nnz in 0..30 = 12, nnz in 0..32 (with GAP_SYM) = 14.
+    let a1 = Profile::from_single_seq(&make_seq("a1", b"CCWWDDCCWW", 0), &params);
+    let a2 = Profile::from_single_seq(&make_seq("a2", b"CCWWCCWW", 1), &params);
+    let (p1, _, _) = align_two_profiles(&a1, &a2, &params, None, None, &mut scratch);
+    assert_eq!(p1.width, 10);
+
+    // p2: width 10, zero gaps (GAP_SYM == 0 everywhere), 3 mismatch columns => nnz = 13.
+    let b1 = Profile::from_single_seq(&make_seq("b1", b"CCWWAAACCW", 2), &params);
+    let b2 = Profile::from_single_seq(&make_seq("b2", b"CCWWDDDCCW", 3), &params);
+    let (p2, _, _) = align_two_profiles(&b1, &b2, &params, None, None, &mut scratch);
+    assert_eq!(p2.width, 10);
+
+    let nnz30_p1: usize = (1..=p1.width)
+        .map(|col| p1.counters[col][..NO_AMINOACIDS_AND_GAPS].iter().filter(|&&v| v != 0).count())
+        .sum();
+    let gap_sym_cols_p1: usize = (1..=p1.width)
+        .filter(|&col| p1.counters[col][GAP_SYM as usize] != 0)
+        .count();
+    assert_eq!(gap_sym_cols_p1, 2);
+    assert_eq!(nnz30_p1, 12);
+    assert_eq!(p1.count_non_zeros(), 14, "count_non_zeros must include GAP_SYM (index 30)");
+    assert_eq!(p2.count_non_zeros(), 13);
+
+    // Stock FAMSA 2.5.2 swaps iff nnz(p1)*w2 >= nnz(p2)*w1:
+    // 14*10 >= 13*10 => swapped == true (whereas buggy 0..30 gave 12*10 < 13*10 => false).
+    let (_merged, _path, swapped) = align_two_profiles(&p1, &p2, &params, None, None, &mut scratch);
+    assert!(swapped, "should_swap_profiles must swap when GAP_SYM makes p1 denser than p2");
+}
+
+#[test]
+fn p450_regression_seqseq_uses_th_ge_tv_and_two_way_gaps() {
+    use famsa_fast::profile::{align_two_profiles, DpScratch, Profile, DIR_D, DIR_H, DIR_V};
+
+    let mut params = Params::default();
+    params.adjust_for_n_seqs(2);
+    let mut scratch = DpScratch::default();
+
+    // Part A: 2-way H/V rule in Stock FAMSA 2.5.2 AlignSeqSeq forbids interior H<->V switches.
+    // On "WWWWXXWWWW" vs "WWWWXXWWWW", AlignProfProf switches V->H inside the XX core
+    // (-32200 vs 2*(-20404) = -40808), producing width 12 (WWWWXX--WWWW / WWWW--XXWWWW),
+    // whereas Stock AlignSeqSeq keeps [DIR_D; 10] of width 10.
+    let wxxw1 = Profile::from_single_seq(&make_seq("wxxw1", b"WWWWXXWWWW", 0), &params);
+    let wxxw2 = Profile::from_single_seq(&make_seq("wxxw2", b"WWWWXXWWWW", 1), &params);
+    let (merged_wxxw, path_wxxw, _) =
+        align_two_profiles(&wxxw1, &wxxw2, &params, None, None, &mut scratch);
+    assert_eq!(merged_wxxw.width, 10, "AlignSeqSeq must not allow interior H<->V switches");
+    assert_eq!(path_wxxw, vec![DIR_D; 10]);
+
+    // Part B: Exact t_H == t_V tie in AlignSeqSeq (PFASUM43: T-T == V-V == 4142).
+    // Shifting T20 together (ends middle block on DIR_H) and shifting V20 together
+    // (ends middle block on DIR_V) have identical optimal DP scores (+5640 over direct).
+    // Stock AlignSeqSeq breaks ties with t_H >= t_V => DIR_H at entry to trailing WWWW
+    // (putting 20 V-gaps first, then 20 D matches on T, then 20 H-gaps before trailing WWWW).
+    let mut raw1 = b"WWWW".to_vec();
+    raw1.extend_from_slice(&[b'T'; 20]);
+    raw1.extend_from_slice(&[b'V'; 20]);
+    raw1.extend_from_slice(b"WWWW");
+    let mut raw2 = b"WWWW".to_vec();
+    raw2.extend_from_slice(&[b'V'; 20]);
+    raw2.extend_from_slice(&[b'T'; 20]);
+    raw2.extend_from_slice(b"WWWW");
+    let p1 = Profile::from_single_seq(&make_seq("tv1", &raw1, 0), &params);
+    let p2 = Profile::from_single_seq(&make_seq("tv2", &raw2, 1), &params);
+    let (merged_tv, path_tv, swapped) =
+        align_two_profiles(&p1, &p2, &params, None, None, &mut scratch);
+    assert!(!swapped);
+    assert_eq!(merged_tv.width, 68);
+    // Path [D4, V20, D20, H20, D4] enters trailing WWWW via DIR_H (t_H >= t_V).
+    let mut expected_path = Vec::with_capacity(68);
+    expected_path.extend_from_slice(&[DIR_D; 4]);
+    expected_path.extend_from_slice(&[DIR_V; 20]);
+    expected_path.extend_from_slice(&[DIR_D; 20]);
+    expected_path.extend_from_slice(&[DIR_H; 20]);
+    expected_path.extend_from_slice(&[DIR_D; 4]);
+    assert_eq!(
+        path_tv, expected_path,
+        "AlignSeqSeq must break t_H == t_V ties in favor of DIR_H (t_H >= t_V)"
+    );
+}
+
+#[test]
 fn cpu_mst_duplicates_and_multithread_match_exact_prim() {
     use famsa_fast::sequence::sort_sequences;
     use famsa_fast::tree::{cpu_boruvka_mst, mst_edges_to_tree};
