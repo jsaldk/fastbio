@@ -101,6 +101,23 @@ extern "C" {
         c2: u32,
         post: *mut f32,
     );
+    pub fn mf_build_post_rows(
+        s: *const MfSparseStore,
+        c1_lo: u32,
+        c1_hi: u32,
+        n1: u32,
+        smi1: *const u32,
+        p2c1: *const u32,
+        p2c1_off: *const u64,
+        pos_lo1: *const u32,
+        pos_hi1: *const u32,
+        n2: u32,
+        smi2: *const u32,
+        p2c2: *const u32,
+        p2c2_off: *const u64,
+        c2: u32,
+        post_strip: *mut f32,
+    );
     pub fn mf_ea_dp_traceback(
         post: *const f32,
         c1: u32,

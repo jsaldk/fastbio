@@ -476,6 +476,60 @@ void MF_SUFFIX(build_post_slice)(const mf_sparse_store_t *s,
     }
 }
 
+void MF_SUFFIX(build_post_rows)(const mf_sparse_store_t *s,
+                                uint32_t c1_lo, uint32_t c1_hi,
+                                uint32_t n1, const uint32_t *smi1, const uint32_t *p2c1, const uint64_t *p2c1_off,
+                                const uint32_t *pos_lo1, const uint32_t *pos_hi1,
+                                uint32_t n2, const uint32_t *smi2, const uint32_t *p2c2, const uint64_t *p2c2_off,
+                                uint32_t C2, float *post_strip) {
+    const uint32_t N = s->nseq;
+    const uint32_t nrows = c1_hi - c1_lo;
+    memset(post_strip, 0, sizeof(float) * (uint64_t)nrows * C2);
+    const int have_csc = (s->trow_off != NULL && s->toffsets != NULL && s->tentries != NULL);
+    for (uint32_t a = 0; a < n1; ++a) {
+        const uint32_t i0 = pos_lo1[a], i1 = pos_hi1[a];
+        if (i0 >= i1) continue;
+        const uint32_t S1 = smi1[a];
+        const uint32_t *pc1 = p2c1 + p2c1_off[a];
+        for (uint32_t b = 0; b < n2; ++b) {
+            const uint32_t S2 = smi2[b];
+            const uint32_t *pc2 = p2c2 + p2c2_off[b];
+            if (S1 < S2) {
+                uint64_t p = mf_pair_index(N, S1, S2);
+                const uint32_t *off = s->offsets + s->row_off[p];
+                const mf_entry_t *ent = s->entries + s->ent_off[p];
+                for (uint32_t i = i0; i < i1; ++i) {
+                    float *prow = post_strip + (uint64_t)(pc1[i] - c1_lo) * C2;
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k)
+                        prow[pc2[ent[k].col]] += ent[k].p;
+                }
+            } else if (have_csc) {
+                uint64_t p = mf_pair_index(N, S2, S1);
+                const uint32_t *off = s->toffsets + s->trow_off[p];
+                const mf_entry_t *ent = s->tentries + s->ent_off[p];
+                for (uint32_t i = i0; i < i1; ++i) {
+                    float *prow = post_strip + (uint64_t)(pc1[i] - c1_lo) * C2;
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k)
+                        prow[pc2[ent[k].col]] += ent[k].p;
+                }
+            } else {
+                uint64_t p = mf_pair_index(N, S2, S1);
+                const uint32_t LX = s->seq_len[S2];
+                const uint32_t *off = s->offsets + s->row_off[p];
+                const mf_entry_t *ent = s->entries + s->ent_off[p];
+                for (uint32_t i = 0; i < LX; ++i) {
+                    const uint32_t col2 = pc2[i];
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k) {
+                        uint32_t col1 = pc1[ent[k].col];
+                        if (col1 >= c1_lo && col1 < c1_hi)
+                            post_strip[(uint64_t)(col1 - c1_lo) * C2 + col2] += ent[k].p;
+                    }
+                }
+            }
+        }
+    }
+}
+
 uint32_t MF_SUFFIX(ea_dp_traceback)(const float *post, uint32_t C1, uint32_t C2,
                                     float *dprows, uint8_t *tb, uint8_t *path, float *score_out) {
     float *oldr = dprows, *newr = dprows + (C2 + 1);
