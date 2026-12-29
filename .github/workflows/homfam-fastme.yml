@@ -87,7 +87,7 @@ jobs:
             if ((run % 2 == 0)); then order=(candidate current stock); fi
             for kind in "${order[@]}"; do
               out="$kind.$run"
-              flags=(-i fixed.phy -pp -m I -T 1 -o "$out.nwk" -I "$out.info")
+              flags=(-i fixed.phy -pp -m I -f 12 -T 1 -o "$out.nwk" -I "$out.info")
               /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
               cat perf
               test -s "$out.nwk"
@@ -97,4 +97,16 @@ jobs:
             cmp "current.$run.nwk" "candidate.$run.nwk" || failed=1
             cmp "stock.$run.nwk" "candidate.$run.nwk" || failed=1
           done
+          if (( failed )); then
+            # Keep raw output differences visible. Diagnose tree construction
+            # separately by handing the same saved matrix to both programs.
+            for kind in stock current candidate; do
+              head -c 160 "$kind.0.nwk"
+              echo
+              "./$kind" -i current.phy -m I -f 12 -T 1 -o "$kind.common" -I "$kind.common.info"
+              head -c 160 "$kind.common"
+              echo
+              sha256sum "$kind.common"
+            done
+          fi
           exit "$failed"
