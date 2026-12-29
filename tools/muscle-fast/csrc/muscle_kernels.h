@@ -69,7 +69,7 @@ uint64_t mf_pair_batch_work_floats(const mf_pair_task_t *tasks, uint32_t count);
 
 /* One consistency iteration for pair (X,Y): writes updated probabilities in
  * the same order as the pair's existing entries (upstream ConsPair +
- * UpdateFromPost). acc scratch: seq_len[X] * seq_len[Y] floats. */
+ * UpdateFromPost). acc scratch: min(16, seq_len[X]) * seq_len[Y] floats. */
 void mf_cons_pair(const mf_sparse_store_t *s, uint32_t X, uint32_t Y,
                   float inv_n, float *out, float *acc);
 

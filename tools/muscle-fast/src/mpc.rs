@@ -15,9 +15,9 @@ use crate::ffi::{
     MfSparseStore,
 };
 use crate::hmm::MfHmm;
-use crate::pool::{effective_threads, parallel_for_chunks};
+use crate::pool::{effective_threads, parallel_for_chunks, parallel_for_chunks_with_init};
 use crate::tree::TreePerm;
-use crate::upgma::build_upgma5_biased;
+use crate::upgma::{build_upgma5_biased, tri_sub};
 
 #[derive(Clone, Debug)]
 pub struct AlignConfig {
@@ -96,8 +96,7 @@ impl SparseMatrices {
         let tent_ptr = tentries.as_mut_ptr() as usize;
         let map_ptr = csr_to_csc.as_mut_ptr() as usize;
 
-        parallel_for_chunks(npairs, 32, threads, |lo, hi| {
-            let mut counts: Vec<u32> = Vec::new();
+        parallel_for_chunks_with_init(npairs, 32, threads, Vec::<u32>::new, |counts, lo, hi| {
             for pidx in lo..hi {
                 let (xi, yi) = pairs[pidx];
                 let lx = self.seq_len[xi as usize] as usize;
@@ -192,10 +191,10 @@ pub fn calc_posteriors_cpu(
     let npairs = (n * (n - 1)) / 2;
     let seq_len: Vec<u32> = unique.iter().map(|s| s.seq.len() as u32).collect();
 
-    // Per-pair results: (offsets, entries, ea)
+    // Per-pair results: (offsets, entries, lower-triangle ea)
     let mut pair_offsets: Vec<Vec<u32>> = vec![Vec::new(); npairs];
     let mut pair_entries: Vec<Vec<MfEntry>> = vec![Vec::new(); npairs];
-    let mut ea_mat = vec![0.0f32; n * n];
+    let mut ea_tri = vec![0.0f32; npairs];
 
     // Group pairs by row i (same X), sorting partners j > i by descending LY
     // so SIMD lanes in each batch have nearly identical lengths (minimal padding).
@@ -211,7 +210,7 @@ pub fn calc_posteriors_cpu(
 
     let po_ptr = pair_offsets.as_mut_ptr() as usize;
     let pe_ptr = pair_entries.as_mut_ptr() as usize;
-    let ea_ptr = ea_mat.as_mut_ptr() as usize;
+    let ea_ptr = ea_tri.as_mut_ptr() as usize;
 
     let nt = effective_threads(threads).min(row_groups.len().max(1));
     let next_grp = AtomicUsize::new(0);
@@ -306,8 +305,7 @@ pub fn calc_posteriors_cpu(
                         unsafe {
                             *(po_ptr as *mut Vec<u32>).add(pidx) = off_v;
                             *(pe_ptr as *mut Vec<MfEntry>).add(pidx) = ent_v;
-                            *(ea_ptr as *mut f32).add(i * n + j) = tasks[k].ea;
-                            *(ea_ptr as *mut f32).add(j * n + i) = tasks[k].ea;
+                            *(ea_ptr as *mut f32).add(tri_sub(j, i)) = tasks[k].ea;
                         }
                     }
                 }
@@ -352,7 +350,7 @@ pub fn calc_posteriors_cpu(
         csr_to_csc: Vec::new(),
     };
     sm.build_transposes(threads);
-    (ea_mat, sm)
+    (ea_tri, sm)
 }
 
 /// Run `iters` iterations of ProbCons sparse consistency on CPU.
@@ -380,17 +378,14 @@ pub fn run_consistency_cpu(sm: &mut SparseMatrices, iters: u32, threads: usize) 
         let lengths = &sm.seq_len;
         let store_ptr = &store as *const MfSparseStore as usize;
 
-        parallel_for_chunks(npairs, 8, threads, |lo, hi| {
-            // The C kernel clears exactly LX * LY cells before reading.
-            // A single long outlier should not inflate every worker's scratch.
-            let cells = pairs_ref[lo..hi].iter()
-                .map(|&(x, y)| lengths[x as usize] as usize * lengths[y as usize] as usize)
-                .max()
-                .unwrap_or(0);
-            let mut acc = vec![0.0f32; cells.max(64)];
+        parallel_for_chunks_with_init(npairs, 8, threads, Vec::<f32>::new, |acc, lo, hi| {
             let st = unsafe { &*(store_ptr as *const MfSparseStore) };
             for pidx in lo..hi {
                 let (x, y) = pairs_ref[pidx];
+                let need = (lengths[x as usize].min(16) as usize * lengths[y as usize] as usize).max(64);
+                if acc.len() < need {
+                    acc.resize(need, 0.0);
+                }
                 let eo = ent_off_ref[pidx] as usize;
                 unsafe {
                     let dst = (out_ptr as *mut f32).add(eo);
@@ -697,9 +692,9 @@ pub fn run_mpc_align(
         label_to_idx.insert(l.clone(), i as u32);
     }
 
-    // 1. Pairwise posteriors + EA matrix
+    // 1. Pairwise posteriors + EA lower triangle
     let t0 = Instant::now();
-    let (ea_mat, mut sm) = if let Some(gpu) = cuda {
+    let (ea_tri, mut sm) = if let Some(gpu) = cuda {
         let mut seqs_flat: Vec<u8> = Vec::new();
         let mut seq_off: Vec<u64> = Vec::with_capacity(n);
         let mut seq_len: Vec<u32> = Vec::with_capacity(n);
@@ -708,8 +703,14 @@ pub fn run_mpc_align(
             seq_len.push(s.seq.len() as u32);
             seqs_flat.extend_from_slice(&s.seq);
         }
-        let (ea, row_off, ent_off, offsets, entries) =
+        let (ea_mat, row_off, ent_off, offsets, entries) =
             gpu.calc_posteriors(hmm, &seqs_flat, &seq_off, &seq_len)?;
+        let mut ea_tri = Vec::with_capacity((n * (n - 1)) / 2);
+        for i in 1..n {
+            for j in 0..i {
+                ea_tri.push(ea_mat[i * n + j]);
+            }
+        }
         let sm = SparseMatrices {
             nseq: n,
             seq_len,
@@ -722,7 +723,7 @@ pub fn run_mpc_align(
             tentries: Vec::new(),
             csr_to_csc: Vec::new(),
         };
-        (ea, sm)
+        (ea_tri, sm)
     } else {
         calc_posteriors_cpu(hmm, &unique, cfg.threads)
     };
@@ -730,8 +731,7 @@ pub fn run_mpc_align(
 
     // 2. Guide tree (UPGMA5 biased + permutation)
     let t0 = Instant::now();
-    let mut guide_tree = build_upgma5_biased(&labels, &ea_mat);
-    drop(ea_mat);
+    let mut guide_tree = build_upgma5_biased(&labels, ea_tri);
     guide_tree.perm(cfg.tree_perm);
     let (join1, join2) = guide_tree.join_order(&label_to_idx);
     timings.tree_s = t0.elapsed().as_secs_f64();
