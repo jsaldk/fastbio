@@ -5,6 +5,7 @@
 
 use crate::hhmath::*;
 use crate::hmm::*;
+use crate::simd::{self, Level};
 use crate::tree::{TNode, Tree};
 use std::cell::RefCell;
 
@@ -79,17 +80,18 @@ struct Path {
     j2: usize,
 }
 
-/// Compute a row of ProbFwd values for query column qi against all template columns 1..=tl,
-/// using the transposed template profile tpt[a*(tl+1)+j]; out[j] for j in 1..=tl.
-#[inline]
-fn pf_row(qi: &[f32; 20], tpt: &[f32], w: usize, out: &mut [f32]) {
-    crate::simd::pf_row(qi, tpt, w, out);
-}
-
 /// Per-thread reusable scratch buffers for `mac_align`.
 #[derive(Default)]
 struct AlignWork {
     tpt: Vec<f32>,
+    t_m2m: Vec<f64>,
+    t_m2d: Vec<f64>,
+    t_m2i: Vec<f64>,
+    t_i2m: Vec<f64>,
+    t_i2i: Vec<f64>,
+    t_d2m: Vec<f64>,
+    t_d2d: Vec<f64>,
+    pmatch: Vec<f64>,
     pfm: Vec<f32>,
     fmm: Vec<f64>,
     gd_p: Vec<f64>,
@@ -134,6 +136,14 @@ impl AlignWork {
         }
         let w1 = w + 1;
         for v in [
+            &mut self.t_m2m,
+            &mut self.t_m2d,
+            &mut self.t_m2i,
+            &mut self.t_i2m,
+            &mut self.t_i2i,
+            &mut self.t_d2m,
+            &mut self.t_d2d,
+            &mut self.pmatch,
             &mut self.gd_p,
             &mut self.gd_c,
             &mut self.im_p,
@@ -160,8 +170,459 @@ impl AlignWork {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fwd_row_avx2(
+    j0: usize,
+    jmax: usize,
+    fprev: &[f64],
+    gd_p: &[f64],
+    im_p: &[f64],
+    dg_p: &[f64],
+    mi_p: &[f64],
+    pfr: &[f32],
+    t_m2m: &[f64],
+    t_d2m: &[f64],
+    t_i2m: &[f64],
+    t_m2i: &[f64],
+    t_i2i: &[f64],
+    q_m2m: f64,
+    q_i2m: f64,
+    q_d2m: f64,
+    q_m2d: f64,
+    q_d2d: f64,
+    cshift: f64,
+    si: f64,
+    fcur: &mut [f64],
+    dg_c: &mut [f64],
+    mi_c: &mut [f64],
+) -> f64 {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm256_set1_pd(q_m2m);
+    let v_qi2m = _mm256_set1_pd(q_i2m);
+    let v_qd2m = _mm256_set1_pd(q_d2m);
+    let v_qm2d = _mm256_set1_pd(q_m2d);
+    let v_qd2d = _mm256_set1_pd(q_d2d);
+    let v_cshift = _mm256_set1_pd(cshift);
+    let v_si = _mm256_set1_pd(si);
+    let mut v_pmax = _mm256_setzero_pd();
+    let end = jmax + 1;
+    let mut j = j0;
+    while j + 4 <= end {
+        let jm1 = j - 1;
+        let vt_m2m = _mm256_loadu_pd(t_m2m.as_ptr().add(jm1));
+        let vt_d2m = _mm256_loadu_pd(t_d2m.as_ptr().add(jm1));
+        let vt_i2m = _mm256_loadu_pd(t_i2m.as_ptr().add(jm1));
+
+        let t0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(fprev.as_ptr().add(jm1)), v_qm2m), vt_m2m);
+        let t1 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(gd_p.as_ptr().add(jm1)), v_qm2m), vt_d2m);
+        let t2 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(im_p.as_ptr().add(jm1)), v_qi2m), vt_m2m);
+        let t3 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(dg_p.as_ptr().add(jm1)), v_qd2m), vt_m2m);
+        let t4 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(mi_p.as_ptr().add(jm1)), v_qm2m), vt_i2m);
+        let sum = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(t0, t1), t2), t3), t4);
+
+        let v_pf = _mm256_cvtps_pd(_mm_loadu_ps(pfr.as_ptr().add(j)));
+        let mm = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(v_pf, v_cshift), v_si), sum);
+        _mm256_storeu_pd(fcur.as_mut_ptr().add(j), mm);
+        v_pmax = _mm256_max_pd(v_pmax, mm);
+
+        let v_fp = _mm256_loadu_pd(fprev.as_ptr().add(j));
+        let v_dgp = _mm256_loadu_pd(dg_p.as_ptr().add(j));
+        let v_mip = _mm256_loadu_pd(mi_p.as_ptr().add(j));
+        let dg = _mm256_mul_pd(v_si, _mm256_add_pd(_mm256_mul_pd(v_fp, v_qm2d), _mm256_mul_pd(v_dgp, v_qd2d)));
+        _mm256_storeu_pd(dg_c.as_mut_ptr().add(j), dg);
+
+        let mi = _mm256_mul_pd(
+            v_si,
+            _mm256_add_pd(
+                _mm256_mul_pd(_mm256_mul_pd(v_fp, v_qm2m), _mm256_loadu_pd(t_m2i.as_ptr().add(j))),
+                _mm256_mul_pd(_mm256_mul_pd(v_mip, v_qm2m), _mm256_loadu_pd(t_i2i.as_ptr().add(j))),
+            ),
+        );
+        _mm256_storeu_pd(mi_c.as_mut_ptr().add(j), mi);
+        j += 4;
+    }
+    let mut tmp = [0.0f64; 4];
+    _mm256_storeu_pd(tmp.as_mut_ptr(), v_pmax);
+    let mut pmax = tmp[0].max(tmp[1]).max(tmp[2].max(tmp[3]));
+    while j < end {
+        let jm1 = j - 1;
+        let sum = fprev[jm1] * q_m2m * t_m2m[jm1]
+            + gd_p[jm1] * q_m2m * t_d2m[jm1]
+            + im_p[jm1] * q_i2m * t_m2m[jm1]
+            + dg_p[jm1] * q_d2m * t_m2m[jm1]
+            + mi_p[jm1] * q_m2m * t_i2m[jm1];
+        let mm = pfr[j] as f64 * cshift * si * sum;
+        dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
+        mi_c[j] = si * (fprev[j] * q_m2m * t_m2i[j] + mi_p[j] * q_m2m * t_i2i[j]);
+        fcur[j] = mm;
+        if mm > pmax {
+            pmax = mm;
+        }
+        j += 1;
+    }
+    pmax
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fwd_row_avx512(
+    j0: usize,
+    jmax: usize,
+    fprev: &[f64],
+    gd_p: &[f64],
+    im_p: &[f64],
+    dg_p: &[f64],
+    mi_p: &[f64],
+    pfr: &[f32],
+    t_m2m: &[f64],
+    t_d2m: &[f64],
+    t_i2m: &[f64],
+    t_m2i: &[f64],
+    t_i2i: &[f64],
+    q_m2m: f64,
+    q_i2m: f64,
+    q_d2m: f64,
+    q_m2d: f64,
+    q_d2d: f64,
+    cshift: f64,
+    si: f64,
+    fcur: &mut [f64],
+    dg_c: &mut [f64],
+    mi_c: &mut [f64],
+) -> f64 {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm512_set1_pd(q_m2m);
+    let v_qi2m = _mm512_set1_pd(q_i2m);
+    let v_qd2m = _mm512_set1_pd(q_d2m);
+    let v_qm2d = _mm512_set1_pd(q_m2d);
+    let v_qd2d = _mm512_set1_pd(q_d2d);
+    let v_cshift = _mm512_set1_pd(cshift);
+    let v_si = _mm512_set1_pd(si);
+    let mut v_pmax = _mm512_setzero_pd();
+    let end = jmax + 1;
+    let mut j = j0;
+    while j + 8 <= end {
+        let jm1 = j - 1;
+        let vt_m2m = _mm512_loadu_pd(t_m2m.as_ptr().add(jm1));
+        let vt_d2m = _mm512_loadu_pd(t_d2m.as_ptr().add(jm1));
+        let vt_i2m = _mm512_loadu_pd(t_i2m.as_ptr().add(jm1));
+
+        let t0 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(fprev.as_ptr().add(jm1)), v_qm2m), vt_m2m);
+        let t1 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(gd_p.as_ptr().add(jm1)), v_qm2m), vt_d2m);
+        let t2 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(im_p.as_ptr().add(jm1)), v_qi2m), vt_m2m);
+        let t3 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(dg_p.as_ptr().add(jm1)), v_qd2m), vt_m2m);
+        let t4 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(mi_p.as_ptr().add(jm1)), v_qm2m), vt_i2m);
+        let sum = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(t0, t1), t2), t3), t4);
+
+        let v_pf = _mm512_cvtps_pd(_mm256_loadu_ps(pfr.as_ptr().add(j)));
+        let mm = _mm512_mul_pd(_mm512_mul_pd(_mm512_mul_pd(v_pf, v_cshift), v_si), sum);
+        _mm512_storeu_pd(fcur.as_mut_ptr().add(j), mm);
+        v_pmax = _mm512_max_pd(v_pmax, mm);
+
+        let v_fp = _mm512_loadu_pd(fprev.as_ptr().add(j));
+        let v_dgp = _mm512_loadu_pd(dg_p.as_ptr().add(j));
+        let v_mip = _mm512_loadu_pd(mi_p.as_ptr().add(j));
+        let dg = _mm512_mul_pd(v_si, _mm512_add_pd(_mm512_mul_pd(v_fp, v_qm2d), _mm512_mul_pd(v_dgp, v_qd2d)));
+        _mm512_storeu_pd(dg_c.as_mut_ptr().add(j), dg);
+
+        let mi = _mm512_mul_pd(
+            v_si,
+            _mm512_add_pd(
+                _mm512_mul_pd(_mm512_mul_pd(v_fp, v_qm2m), _mm512_loadu_pd(t_m2i.as_ptr().add(j))),
+                _mm512_mul_pd(_mm512_mul_pd(v_mip, v_qm2m), _mm512_loadu_pd(t_i2i.as_ptr().add(j))),
+            ),
+        );
+        _mm512_storeu_pd(mi_c.as_mut_ptr().add(j), mi);
+        j += 8;
+    }
+    let mut tmp = [0.0f64; 8];
+    _mm512_storeu_pd(tmp.as_mut_ptr(), v_pmax);
+    let mut pmax = 0.0f64;
+    for &v in &tmp {
+        if v > pmax {
+            pmax = v;
+        }
+    }
+    while j < end {
+        let jm1 = j - 1;
+        let sum = fprev[jm1] * q_m2m * t_m2m[jm1]
+            + gd_p[jm1] * q_m2m * t_d2m[jm1]
+            + im_p[jm1] * q_i2m * t_m2m[jm1]
+            + dg_p[jm1] * q_d2m * t_m2m[jm1]
+            + mi_p[jm1] * q_m2m * t_i2m[jm1];
+        let mm = pfr[j] as f64 * cshift * si * sum;
+        dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
+        mi_c[j] = si * (fprev[j] * q_m2m * t_m2i[j] + mi_p[j] * q_m2m * t_i2i[j]);
+        fcur[j] = mm;
+        if mm > pmax {
+            pmax = mm;
+        }
+        j += 1;
+    }
+    pmax
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bwd_pass_a_avx2(
+    jmin: usize,
+    jhi: usize,
+    bmm_n: &[f64],
+    pfr: &[f32],
+    bdg_n: &[f64],
+    bmi_n: &[f64],
+    t_m2m: &[f64],
+    t_i2m: &[f64],
+    t_i2i: &[f64],
+    q_m2m: f64,
+    q_d2m: f64,
+    q_d2d: f64,
+    cshift: f64,
+    s1: f64,
+    pmatch: &mut [f64],
+    bdg_c: &mut [f64],
+    bmi_c: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm256_set1_pd(q_m2m);
+    let v_qd2m = _mm256_set1_pd(q_d2m);
+    let v_qd2d = _mm256_set1_pd(q_d2d);
+    let v_cshift = _mm256_set1_pd(cshift);
+    let v_s1 = _mm256_set1_pd(s1);
+    let end = jhi + 1;
+    let mut j = jmin;
+    while j + 4 <= end {
+        let vpfr = _mm256_cvtps_pd(_mm_loadu_ps(pfr.as_ptr().add(j + 1)));
+        let vpm = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bmm_n.as_ptr().add(j + 1)), vpfr), v_cshift), v_s1);
+        _mm256_storeu_pd(pmatch.as_mut_ptr().add(j), vpm);
+
+        let v_bdg = _mm256_add_pd(
+            _mm256_mul_pd(_mm256_mul_pd(vpm, v_qd2m), _mm256_loadu_pd(t_m2m.as_ptr().add(j))),
+            _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bdg_n.as_ptr().add(j)), v_qd2d), v_s1),
+        );
+        _mm256_storeu_pd(bdg_c.as_mut_ptr().add(j), v_bdg);
+
+        let v_bmi = _mm256_add_pd(
+            _mm256_mul_pd(_mm256_mul_pd(vpm, v_qm2m), _mm256_loadu_pd(t_i2m.as_ptr().add(j))),
+            _mm256_mul_pd(
+                _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bmi_n.as_ptr().add(j)), v_qm2m), _mm256_loadu_pd(t_i2i.as_ptr().add(j))),
+                v_s1,
+            ),
+        );
+        _mm256_storeu_pd(bmi_c.as_mut_ptr().add(j), v_bmi);
+        j += 4;
+    }
+    while j < end {
+        let pm = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
+        pmatch[j] = pm;
+        bdg_c[j] = pm * q_d2m * t_m2m[j] + bdg_n[j] * q_d2d * s1;
+        bmi_c[j] = pm * q_m2m * t_i2m[j] + bmi_n[j] * q_m2m * t_i2i[j] * s1;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bwd_pass_c_avx2(
+    jmin: usize,
+    jhi: usize,
+    pmatch: &[f64],
+    bgd: &[f64],
+    bim: &[f64],
+    bdg_n: &[f64],
+    bmi_n: &[f64],
+    t_m2m: &[f64],
+    t_m2d: &[f64],
+    t_m2i: &[f64],
+    q_m2m: f64,
+    q_m2i: f64,
+    q_m2d: f64,
+    s1: f64,
+    pfw: f64,
+    bmm_c: &mut [f64],
+    fmm_row: &mut [f64],
+    update_post: bool,
+) {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm256_set1_pd(q_m2m);
+    let v_qm2i = _mm256_set1_pd(q_m2i);
+    let v_qm2d = _mm256_set1_pd(q_m2d);
+    let v_s1 = _mm256_set1_pd(s1);
+    let v_pfw = _mm256_set1_pd(pfw);
+    let end = jhi + 1;
+    let mut j = jmin;
+    while j + 4 <= end {
+        let vt_m2m = _mm256_loadu_pd(t_m2m.as_ptr().add(j));
+        let t0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(pmatch.as_ptr().add(j)), v_qm2m), vt_m2m);
+        let t1 = _mm256_mul_pd(_mm256_loadu_pd(bgd.as_ptr().add(j + 1)), _mm256_loadu_pd(t_m2d.as_ptr().add(j)));
+        let t2 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bim.as_ptr().add(j + 1)), v_qm2i), vt_m2m);
+        let t3 = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bdg_n.as_ptr().add(j)), v_qm2d), v_s1);
+        let t4 = _mm256_mul_pd(
+            _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(bmi_n.as_ptr().add(j)), v_qm2m), _mm256_loadu_pd(t_m2i.as_ptr().add(j))),
+            v_s1,
+        );
+        let b_mm = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_add_pd(t0, t1), t2), t3), t4);
+        _mm256_storeu_pd(bmm_c.as_mut_ptr().add(j), b_mm);
+        if update_post {
+            let f_ptr = fmm_row.as_mut_ptr().add(j);
+            let r = _mm256_div_pd(_mm256_loadu_pd(f_ptr), v_pfw);
+            _mm256_storeu_pd(f_ptr, _mm256_mul_pd(b_mm, r));
+        }
+        j += 4;
+    }
+    while j < end {
+        let b_mm = pmatch[j] * q_m2m * t_m2m[j]
+            + bgd[j + 1] * t_m2d[j]
+            + bim[j + 1] * q_m2i * t_m2m[j]
+            + bdg_n[j] * q_m2d * s1
+            + bmi_n[j] * q_m2m * t_m2i[j] * s1;
+        bmm_c[j] = b_mm;
+        if update_post {
+            let r = fmm_row[j] / pfw;
+            fmm_row[j] = b_mm * r;
+        }
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bwd_pass_a_avx512(
+    jmin: usize,
+    jhi: usize,
+    bmm_n: &[f64],
+    pfr: &[f32],
+    bdg_n: &[f64],
+    bmi_n: &[f64],
+    t_m2m: &[f64],
+    t_i2m: &[f64],
+    t_i2i: &[f64],
+    q_m2m: f64,
+    q_d2m: f64,
+    q_d2d: f64,
+    cshift: f64,
+    s1: f64,
+    pmatch: &mut [f64],
+    bdg_c: &mut [f64],
+    bmi_c: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm512_set1_pd(q_m2m);
+    let v_qd2m = _mm512_set1_pd(q_d2m);
+    let v_qd2d = _mm512_set1_pd(q_d2d);
+    let v_cshift = _mm512_set1_pd(cshift);
+    let v_s1 = _mm512_set1_pd(s1);
+    let end = jhi + 1;
+    let mut j = jmin;
+    while j + 8 <= end {
+        let vpfr = _mm512_cvtps_pd(_mm256_loadu_ps(pfr.as_ptr().add(j + 1)));
+        let vpm = _mm512_mul_pd(_mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bmm_n.as_ptr().add(j + 1)), vpfr), v_cshift), v_s1);
+        _mm512_storeu_pd(pmatch.as_mut_ptr().add(j), vpm);
+
+        let v_bdg = _mm512_add_pd(
+            _mm512_mul_pd(_mm512_mul_pd(vpm, v_qd2m), _mm512_loadu_pd(t_m2m.as_ptr().add(j))),
+            _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bdg_n.as_ptr().add(j)), v_qd2d), v_s1),
+        );
+        _mm512_storeu_pd(bdg_c.as_mut_ptr().add(j), v_bdg);
+
+        let v_bmi = _mm512_add_pd(
+            _mm512_mul_pd(_mm512_mul_pd(vpm, v_qm2m), _mm512_loadu_pd(t_i2m.as_ptr().add(j))),
+            _mm512_mul_pd(
+                _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bmi_n.as_ptr().add(j)), v_qm2m), _mm512_loadu_pd(t_i2i.as_ptr().add(j))),
+                v_s1,
+            ),
+        );
+        _mm512_storeu_pd(bmi_c.as_mut_ptr().add(j), v_bmi);
+        j += 8;
+    }
+    while j < end {
+        let pm = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
+        pmatch[j] = pm;
+        bdg_c[j] = pm * q_d2m * t_m2m[j] + bdg_n[j] * q_d2d * s1;
+        bmi_c[j] = pm * q_m2m * t_i2m[j] + bmi_n[j] * q_m2m * t_i2i[j] * s1;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bwd_pass_c_avx512(
+    jmin: usize,
+    jhi: usize,
+    pmatch: &[f64],
+    bgd: &[f64],
+    bim: &[f64],
+    bdg_n: &[f64],
+    bmi_n: &[f64],
+    t_m2m: &[f64],
+    t_m2d: &[f64],
+    t_m2i: &[f64],
+    q_m2m: f64,
+    q_m2i: f64,
+    q_m2d: f64,
+    s1: f64,
+    pfw: f64,
+    bmm_c: &mut [f64],
+    fmm_row: &mut [f64],
+    update_post: bool,
+) {
+    use std::arch::x86_64::*;
+    let v_qm2m = _mm512_set1_pd(q_m2m);
+    let v_qm2i = _mm512_set1_pd(q_m2i);
+    let v_qm2d = _mm512_set1_pd(q_m2d);
+    let v_s1 = _mm512_set1_pd(s1);
+    let v_pfw = _mm512_set1_pd(pfw);
+    let end = jhi + 1;
+    let mut j = jmin;
+    while j + 8 <= end {
+        let vt_m2m = _mm512_loadu_pd(t_m2m.as_ptr().add(j));
+        let t0 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(pmatch.as_ptr().add(j)), v_qm2m), vt_m2m);
+        let t1 = _mm512_mul_pd(_mm512_loadu_pd(bgd.as_ptr().add(j + 1)), _mm512_loadu_pd(t_m2d.as_ptr().add(j)));
+        let t2 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bim.as_ptr().add(j + 1)), v_qm2i), vt_m2m);
+        let t3 = _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bdg_n.as_ptr().add(j)), v_qm2d), v_s1);
+        let t4 = _mm512_mul_pd(
+            _mm512_mul_pd(_mm512_mul_pd(_mm512_loadu_pd(bmi_n.as_ptr().add(j)), v_qm2m), _mm512_loadu_pd(t_m2i.as_ptr().add(j))),
+            v_s1,
+        );
+        let b_mm = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_add_pd(t0, t1), t2), t3), t4);
+        _mm512_storeu_pd(bmm_c.as_mut_ptr().add(j), b_mm);
+        if update_post {
+            let f_ptr = fmm_row.as_mut_ptr().add(j);
+            let r = _mm512_div_pd(_mm512_loadu_pd(f_ptr), v_pfw);
+            _mm512_storeu_pd(f_ptr, _mm512_mul_pd(b_mm, r));
+        }
+        j += 8;
+    }
+    while j < end {
+        let b_mm = pmatch[j] * q_m2m * t_m2m[j]
+            + bgd[j + 1] * t_m2d[j]
+            + bim[j + 1] * q_m2i * t_m2m[j]
+            + bdg_n[j] * q_m2d * s1
+            + bmi_n[j] * q_m2m * t_m2i[j] * s1;
+        bmm_c[j] = b_mm;
+        if update_post {
+            let r = fmm_row[j] / pfw;
+            fmm_row[j] = b_mm * r;
+        }
+        j += 1;
+    }
+}
+
 thread_local! {
     static ALIGN_WORK: RefCell<AlignWork> = RefCell::new(AlignWork::default());
+}
+
+fn release_align_tls_local() {
+    ALIGN_WORK.with(|cell| {
+        *cell.borrow_mut() = AlignWork::default();
+    });
 }
 
 fn mac_align(q: &mut Hmm, t: &mut Hmm) -> Result<Path, AlignError> {
@@ -212,7 +673,25 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
             tpt[a * w + j] = t.p[j][a];
         }
     }
-    let ttr = &t.tr;
+    let t_m2m = &mut wk.t_m2m[..w1];
+    let t_m2d = &mut wk.t_m2d[..w1];
+    let t_m2i = &mut wk.t_m2i[..w1];
+    let t_i2m = &mut wk.t_i2m[..w1];
+    let t_i2i = &mut wk.t_i2i[..w1];
+    let t_d2m = &mut wk.t_d2m[..w1];
+    let t_d2d = &mut wk.t_d2d[..w1];
+    for j in 0..=tl {
+        let tt = &t.tr[j];
+        t_m2m[j] = tt[M2M] as f64;
+        t_m2d[j] = tt[M2D] as f64;
+        t_m2i[j] = tt[M2I] as f64;
+        t_i2m[j] = tt[I2M] as f64;
+        t_i2i[j] = tt[I2I] as f64;
+        t_d2m[j] = tt[D2M] as f64;
+        t_d2d[j] = tt[D2D] as f64;
+    }
+    let pmatch = &mut wk.pmatch[..w1];
+    let simd_lvl = simd::level();
     let cshift = 2f64.powf(-0.01f32 as f64);
     let pfm = &mut wk.pfm[..cells];
     let fmm = &mut wk.fmm[..cells];
@@ -236,23 +715,24 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
     scale.fill(1.0);
     // ---- Forward
     let tf = crate::pacc::now();
+    let jmax1 = (tl as i64).min(1i64 - mo as i64 + tl as i64) as usize;
     {
         let (pr, _) = pfm.split_at_mut(2 * w);
-        pf_row(&q.p[1], tpt, w, &mut pr[w..2 * w]);
+        simd::pf_row_range(&q.p[1], tpt, w, 1, jmax1, &mut pr[w..2 * w]);
     }
     let qtr1 = q.tr[1];
     {
-        let jmax1 = (tl as i64).min(1i64 - mo as i64 + tl as i64) as usize;
+        let q1_m2i = qtr1[M2I] as f64;
+        let q1_i2i = qtr1[I2I] as f64;
         fmm[w] = 0.0;
         for j in 1..=jmax1 {
             let pf = pfm[w + j];
             fmm[w + j] = (pf as f64) * cshift;
             mi_p[j] = 0.0;
             dg_p[j] = 0.0;
-            let tt = &ttr[j - 1];
-            im_p[j] = fmm[w + j - 1] * qtr1[M2I] as f64 * tt[M2M] as f64
-                + im_p[j - 1] * qtr1[I2I] as f64 * tt[M2M] as f64;
-            gd_p[j] = fmm[w + j - 1] * tt[M2D] as f64 + gd_p[j - 1] * tt[D2D] as f64;
+            let jm1 = j - 1;
+            im_p[j] = fmm[w + jm1] * q1_m2i * t_m2m[jm1] + im_p[jm1] * q1_i2i * t_m2m[jm1];
+            gd_p[j] = fmm[w + jm1] * t_m2d[jm1] + gd_p[jm1] * t_d2d[jm1];
         }
         if jmax1 < tl {
             fmm[w + jmax1 + 1..w + tl + 1].fill(0.0);
@@ -269,12 +749,12 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
         } else {
             scale_prod *= scale[i];
         }
-        {
-            let row = &mut pfm[i * w..(i + 1) * w];
-            pf_row(&q.p[i], tpt, w, row);
-        }
         let jmin = 1i64.max(i as i64 + mo as i64 - ql as i64) as usize;
         let jmax = (tl as i64).min(i as i64 - mo as i64 + tl as i64) as usize;
+        {
+            let row = &mut pfm[i * w..(i + 1) * w];
+            simd::pf_row_range(&q.p[i], tpt, w, jmin, jmax, row);
+        }
         let si = scale[i];
         let qp = q.tr[i - 1];
         let qc = q.tr[i];
@@ -294,17 +774,12 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
             fcur[1] = scale_prod * pfr[1] as f64 * cshift;
             im_c[1] = 0.0;
             gd_c[1] = 0.0;
-            let tt = &ttr[1];
             mi_c[1] = si
-                * (fprev[1] * qp[M2M] as f64 * tt[M2I] as f64
-                    + mi_p[1] * qp[M2M] as f64 * tt[I2I] as f64);
+                * (fprev[1] * qp[M2M] as f64 * t_m2i[1]
+                    + mi_p[1] * qp[M2M] as f64 * t_i2i[1]);
             dg_c[1] = si * (fprev[1] * qp[M2D] as f64 + dg_p[1] * qp[D2D] as f64);
         }
         let j0 = jmin.max(2);
-        let mut mm_left = fcur[j0 - 1];
-        let mut gd_left = gd_c[j0 - 1];
-        let mut im_left = im_c[j0 - 1];
-        let mut pmax = 0f64;
         let (q_m2m, q_i2m, q_d2m, q_m2d, q_d2d) = (
             qp[M2M] as f64,
             qp[I2M] as f64,
@@ -313,36 +788,78 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
             qp[D2D] as f64,
         );
         let (qc_m2i, qc_i2i) = (qc[M2I] as f64, qc[I2I] as f64);
-        for j in j0..=jmax {
-            let tp = &ttr[j - 1];
-            let tc = &ttr[j];
-            let (tp_m2m, tp_d2m, tp_i2m, tp_m2d, tp_d2d) = (
-                tp[M2M] as f64,
-                tp[D2M] as f64,
-                tp[I2M] as f64,
-                tp[M2D] as f64,
-                tp[D2D] as f64,
-            );
-            let sum = fprev[j - 1] * q_m2m * tp_m2m
-                + gd_p[j - 1] * q_m2m * tp_d2m
-                + im_p[j - 1] * q_i2m * tp_m2m
-                + dg_p[j - 1] * q_d2m * tp_m2m
-                + mi_p[j - 1] * q_m2m * tp_i2m;
-            let mm = pfr[j] as f64 * cshift * si * sum;
-            let g = mm_left * tp_m2d + gd_left * tp_d2d;
-            let ii = mm_left * qc_m2i * tp_m2m + im_left * qc_i2i * tp_m2m;
-            dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
-            mi_c[j] = si * (fprev[j] * q_m2m * tc[M2I] as f64 + mi_p[j] * q_m2m * tc[I2I] as f64);
-            fcur[j] = mm;
-            gd_c[j] = g;
-            im_c[j] = ii;
-            if mm > pmax {
-                pmax = mm;
+        let pmax = if j0 <= jmax {
+            #[cfg(target_arch = "x86_64")]
+            let pm = match simd_lvl {
+                Level::Avx512 => unsafe {
+                    fwd_row_avx512(
+                        j0, jmax, fprev, gd_p, im_p, dg_p, mi_p, pfr, t_m2m, t_d2m, t_i2m, t_m2i,
+                        t_i2i, q_m2m, q_i2m, q_d2m, q_m2d, q_d2d, cshift, si, fcur, dg_c, mi_c,
+                    )
+                },
+                Level::Avx2 => unsafe {
+                    fwd_row_avx2(
+                        j0, jmax, fprev, gd_p, im_p, dg_p, mi_p, pfr, t_m2m, t_d2m, t_i2m, t_m2i,
+                        t_i2i, q_m2m, q_i2m, q_d2m, q_m2d, q_d2d, cshift, si, fcur, dg_c, mi_c,
+                    )
+                },
+                Level::Scalar => {
+                    let mut pmax = 0f64;
+                    for j in j0..=jmax {
+                        let jm1 = j - 1;
+                        let sum = fprev[jm1] * q_m2m * t_m2m[jm1]
+                            + gd_p[jm1] * q_m2m * t_d2m[jm1]
+                            + im_p[jm1] * q_i2m * t_m2m[jm1]
+                            + dg_p[jm1] * q_d2m * t_m2m[jm1]
+                            + mi_p[jm1] * q_m2m * t_i2m[jm1];
+                        let mm = pfr[j] as f64 * cshift * si * sum;
+                        dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
+                        mi_c[j] = si * (fprev[j] * q_m2m * t_m2i[j] + mi_p[j] * q_m2m * t_i2i[j]);
+                        fcur[j] = mm;
+                        if mm > pmax {
+                            pmax = mm;
+                        }
+                    }
+                    pmax
+                }
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let pm = {
+                let mut pmax = 0f64;
+                for j in j0..=jmax {
+                    let jm1 = j - 1;
+                    let sum = fprev[jm1] * q_m2m * t_m2m[jm1]
+                        + gd_p[jm1] * q_m2m * t_d2m[jm1]
+                        + im_p[jm1] * q_i2m * t_m2m[jm1]
+                        + dg_p[jm1] * q_d2m * t_m2m[jm1]
+                        + mi_p[jm1] * q_m2m * t_i2m[jm1];
+                    let mm = pfr[j] as f64 * cshift * si * sum;
+                    dg_c[j] = si * (fprev[j] * q_m2d + dg_p[j] * q_d2d);
+                    mi_c[j] = si * (fprev[j] * q_m2m * t_m2i[j] + mi_p[j] * q_m2m * t_i2i[j]);
+                    fcur[j] = mm;
+                    if mm > pmax {
+                        pmax = mm;
+                    }
+                }
+                pmax
+            };
+            // Tight sequential recurrence for gd_c and im_c over L1-resident fcur.
+            let mut gd_left = gd_c[j0 - 1];
+            let mut im_left = im_c[j0 - 1];
+            for j in j0..=jmax {
+                let jm1 = j - 1;
+                let mm_left = fcur[jm1];
+                let g = mm_left * t_m2d[jm1] + gd_left * t_d2d[jm1];
+                let ii = mm_left * qc_m2i * t_m2m[jm1] + im_left * qc_i2i * t_m2m[jm1];
+                gd_c[j] = g;
+                im_c[j] = ii;
+                gd_left = g;
+                im_left = ii;
             }
-            mm_left = mm;
-            gd_left = g;
-            im_left = ii;
-        }
+            pm
+        } else {
+            0.0f64
+        };
         if jmax < tl {
             fcur[jmax + 1..=tl].fill(0.0);
             mi_c[jmax + 1..=tl].fill(0.0);
@@ -388,9 +905,17 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
     bmm_n[jmin_ql..=tl].fill(scale[ql + 1]);
     bdg_n[1..=tl].fill(0.0);
     bmi_n[1..=tl].fill(0.0);
-    for j in 1..=tl {
-        let r = fmm[ql * w + j] / pfw;
-        fmm[ql * w + j] = bmm_n[j] * r;
+    let fast_post = pfw > 0.0 && pfw.is_finite();
+    if fast_post {
+        for j in jmin_ql..=tl {
+            let r = fmm[ql * w + j] / pfw;
+            fmm[ql * w + j] = bmm_n[j] * r;
+        }
+    } else {
+        for j in 1..=tl {
+            let r = fmm[ql * w + j] / pfw;
+            fmm[ql * w + j] = bmm_n[j] * r;
+        }
     }
     let mut scale_prod = scale[ql + 1];
     let mut last_others = 0.0f64;
@@ -426,34 +951,87 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
         );
         let pfr = &pfm[(i + 1) * w..(i + 2) * w];
         let jhi = jmax.min(tl - 1);
-        let mut j = jhi + 1;
-        while j > jmin {
-            j -= 1;
-            let tt = &ttr[j];
-            let (t_m2m, t_m2d, t_m2i, t_i2m, t_i2i, t_d2m, t_d2d) = (
-                tt[M2M] as f64,
-                tt[M2D] as f64,
-                tt[M2I] as f64,
-                tt[I2M] as f64,
-                tt[I2I] as f64,
-                tt[D2M] as f64,
-                tt[D2D] as f64,
-            );
-            let pmatch = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
-            let b_mm = pmatch * q_m2m * t_m2m
-                + bgd[j + 1] * t_m2d
-                + bim[j + 1] * q_m2i * t_m2m
-                + bdg_n[j] * q_m2d * s1
-                + bmi_n[j] * q_m2m * t_m2i * s1;
-            let b_gd = pmatch * q_m2m * t_d2m + bgd[j + 1] * t_d2d;
-            let b_im = pmatch * q_i2m * t_m2m + bim[j + 1] * q_i2i * t_m2m;
-            let b_dg = pmatch * q_d2m * t_m2m + bdg_n[j] * q_d2d * s1;
-            let b_mi = pmatch * q_m2m * t_i2m + bmi_n[j] * q_m2m * t_i2i * s1;
-            bmm_c[j] = b_mm;
-            bgd[j] = b_gd;
-            bim[j] = b_im;
-            bdg_c[j] = b_dg;
-            bmi_c[j] = b_mi;
+        let fmm_row = &mut fmm[i * w..(i + 1) * w];
+        if jmin <= jhi {
+            #[cfg(target_arch = "x86_64")]
+            match simd_lvl {
+                Level::Avx512 => unsafe {
+                    bwd_pass_a_avx512(
+                        jmin, jhi, bmm_n, pfr, bdg_n, bmi_n, t_m2m, t_i2m, t_i2i, q_m2m, q_d2m,
+                        q_d2d, cshift, s1, pmatch, bdg_c, bmi_c,
+                    );
+                },
+                Level::Avx2 => unsafe {
+                    bwd_pass_a_avx2(
+                        jmin, jhi, bmm_n, pfr, bdg_n, bmi_n, t_m2m, t_i2m, t_i2i, q_m2m, q_d2m,
+                        q_d2d, cshift, s1, pmatch, bdg_c, bmi_c,
+                    );
+                },
+                Level::Scalar => {
+                    for j in jmin..=jhi {
+                        let pm = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
+                        pmatch[j] = pm;
+                        bdg_c[j] = pm * q_d2m * t_m2m[j] + bdg_n[j] * q_d2d * s1;
+                        bmi_c[j] = pm * q_m2m * t_i2m[j] + bmi_n[j] * q_m2m * t_i2i[j] * s1;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for j in jmin..=jhi {
+                let pm = bmm_n[j + 1] * pfr[j + 1] as f64 * cshift * s1;
+                pmatch[j] = pm;
+                bdg_c[j] = pm * q_d2m * t_m2m[j] + bdg_n[j] * q_d2d * s1;
+                bmi_c[j] = pm * q_m2m * t_i2m[j] + bmi_n[j] * q_m2m * t_i2i[j] * s1;
+            }
+            let mut j = jhi + 1;
+            while j > jmin {
+                j -= 1;
+                let pm = pmatch[j];
+                bgd[j] = pm * q_m2m * t_d2m[j] + bgd[j + 1] * t_d2d[j];
+                bim[j] = pm * q_i2m * t_m2m[j] + bim[j + 1] * q_i2i * t_m2m[j];
+            }
+            #[cfg(target_arch = "x86_64")]
+            match simd_lvl {
+                Level::Avx512 => unsafe {
+                    bwd_pass_c_avx512(
+                        jmin, jhi, pmatch, bgd, bim, bdg_n, bmi_n, t_m2m, t_m2d, t_m2i, q_m2m,
+                        q_m2i, q_m2d, s1, pfw, bmm_c, fmm_row, fast_post,
+                    );
+                },
+                Level::Avx2 => unsafe {
+                    bwd_pass_c_avx2(
+                        jmin, jhi, pmatch, bgd, bim, bdg_n, bmi_n, t_m2m, t_m2d, t_m2i, q_m2m,
+                        q_m2i, q_m2d, s1, pfw, bmm_c, fmm_row, fast_post,
+                    );
+                },
+                Level::Scalar => {
+                    for j in jmin..=jhi {
+                        let b_mm = pmatch[j] * q_m2m * t_m2m[j]
+                            + bgd[j + 1] * t_m2d[j]
+                            + bim[j + 1] * q_m2i * t_m2m[j]
+                            + bdg_n[j] * q_m2d * s1
+                            + bmi_n[j] * q_m2m * t_m2i[j] * s1;
+                        bmm_c[j] = b_mm;
+                        if fast_post {
+                            let r = fmm_row[j] / pfw;
+                            fmm_row[j] = b_mm * r;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            for j in jmin..=jhi {
+                let b_mm = pmatch[j] * q_m2m * t_m2m[j]
+                    + bgd[j + 1] * t_m2d[j]
+                    + bim[j + 1] * q_m2i * t_m2m[j]
+                    + bdg_n[j] * q_m2d * s1
+                    + bmi_n[j] * q_m2m * t_m2i[j] * s1;
+                bmm_c[j] = b_mm;
+                if fast_post {
+                    let r = fmm_row[j] / pfw;
+                    fmm_row[j] = b_mm * r;
+                }
+            }
         }
         if jmin > 1 {
             bmm_c[1..jmin].fill(0.0);
@@ -462,9 +1040,16 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
             bdg_c[1..jmin].fill(0.0);
             bmi_c[1..jmin].fill(0.0);
         }
-        for j in 1..=tl {
-            let r = fmm[i * w + j] / pfw;
-            fmm[i * w + j] = bmm_c[j] * r;
+        if fast_post {
+            if jmax == tl {
+                let r = fmm_row[tl] / pfw;
+                fmm_row[tl] = bmm_c[tl] * r;
+            }
+        } else {
+            for j in 1..=tl {
+                let r = fmm_row[j] / pfw;
+                fmm_row[j] = bmm_c[j] * r;
+            }
         }
         if i == 1 {
             last_others = bmi_c[1] + bim[1] + bdg_c[1] + bgd[1];
@@ -496,27 +1081,48 @@ fn mac_align_with(q: &mut Hmm, t: &mut Hmm, wk: &mut AlignWork) -> Result<Path, 
         }
         let prow = &post[i * w..(i + 1) * w];
         let brow = &mut bt[i * w..(i + 1) * w];
-        for j in jmin..=jmax {
-            let b = prow[j];
-            let v1 = b;
-            let v2 = sp[j - 1] + b;
-            let v3 = sp[j];
-            let v4 = sc[j - 1];
-            let (mut m, mut st) = if v1 > v2 { (v1, STOP) } else { (v2, MM) };
-            if v3 > m {
-                m = v3;
-                st = MI;
+        if i < ql {
+            for j in jmin..=jmax {
+                let b = prow[j];
+                let v1 = b;
+                let v2 = sp[j - 1] + b;
+                let v3 = sp[j];
+                let v4 = sc[j - 1];
+                let (mut m, mut st) = if v1 > v2 { (v1, STOP) } else { (v2, MM) };
+                if v3 > m {
+                    m = v3;
+                    st = MI;
+                }
+                if v4 > m {
+                    m = v4;
+                    st = IM;
+                }
+                sc[j] = m;
+                brow[j] = st;
             }
-            if v4 > m {
-                m = v4;
-                st = IM;
-            }
-            sc[j] = m;
-            brow[j] = st;
-            if m > score_mac && i == ql {
-                i2 = i;
-                j2 = j;
-                score_mac = m;
+        } else {
+            for j in jmin..=jmax {
+                let b = prow[j];
+                let v1 = b;
+                let v2 = sp[j - 1] + b;
+                let v3 = sp[j];
+                let v4 = sc[j - 1];
+                let (mut m, mut st) = if v1 > v2 { (v1, STOP) } else { (v2, MM) };
+                if v3 > m {
+                    m = v3;
+                    st = MI;
+                }
+                if v4 > m {
+                    m = v4;
+                    st = IM;
+                }
+                sc[j] = m;
+                brow[j] = st;
+                if m > score_mac {
+                    i2 = i;
+                    j2 = j;
+                    score_mac = m;
+                }
             }
         }
         sc[jmax + 1..=tl].fill(0.0);
@@ -827,34 +1433,43 @@ pub fn progressive(seqs: Vec<Vec<u8>>, tree: &Tree) -> Vec<Vec<u8>> {
         }
     }
     fn run<'s>(
-        sc: &rayon::Scope<'s>,
-        nd: usize,
+        mut nd: usize,
         tree: &'s Tree,
         parent: &'s [usize],
         slots: &'s [Mutex<Option<Profile>>],
         pending: &'s [AtomicU8],
     ) {
-        let (a, b) = match tree.nodes[nd] {
-            TNode::Inner(a, b) => (a, b),
-            _ => unreachable!(),
-        };
-        let pa = slots[a].lock().unwrap().take().unwrap();
-        let pb = slots[b].lock().unwrap().take().unwrap();
-        let m = merge(pa, pb);
-        *slots[nd].lock().unwrap() = Some(m);
-        let p = parent[nd];
-        if p != usize::MAX && pending[p].fetch_sub(1, Ordering::AcqRel) == 1 {
-            sc.spawn(move |sc| run(sc, p, tree, parent, slots, pending));
+        loop {
+            let (a, b) = match tree.nodes[nd] {
+                TNode::Inner(a, b) => (a, b),
+                _ => unreachable!(),
+            };
+            let pa = slots[a].lock().unwrap().take().unwrap();
+            let pb = slots[b].lock().unwrap().take().unwrap();
+            let m = merge(pa, pb);
+            *slots[nd].lock().unwrap() = Some(m);
+            let p = parent[nd];
+            if p != usize::MAX && pending[p].fetch_sub(1, Ordering::AcqRel) == 1 {
+                nd = p;
+            } else {
+                break;
+            }
         }
     }
     {
         let (parent, slots, pending) = (&parent[..], &slots[..], &pending[..]);
         rayon::scope(|sc| {
             for nd in ready {
-                sc.spawn(move |sc| run(sc, nd, tree, parent, slots, pending));
+                sc.spawn(move |_| run(nd, tree, parent, slots, pending));
             }
         });
     }
+    rayon::broadcast(|_| {
+        release_align_tls_local();
+        crate::ftw::release_work_local();
+    });
+    release_align_tls_local();
+    crate::ftw::release_work_local();
     let root = slots[tree.root].lock().unwrap().take().unwrap();
     let mut out: Vec<Vec<u8>> = vec![Vec::new(); n];
     for (m, r) in root.members.into_iter().zip(root.rows) {

@@ -166,14 +166,9 @@ pub fn align(
             ))
         }
     }
-    let mut orig: Vec<Vec<u8>> = recs.iter().map(|r| r.seq.clone()).collect();
-    if opts.dealign {
-        for s in orig.iter_mut() {
-            s.retain(|&c| !is_gap(c));
-        }
-    } else {
-        let same_len = orig.iter().all(|s| s.len() == orig[0].len());
-        let any_gap = orig.iter().any(|s| s.iter().any(|&c| is_gap(c)));
+    if !opts.dealign {
+        let same_len = recs.iter().all(|r| r.seq.len() == recs[0].seq.len());
+        let any_gap = recs.iter().any(|r| r.seq.iter().any(|&c| is_gap(c)));
         if same_len && any_gap {
             return Err(
                 "input sequences are aligned; aligned-input mode (HMM background from the input \
@@ -182,10 +177,18 @@ pub fn align(
             );
         }
     }
-    let mut work = orig.clone();
-    for s in work.iter_mut() {
-        seqio::convert_unknown(s);
-    }
+    let mut work: Vec<Vec<u8>> = recs
+        .iter()
+        .map(|r| {
+            let mut s = if opts.dealign {
+                r.seq.iter().copied().filter(|&c| !is_gap(c)).collect()
+            } else {
+                r.seq.clone()
+            };
+            seqio::convert_unknown(&mut s);
+            s
+        })
+        .collect();
     let t0 = std::time::Instant::now();
     let kseqs: Vec<KSeq> = work
         .iter()
@@ -211,8 +214,8 @@ pub fn align(
         seqio::sanitise(s);
     }
     let mut rows = align::progressive(work, &tree);
-    for (r, o) in rows.iter_mut().zip(&orig) {
-        seqio::restore_original(r, o);
+    for (r, rec) in rows.iter_mut().zip(recs) {
+        seqio::restore_original(r, &rec.seq);
     }
     pacc::report();
     if opts.verbose > 0 {
