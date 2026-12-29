@@ -108,5 +108,42 @@ jobs:
               echo
               sha256sum "$kind.common"
             done
+            python3 - <<'PY'
+          # Diagnostic only. Raw Newick byte mismatches still block the PR.
+          # This parser accepts the fixture's s1..s1024 labels and decimal lengths.
+          import re
+          from decimal import Decimal
+          from pathlib import Path
+
+          def read_tree(path):
+              stack, edges, labels = [], {}, set()
+              full = (1 << 1024) - 1
+              text = ''.join(Path(path).read_text().split())
+              tokens = re.findall(r's[0-9]+|[(),;]|:[^(),;]+', text)
+              assert ''.join(tokens) == text
+              for word in tokens:
+                  if word == '(':
+                      stack.append(0)
+                  elif word.startswith('s'):
+                      assert word not in labels
+                      labels.add(word)
+                      stack.append(1 << (int(word[1:]) - 1))
+                  elif word.startswith(':'):
+                      group = stack.pop()
+                      split = min(group, full ^ group)
+                      assert split and split not in edges
+                      edges[split] = Decimal(word[1:])
+                      stack[-1] |= group
+              assert stack == [full] and len(labels) == 1024
+              return edges
+
+          for suffix in ['.1.nwk', '.common']:
+              a, b = [read_tree(k + suffix) for k in ['stock', 'candidate']]
+              common = a.keys() & b.keys()
+              print(suffix, 'stock_edges', len(a), 'candidate_edges', len(b),
+                    'RF', len(a.keys() ^ b.keys()), 'common', len(common),
+                    'different_lengths', sum(a[e] != b[e] for e in common),
+                    'max_abs_delta', max(abs(a[e] - b[e]) for e in common))
+          PY
           fi
           exit "$failed"
