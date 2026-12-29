@@ -29,17 +29,18 @@ jobs:
       - name: Build Clustal Omega 1.2.4 with static argtable2
         run: |
           set -euo pipefail
+          export CONFIG_SHELL=/bin/bash
           git init -q args
           git -C args fetch -q --depth=1 https://github.com/deepin-community/argtable2.git 9bbd4b9f497e0ef23939596b62559d6a38192b9b
           git -C args checkout -q --detach FETCH_HEAD
           prefix="$PWD/arglib"
-          (cd args && bash configure --disable-shared --prefix="$prefix" > configure.log && make -s -j2 -C src install)
+          (cd args && bash configure --disable-shared --prefix="$prefix" > configure.log && make -s -j2 SHELL=/bin/bash -C src install)
           git init -q upstream
           git -C upstream fetch -q --depth=1 https://github.com/GSLBiotech/clustal-omega.git d21fab82d380638c568c9427ed39cb42dd87d93b
           git -C upstream checkout -q --detach FETCH_HEAD
           # Git does not preserve generated file timestamps from the release.
           (cd upstream && touch aclocal.m4 && touch configure && find . -name Makefile.in -exec touch {} + && touch src/config.h.in)
-          (cd upstream && CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" CFLAGS="-O3 -fcommon" bash configure --disable-shared > configure.log && make -s -j2)
+          (cd upstream && CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" CFLAGS="-O3 -fcommon" bash configure --disable-shared > configure.log && make -s -j2 SHELL=/bin/bash)
           cp upstream/src/clustalo stock
       - name: Verify HomFam SDR and select unaligned records
         run: |
