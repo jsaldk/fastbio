@@ -109,6 +109,87 @@ fn mirror_upper_to_lower(mat: &mut [f32], n: usize, use_par: bool) {
     }
 }
 
+fn encode_row(dst: &mut [u8], src: &[u8], indet: u8) {
+    for (c, &b) in src.iter().enumerate() {
+        dst[c] = if b == b'-' || b == indet { 0 } else { b };
+    }
+}
+
+/// Greedy -maxidentity only needs to know which later rows are covered by
+/// earlier representatives. A bounded batch of SIMD rows replaces both N²
+/// matrices. The order is trimAl's existing descending length / tie order.
+pub(crate) fn greedy_representatives(
+    aln: &Alignment,
+    order: &[usize],
+    max_id: f32,
+) -> Vec<usize> {
+    let n = order.len();
+    if n <= 1 || max_id == 1.0 {
+        return order.to_vec();
+    }
+
+    let stride = aln.n_cols().div_ceil(64).max(1) * 64;
+    let indet = aln.seq_type.indet_byte();
+    let mut enc = vec![0u8; n * stride];
+    for (&idx, dst) in order.iter().zip(enc.chunks_mut(stride)) {
+        encode_row(dst, &aln.sequences[idx], indet);
+    }
+
+    let batch = if n >= 128 && n * aln.n_cols() >= 40_000 {
+        // Warm the C dispatch cache before entering the parallel loop.
+        let _ = crate::simd_level();
+        rayon::current_num_threads().min(16) * 2
+    } else {
+        1
+    };
+    let mut covered = vec![false; n];
+    let mut reps = Vec::with_capacity(n);
+    // The existing C kernel also writes weights. Reuse that scratch space.
+    let mut scratch = vec![0f32; batch * 2 * n];
+    for start in (0..n).step_by(batch) {
+        let end = (start + batch).min(n);
+        if covered[start..end].iter().all(|&v| v) {
+            continue;
+        }
+        let rows = &mut scratch[..(end - start) * 2 * n];
+        let compute = |(offset, row): (usize, &mut [f32])| {
+            let i = start + offset;
+            if !covered[i] && i + 1 < n {
+                let (ids, weights) = row.split_at_mut(n);
+                // SAFETY: n padded rows and two disjoint n-float output
+                // slices. The kernel writes only entries j > i.
+                unsafe {
+                    trimal_identity_row(
+                        enc.as_ptr(),
+                        n,
+                        stride,
+                        i,
+                        ids.as_mut_ptr(),
+                        weights.as_mut_ptr(),
+                    );
+                }
+            }
+        };
+        if batch == 1 {
+            compute((0, &mut *rows));
+        } else {
+            rows.par_chunks_mut(2 * n).enumerate().for_each(compute);
+        }
+        // A representative may cover another candidate within this batch.
+        // Recheck before applying its row, since similarity is not transitive.
+        for (offset, row) in rows.chunks(2 * n).enumerate() {
+            let i = start + offset;
+            if !covered[i] {
+                reps.push(order[i]);
+                for (flag, &v) in covered[i + 1..].iter_mut().zip(&row[i + 1..n]) {
+                    *flag |= v > max_id;
+                }
+            }
+        }
+    }
+    reps
+}
+
 /// Single-pass SIMD + Rayon pairwise identity & weight matrix construction.
 pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> PairwiseIdentities {
     let n = aln.n_seqs();
@@ -133,18 +214,10 @@ pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> Pairwis
     if use_par {
         enc.par_chunks_mut(stride)
             .enumerate()
-            .for_each(|(i, dst)| {
-                let src = &aln.sequences[i];
-                for (c, &b) in src.iter().enumerate() {
-                    dst[c] = if b == b'-' || b == indet { 0 } else { b };
-                }
-            });
+            .for_each(|(i, dst)| encode_row(dst, &aln.sequences[i], indet));
     } else {
         for (i, dst) in enc.chunks_mut(stride).enumerate() {
-            let src = &aln.sequences[i];
-            for (c, &b) in src.iter().enumerate() {
-                dst[c] = if b == b'-' || b == indet { 0 } else { b };
-            }
+            encode_row(dst, &aln.sequences[i], indet);
         }
     }
 
