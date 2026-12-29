@@ -3,15 +3,28 @@ use rayon::prelude::*;
 use crate::alignment::Alignment;
 use crate::matrix::SimilarityMatrix;
 
+#[repr(C)]
+pub(crate) struct TrimalEncodedC {
+    pub dense: *const u8,
+    pub dense_stride: usize,
+    pub nz: *const u32,
+    pub sparse_offsets: *const u32,
+    pub sparse_entries: *const u32,
+    pub sparse_sigs: *const u64,
+}
+
+// SAFETY: TrimalEncodedC holds immutable read-only pointers owned by EncodedAlignment.
+unsafe impl Sync for TrimalEncodedC {}
+
 extern "C" {
     pub fn trimal_simd_level() -> libc::c_int;
     pub fn trimal_simd_name(level: libc::c_int) -> *const libc::c_char;
 
-    fn trimal_identity_row(
-        enc: *const u8,
-        n_seqs: usize,
-        stride: usize,
+    pub(crate) fn trimal_identity_range(
+        enc: *const TrimalEncodedC,
         row_i: usize,
+        j_begin: usize,
+        j_end: usize,
         ident_out: *mut f32,
         weight_out: *mut f32,
     );
@@ -25,6 +38,322 @@ extern "C" {
         acc_out: *mut f32,
         overwrite: libc::c_int,
     );
+}
+
+/// Occupancy-sorted dense-prefix + CSR sparse-tail encoding of an alignment.
+/// All-gap columns (`occ == 0`) are dropped; dense prefix holds columns with
+/// `occ >= N / 64` (rounded up to 64 bytes), and rare columns live in a CSR tail
+/// gated by 64-bit bloom masks.
+pub(crate) struct EncodedAlignment {
+    pub dense_stride: usize,
+    pub enc_dense: Vec<u8>,
+    pub nz: Vec<u32>,
+    pub has_sparse: bool,
+    pub sparse_offsets: Vec<u32>,
+    pub sparse_entries: Vec<u32>,
+    pub sparse_sigs: Vec<u64>,
+}
+
+impl EncodedAlignment {
+    pub(crate) fn build(aln: &Alignment, order: Option<&[usize]>, use_par: bool) -> Self {
+        let n = order.map_or_else(|| aln.n_seqs(), |o| o.len());
+        let l = aln.n_cols();
+        let indet = aln.seq_type.indet_byte();
+        if n == 0 || l == 0 {
+            return Self {
+                dense_stride: 0,
+                enc_dense: Vec::new(),
+                nz: vec![0; n],
+                has_sparse: false,
+                sparse_offsets: Vec::new(),
+                sparse_entries: Vec::new(),
+                sparse_sigs: Vec::new(),
+            };
+        }
+
+        let seq_at = |r: usize| -> &[u8] {
+            let idx = match order {
+                Some(o) => o[r],
+                None => r,
+            };
+            &aln.sequences[idx]
+        };
+
+        // Pass 1: per-column non-zero occupancy and per-sequence non-zero counts.
+        let mut nz = vec![0u32; n];
+        let occ: Vec<u32> = if use_par {
+            const CHUNK: usize = 64;
+            nz.par_chunks_mut(CHUNK)
+                .enumerate()
+                .fold(
+                    || vec![0u32; l],
+                    |mut local_occ, (ch, nz_chunk)| {
+                        let r0 = ch * CHUNK;
+                        for (dr, nz_slot) in nz_chunk.iter_mut().enumerate() {
+                            let src = seq_at(r0 + dr);
+                            let mut cnt = 0u32;
+                            for (c, &b) in src.iter().enumerate() {
+                                if b != b'-' && b != indet && b != 0 {
+                                    local_occ[c] += 1;
+                                    cnt += 1;
+                                }
+                            }
+                            *nz_slot = cnt;
+                        }
+                        local_occ
+                    },
+                )
+                .reduce(
+                    || vec![0u32; l],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b.iter()) {
+                            *x += *y;
+                        }
+                        a
+                    },
+                )
+        } else {
+            let mut occ = vec![0u32; l];
+            for (r, nz_slot) in nz.iter_mut().enumerate() {
+                let src = seq_at(r);
+                let mut cnt = 0u32;
+                for (c, &b) in src.iter().enumerate() {
+                    if b != b'-' && b != indet && b != 0 {
+                        occ[c] += 1;
+                        cnt += 1;
+                    }
+                }
+                *nz_slot = cnt;
+            }
+            occ
+        };
+
+        let mut nonempty: Vec<usize> = (0..l).filter(|&c| occ[c] > 0).collect();
+        if nonempty.is_empty() {
+            return Self {
+                dense_stride: 0,
+                enc_dense: Vec::new(),
+                nz,
+                has_sparse: false,
+                sparse_offsets: Vec::new(),
+                sparse_entries: Vec::new(),
+                sparse_sigs: Vec::new(),
+            };
+        }
+
+        nonempty.sort_unstable_by(|&a, &b| occ[b].cmp(&occ[a]).then_with(|| a.cmp(&b)));
+        let n_nonempty = nonempty.len();
+        let full_stride = n_nonempty.div_ceil(64) * 64;
+        let thresh = n / 64;
+        let n_dense_raw = nonempty.partition_point(|&c| (occ[c] as usize) >= thresh);
+        let d_cand = n_dense_raw.div_ceil(64) * 64;
+        let n_dense_cols = d_cand.min(n_nonempty);
+        let n_tail = n_nonempty - n_dense_cols;
+        let total_sparse: u64 = nonempty[n_dense_cols..]
+            .iter()
+            .map(|&c| occ[c] as u64)
+            .sum();
+
+        let use_sparse = n_tail > 0
+            && d_cand < full_stride * 3 / 4
+            && n_tail < (1 << 24)
+            && total_sparse <= u32::MAX as u64;
+
+        if !use_sparse {
+            let dense_stride = full_stride;
+            let mut enc_dense = vec![0u8; n * dense_stride];
+            if n_nonempty == l {
+                let pack = |(r, dst): (usize, &mut [u8])| {
+                    let src = seq_at(r);
+                    for (c, &b) in src.iter().enumerate() {
+                        if b != b'-' && b != indet && b != 0 {
+                            dst[c] = b;
+                        }
+                    }
+                };
+                if use_par {
+                    enc_dense.par_chunks_mut(dense_stride).enumerate().for_each(pack);
+                } else {
+                    enc_dense.chunks_mut(dense_stride).enumerate().for_each(pack);
+                }
+            } else {
+                nonempty.sort_unstable();
+                let cols_ref = &nonempty;
+                let pack = |(r, dst): (usize, &mut [u8])| {
+                    let src = seq_at(r);
+                    for (k, &c) in cols_ref.iter().enumerate() {
+                        let b = src[c];
+                        if b != b'-' && b != indet && b != 0 {
+                            dst[k] = b;
+                        }
+                    }
+                };
+                if use_par {
+                    enc_dense.par_chunks_mut(dense_stride).enumerate().for_each(pack);
+                } else {
+                    enc_dense.chunks_mut(dense_stride).enumerate().for_each(pack);
+                }
+            }
+            return Self {
+                dense_stride,
+                enc_dense,
+                nz,
+                has_sparse: false,
+                sparse_offsets: Vec::new(),
+                sparse_entries: Vec::new(),
+                sparse_sigs: Vec::new(),
+            };
+        }
+
+        // Dense prefix + CSR sparse tail, remapped in ascending original column order
+        // so each sequence packs in one forward pass with ascending tail_col indices.
+        let dense_stride = d_cand;
+        let mut col_map = vec![-1i32; l];
+        for &c in &nonempty[..n_dense_cols] {
+            col_map[c] = 1;
+        }
+        for &c in &nonempty[n_dense_cols..] {
+            col_map[c] = -2;
+        }
+        let mut d_idx = 0i32;
+        let mut t_idx = 0i32;
+        for m in &mut col_map {
+            if *m == 1 {
+                *m = d_idx;
+                d_idx += 1;
+            } else if *m == -2 {
+                *m = -(t_idx + 2);
+                t_idx += 1;
+            }
+        }
+
+        let mut enc_dense = vec![0u8; n * dense_stride];
+        let mut sparse_sigs = vec![0u64; n];
+        const CHUNK: usize = 64;
+
+        let pack_chunk = |ch: usize,
+                          mut dense_chunk: Option<&mut [u8]>,
+                          sig_chunk: &mut [u64]|
+         -> (Vec<u32>, Vec<u32>) {
+            let r0 = ch * CHUNK;
+            let n_rows = sig_chunk.len();
+            let mut counts = Vec::with_capacity(n_rows);
+            let mut entries = Vec::new();
+            for dr in 0..n_rows {
+                let src = seq_at(r0 + dr);
+                let start_len = entries.len();
+                let mut sig = 0u64;
+                if let Some(ref mut dc) = dense_chunk {
+                    let dst = &mut dc[dr * dense_stride..(dr + 1) * dense_stride];
+                    for (c, &b) in src.iter().enumerate() {
+                        if b == b'-' || b == indet || b == 0 {
+                            continue;
+                        }
+                        let m = col_map[c];
+                        if m >= 0 {
+                            dst[m as usize] = b;
+                        } else if m <= -2 {
+                            let tc = (-m - 2) as u32;
+                            entries.push((tc << 8) | (b as u32));
+                            sig |= 1u64 << (tc & 63);
+                        }
+                    }
+                } else {
+                    for (c, &b) in src.iter().enumerate() {
+                        if b == b'-' || b == indet || b == 0 {
+                            continue;
+                        }
+                        let m = col_map[c];
+                        if m <= -2 {
+                            let tc = (-m - 2) as u32;
+                            entries.push((tc << 8) | (b as u32));
+                            sig |= 1u64 << (tc & 63);
+                        }
+                    }
+                }
+                sig_chunk[dr] = sig;
+                counts.push((entries.len() - start_len) as u32);
+            }
+            (counts, entries)
+        };
+
+        let chunk_outputs: Vec<(Vec<u32>, Vec<u32>)> = if dense_stride > 0 {
+            if use_par {
+                enc_dense
+                    .par_chunks_mut(CHUNK * dense_stride)
+                    .zip(sparse_sigs.par_chunks_mut(CHUNK))
+                    .enumerate()
+                    .map(|(ch, (dc, sc))| pack_chunk(ch, Some(dc), sc))
+                    .collect()
+            } else {
+                enc_dense
+                    .chunks_mut(CHUNK * dense_stride)
+                    .zip(sparse_sigs.chunks_mut(CHUNK))
+                    .enumerate()
+                    .map(|(ch, (dc, sc))| pack_chunk(ch, Some(dc), sc))
+                    .collect()
+            }
+        } else if use_par {
+            sparse_sigs
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .map(|(ch, sc)| pack_chunk(ch, None, sc))
+                .collect()
+        } else {
+            sparse_sigs
+                .chunks_mut(CHUNK)
+                .enumerate()
+                .map(|(ch, sc)| pack_chunk(ch, None, sc))
+                .collect()
+        };
+
+        let mut sparse_offsets = Vec::with_capacity(n + 1);
+        sparse_offsets.push(0u32);
+        let mut sparse_entries = Vec::with_capacity(total_sparse as usize);
+        let mut acc_off = 0u32;
+        for (counts, entries) in chunk_outputs {
+            for cnt in counts {
+                acc_off += cnt;
+                sparse_offsets.push(acc_off);
+            }
+            sparse_entries.extend_from_slice(&entries);
+        }
+        debug_assert_eq!(sparse_entries.len(), total_sparse as usize);
+        debug_assert_eq!(*sparse_offsets.last().unwrap() as usize, sparse_entries.len());
+
+        Self {
+            dense_stride,
+            enc_dense,
+            nz,
+            has_sparse: true,
+            sparse_offsets,
+            sparse_entries,
+            sparse_sigs,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_c(&self) -> TrimalEncodedC {
+        if self.has_sparse {
+            TrimalEncodedC {
+                dense: self.enc_dense.as_ptr(),
+                dense_stride: self.dense_stride,
+                nz: self.nz.as_ptr(),
+                sparse_offsets: self.sparse_offsets.as_ptr(),
+                sparse_entries: self.sparse_entries.as_ptr(),
+                sparse_sigs: self.sparse_sigs.as_ptr(),
+            }
+        } else {
+            TrimalEncodedC {
+                dense: self.enc_dense.as_ptr(),
+                dense_stride: self.dense_stride,
+                nz: self.nz.as_ptr(),
+                sparse_offsets: std::ptr::null(),
+                sparse_entries: std::ptr::null(),
+                sparse_sigs: std::ptr::null(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,12 +438,6 @@ fn mirror_upper_to_lower(mat: &mut [f32], n: usize, use_par: bool) {
     }
 }
 
-fn encode_row(dst: &mut [u8], src: &[u8], indet: u8) {
-    for (c, &b) in src.iter().enumerate() {
-        dst[c] = if b == b'-' || b == indet { 0 } else { b };
-    }
-}
-
 /// Greedy -maxidentity only needs to know which later rows are covered by
 /// earlier representatives. A bounded batch of SIMD rows replaces both N²
 /// matrices. The order is trimAl's existing descending length / tie order.
@@ -128,44 +451,37 @@ pub(crate) fn greedy_representatives(
         return order.to_vec();
     }
 
-    let stride = aln.n_cols().div_ceil(64).max(1) * 64;
-    let indet = aln.seq_type.indet_byte();
-    let mut enc = vec![0u8; n * stride];
-    for (&idx, dst) in order.iter().zip(enc.chunks_mut(stride)) {
-        encode_row(dst, &aln.sequences[idx], indet);
-    }
+    let use_par = n >= 128 && n * aln.n_cols() >= 40_000;
+    let enc = EncodedAlignment::build(aln, Some(order), use_par);
+    let c_enc = enc.as_c();
 
-    let batch = if n >= 128 && n * aln.n_cols() >= 40_000 {
-        // Warm the C dispatch cache before entering the parallel loop.
-        let _ = crate::simd_level();
+    let batch = if use_par {
         rayon::current_num_threads().min(16) * 2
     } else {
         1
     };
     let mut covered = vec![false; n];
     let mut reps = Vec::with_capacity(n);
-    // The existing C kernel also writes weights. Reuse that scratch space.
-    let mut scratch = vec![0f32; batch * 2 * n];
+    let mut scratch = vec![0f32; batch * n];
     for start in (0..n).step_by(batch) {
         let end = (start + batch).min(n);
         if covered[start..end].iter().all(|&v| v) {
             continue;
         }
-        let rows = &mut scratch[..(end - start) * 2 * n];
-        let compute = |(offset, row): (usize, &mut [f32])| {
+        let rows = &mut scratch[..(end - start) * n];
+        let compute = |(offset, ids): (usize, &mut [f32])| {
             let i = start + offset;
             if !covered[i] && i + 1 < n {
-                let (ids, weights) = row.split_at_mut(n);
-                // SAFETY: n padded rows and two disjoint n-float output
-                // slices. The kernel writes only entries j > i.
+                // SAFETY: c_enc points to immutable EncodedAlignment of length n;
+                // ids[i+1..n] has exact length n - (i + 1).
                 unsafe {
-                    trimal_identity_row(
-                        enc.as_ptr(),
-                        n,
-                        stride,
+                    trimal_identity_range(
+                        &c_enc,
                         i,
-                        ids.as_mut_ptr(),
-                        weights.as_mut_ptr(),
+                        i + 1,
+                        n,
+                        ids.as_mut_ptr().add(i + 1),
+                        std::ptr::null_mut(),
                     );
                 }
             }
@@ -173,11 +489,11 @@ pub(crate) fn greedy_representatives(
         if batch == 1 {
             compute((0, &mut *rows));
         } else {
-            rows.par_chunks_mut(2 * n).enumerate().for_each(compute);
+            rows.par_chunks_mut(n).enumerate().for_each(compute);
         }
         // A representative may cover another candidate within this batch.
         // Recheck before applying its row, since similarity is not transitive.
-        for (offset, row) in rows.chunks(2 * n).enumerate() {
+        for (offset, row) in rows.chunks(n).enumerate() {
             let i = start + offset;
             if !covered[i] {
                 reps.push(order[i]);
@@ -194,7 +510,6 @@ pub(crate) fn greedy_representatives(
 pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> PairwiseIdentities {
     let n = aln.n_seqs();
     let l = aln.n_cols();
-    let indet = aln.seq_type.indet_byte();
 
     if n == 0 {
         return PairwiseIdentities {
@@ -208,18 +523,8 @@ pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> Pairwis
 
     // Avoid Rayon thread-pool spawn overhead on tiny alignments.
     let use_par = n * l >= 40_000 && n >= 128;
-
-    let stride = (l + 63) & !63;
-    let mut enc = vec![0u8; n * stride];
-    if use_par {
-        enc.par_chunks_mut(stride)
-            .enumerate()
-            .for_each(|(i, dst)| encode_row(dst, &aln.sequences[i], indet));
-    } else {
-        for (i, dst) in enc.chunks_mut(stride).enumerate() {
-            encode_row(dst, &aln.sequences[i], indet);
-        }
-    }
+    let enc = EncodedAlignment::build(aln, None, use_par);
+    let c_enc = enc.as_c();
 
     let mut weight = vec![0.0f32; n * n];
     let mut ident = if need_ident {
@@ -228,76 +533,54 @@ pub fn compute_pairwise_identities(aln: &Alignment, need_ident: bool) -> Pairwis
         None
     };
 
-    let enc_ref = &enc;
     if let Some(ref mut id_mat) = ident {
+        let compute_row = |(i, (id_row, w_row)): (usize, (&mut [f32], &mut [f32]))| {
+            if i + 1 < n {
+                unsafe {
+                    trimal_identity_range(
+                        &c_enc,
+                        i,
+                        i + 1,
+                        n,
+                        id_row.as_mut_ptr().add(i + 1),
+                        w_row.as_mut_ptr().add(i + 1),
+                    );
+                }
+            }
+        };
         if use_par {
             id_mat
                 .par_chunks_mut(n)
                 .zip(weight.par_chunks_mut(n))
                 .enumerate()
-                .for_each(|(i, (id_row, w_row))| {
-                    if i + 1 < n {
-                        unsafe {
-                            trimal_identity_row(
-                                enc_ref.as_ptr(),
-                                n,
-                                stride,
-                                i,
-                                id_row.as_mut_ptr(),
-                                w_row.as_mut_ptr(),
-                            );
-                        }
-                    }
-                });
+                .for_each(compute_row);
         } else {
-            for (i, (id_row, w_row)) in id_mat.chunks_mut(n).zip(weight.chunks_mut(n)).enumerate() {
-                if i + 1 < n {
-                    unsafe {
-                        trimal_identity_row(
-                            enc_ref.as_ptr(),
-                            n,
-                            stride,
-                            i,
-                            id_row.as_mut_ptr(),
-                            w_row.as_mut_ptr(),
-                        );
-                    }
-                }
-            }
+            id_mat
+                .chunks_mut(n)
+                .zip(weight.chunks_mut(n))
+                .enumerate()
+                .for_each(compute_row);
         }
         mirror_upper_to_lower(id_mat, n, use_par);
-    } else if use_par {
-        weight
-            .par_chunks_mut(n)
-            .enumerate()
-            .for_each(|(i, w_row)| {
-                if i + 1 < n {
-                    unsafe {
-                        trimal_identity_row(
-                            enc_ref.as_ptr(),
-                            n,
-                            stride,
-                            i,
-                            std::ptr::null_mut(),
-                            w_row.as_mut_ptr(),
-                        );
-                    }
-                }
-            });
     } else {
-        for (i, w_row) in weight.chunks_mut(n).enumerate() {
+        let compute_row = |(i, w_row): (usize, &mut [f32])| {
             if i + 1 < n {
                 unsafe {
-                    trimal_identity_row(
-                        enc_ref.as_ptr(),
-                        n,
-                        stride,
+                    trimal_identity_range(
+                        &c_enc,
                         i,
+                        i + 1,
+                        n,
                         std::ptr::null_mut(),
-                        w_row.as_mut_ptr(),
+                        w_row.as_mut_ptr().add(i + 1),
                     );
                 }
             }
+        };
+        if use_par {
+            weight.par_chunks_mut(n).enumerate().for_each(compute_row);
+        } else {
+            weight.chunks_mut(n).enumerate().for_each(compute_row);
         }
     }
 
@@ -929,4 +1212,182 @@ fn compute_column_similarities_tiled(
     }
 
     (q_vec, mdk_vec)
+}
+
+#[cfg(test)]
+mod encoded_tests {
+    use super::*;
+    use crate::alignment::{Format, SeqType};
+
+    fn make_aln(seq_type: SeqType, sequences: Vec<Vec<u8>>) -> Alignment {
+        let n = sequences.len();
+        let cols = sequences.first().map_or(0, Vec::len);
+        let names: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+        Alignment {
+            filename: String::new(),
+            seq_names: names.clone(),
+            seq_headers: names,
+            sequences,
+            n_cols: cols,
+            input_format: Format::Fasta,
+            seq_type,
+            col_map: (0..cols).collect(),
+            seq_map: (0..n).collect(),
+        }
+    }
+
+    fn naive_pair(a: &[u8], b: &[u8], indet: u8) -> (f32, f32) {
+        let mut hit = 0u64;
+        let mut dst = 0u64;
+        for (&ca, &cb) in a.iter().zip(b.iter()) {
+            let ea = if ca == b'-' || ca == indet { 0 } else { ca };
+            let eb = if cb == b'-' || cb == indet { 0 } else { cb };
+            if (ea | eb) != 0 {
+                dst += 1;
+                if ea == eb {
+                    hit += 1;
+                }
+            }
+        }
+        let id = (hit as f32) / (dst as f32);
+        let w = 100.0f32 - id * 100.0f32;
+        (id, w)
+    }
+
+    fn assert_f32_bits_eq(got: f32, expected: f32, ctx: &str) {
+        if expected.is_nan() {
+            assert!(got.is_nan(), "{ctx}: expected NaN, got {got}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "{ctx}: got {got} ({:#x}) != expected {expected} ({:#x})",
+                got.to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    fn verify_encoded(aln: &Alignment, expect_sparse: Option<bool>, label: &str) {
+        let n = aln.n_seqs();
+        let indet = aln.seq_type.indet_byte();
+        for use_par in [false, true] {
+            let enc = EncodedAlignment::build(aln, None, use_par);
+            if let Some(sp) = expect_sparse {
+                assert_eq!(enc.has_sparse, sp, "{label} use_par={use_par}");
+            }
+            let c_enc = enc.as_c();
+            let mut id_both = vec![0.0f32; n];
+            let mut w_both = vec![0.0f32; n];
+            let mut id_only = vec![0.0f32; n];
+            let mut w_only = vec![0.0f32; n];
+            for i in 0..n {
+                let len = n - (i + 1);
+                if len == 0 {
+                    continue;
+                }
+                unsafe {
+                    trimal_identity_range(
+                        &c_enc,
+                        i,
+                        i + 1,
+                        n,
+                        id_both.as_mut_ptr(),
+                        w_both.as_mut_ptr(),
+                    );
+                    trimal_identity_range(
+                        &c_enc,
+                        i,
+                        i + 1,
+                        n,
+                        id_only.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                    trimal_identity_range(
+                        &c_enc,
+                        i,
+                        i + 1,
+                        n,
+                        std::ptr::null_mut(),
+                        w_only.as_mut_ptr(),
+                    );
+                }
+                for off in 0..len {
+                    let j = i + 1 + off;
+                    let (exp_id, exp_w) = naive_pair(&aln.sequences[i], &aln.sequences[j], indet);
+                    let ctx = format!("{label} par={use_par} ({i},{j})");
+                    assert_f32_bits_eq(id_both[off], exp_id, &ctx);
+                    assert_f32_bits_eq(w_both[off], exp_w, &ctx);
+                    assert_f32_bits_eq(id_only[off], exp_id, &ctx);
+                    assert_f32_bits_eq(w_only[off], exp_w, &ctx);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_identity_exact_dense_sparse_and_long() {
+        let mut state = 42u32;
+        let aa = b"ACDEFGHIKLMNPQRSTVWYX";
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as usize
+        };
+
+        // 1) Mixed dense prefix + sparse tail + all-gap columns + all-gap/indet sequences.
+        let n = 160usize;
+        let l = 600usize;
+        let mut seqs = vec![vec![b'-'; l]; n];
+        for r in 0..n {
+            if r == 0 {
+                continue; // all gaps
+            }
+            if r == 1 {
+                seqs[r].fill(b'X'); // all indet
+                continue;
+            }
+            // Dense cols 0..96
+            for c in 0..96 {
+                if next() % 4 != 0 {
+                    seqs[r][c] = aa[next() % aa.len()];
+                }
+            }
+            // All-gap cols 96..140 stay '-'
+            // Sparse tail cols 140..600: keep occ = 1 (< N/64 = 2) on >300 tail cols
+            let c1 = 140 + (r % (l - 140));
+            seqs[r][c1] = aa[next() % aa.len()];
+            let c2 = 140 + ((r + 170) % (l - 140));
+            seqs[r][c2] = aa[next() % aa.len()];
+        }
+        let aln_mixed = make_aln(SeqType::Aa, seqs);
+        verify_encoded(&aln_mixed, Some(true), "mixed_dense_sparse");
+
+        // 2) Pure sparse tail (dense_stride == 0): N=200 -> thresh=3, occ<=2 stays sparse.
+        let n_sp2 = 200usize;
+        let mut sp_seqs2 = vec![vec![b'-'; 400]; n_sp2];
+        for r in 0..n_sp2 {
+            sp_seqs2[r][r] = aa[r % 20];
+            sp_seqs2[r][(r + 1) % n_sp2] = aa[(r + 3) % 20];
+        }
+        let aln_pure_sparse = make_aln(SeqType::Aa, sp_seqs2);
+        assert_eq!(EncodedAlignment::build(&aln_pure_sparse, None, false).dense_stride, 0);
+        verify_encoded(&aln_pure_sparse, Some(true), "pure_sparse_zero_dense");
+
+        // 3) Long dense alignment (> 255*32 = 8160 bytes) exercising multi-chunk AVX2 flush.
+        let n_long = 12usize;
+        let l_long = 9000usize;
+        let mut long_seqs = vec![vec![b'-'; l_long]; n_long];
+        for r in 0..n_long {
+            for c in 0..l_long {
+                let v = next() % 24;
+                if v < 20 {
+                    long_seqs[r][c] = aa[v];
+                } else if v == 20 {
+                    long_seqs[r][c] = b'X';
+                }
+            }
+        }
+        let aln_long = make_aln(SeqType::Aa, long_seqs);
+        verify_encoded(&aln_long, Some(false), "long_multi_chunk_avx2");
+    }
 }

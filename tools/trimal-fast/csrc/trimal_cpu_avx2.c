@@ -11,119 +11,165 @@ static inline uint64_t hsum_epi64_avx2(__m256i v) {
     return (uint64_t)_mm_cvtsi128_si64(s);
 }
 
-void trimal_identity_row_avx2(
-    const uint8_t *enc,
-    size_t n_seqs,
-    size_t stride,
+void trimal_identity_range_avx2(
+    const TrimalEncoded *enc,
     size_t row_i,
+    size_t j_begin,
+    size_t j_end,
     float *ident_out,
     float *weight_out)
 {
-    const uint8_t *a = enc + row_i * stride;
+    if (j_begin >= j_end) {
+        return;
+    }
+    const uint8_t *dense = enc->dense;
+    const size_t stride = enc->dense_stride;
+    const uint32_t *nz = enc->nz;
+    const uint32_t *sp_off = enc->sparse_offsets;
+    const uint32_t *sp_ent = enc->sparse_entries;
+    const uint64_t *sp_sig = enc->sparse_sigs;
+
+    const uint8_t *a = dense + row_i * stride;
+    const uint64_t nz_a = (uint64_t)nz[row_i];
+    const int has_sparse = (sp_off != NULL);
+    const uint64_t sig_a = has_sparse ? sp_sig[row_i] : 0ULL;
+    const uint32_t *ea = has_sparse ? (sp_ent + sp_off[row_i]) : NULL;
+    const size_t na = has_sparse ? (size_t)(sp_off[row_i + 1] - sp_off[row_i]) : 0;
+
     const __m256i vzero = _mm256_setzero_si256();
-    size_t j = row_i + 1;
+    const __m256i vff = _mm256_set1_epi8(-1);
+    size_t j = j_begin;
 
-    /* 4-way unroll across target sequences j..j+3 to reuse loads of row `a`. */
-    for (; j + 4 <= n_seqs; j += 4) {
-        const uint8_t *b0 = enc + (j + 0) * stride;
-        const uint8_t *b1 = enc + (j + 1) * stride;
-        const uint8_t *b2 = enc + (j + 2) * stride;
-        const uint8_t *b3 = enc + (j + 3) * stride;
+    for (; j + 4 <= j_end; j += 4) {
+        uint64_t hits[4] = {0, 0, 0, 0};
+        uint64_t bnzs[4] = {0, 0, 0, 0};
 
-        __m256i htot0 = vzero, ztot0 = vzero;
-        __m256i htot1 = vzero, ztot1 = vzero;
-        __m256i htot2 = vzero, ztot2 = vzero;
-        __m256i htot3 = vzero, ztot3 = vzero;
+        if (stride > 0) {
+            const uint8_t *b0 = dense + (j + 0) * stride;
+            const uint8_t *b1 = dense + (j + 1) * stride;
+            const uint8_t *b2 = dense + (j + 2) * stride;
+            const uint8_t *b3 = dense + (j + 3) * stride;
 
-        size_t c = 0;
-        while (c < stride) {
-            /* Flush 8-bit lane counters every 255 chunks (8160 bytes) before overflow. */
-            size_t chunk_end = c + 255 * 32;
-            if (chunk_end > stride) chunk_end = stride;
+            __m256i htot0 = vzero, ntot0 = vzero;
+            __m256i htot1 = vzero, ntot1 = vzero;
+            __m256i htot2 = vzero, ntot2 = vzero;
+            __m256i htot3 = vzero, ntot3 = vzero;
 
-            __m256i h0 = vzero, z0 = vzero;
-            __m256i h1 = vzero, z1 = vzero;
-            __m256i h2 = vzero, z2 = vzero;
-            __m256i h3 = vzero, z3 = vzero;
+            size_t c = 0;
+            while (c < stride) {
+                size_t chunk_end = c + 255 * 32;
+                if (chunk_end > stride) chunk_end = stride;
 
-            for (; c < chunk_end; c += 32) {
-                __m256i va = _mm256_loadu_si256((const __m256i *)(a + c));
+                __m256i h0 = vzero, n0 = vzero;
+                __m256i h1 = vzero, n1 = vzero;
+                __m256i h2 = vzero, n2 = vzero;
+                __m256i h3 = vzero, n3 = vzero;
 
-                __m256i vb0 = _mm256_loadu_si256((const __m256i *)(b0 + c));
-                __m256i bz0 = _mm256_cmpeq_epi8(_mm256_or_si256(va, vb0), vzero);
-                __m256i eq0 = _mm256_cmpeq_epi8(va, vb0);
-                z0 = _mm256_sub_epi8(z0, bz0);
-                h0 = _mm256_sub_epi8(h0, _mm256_andnot_si256(bz0, eq0));
+                for (; c < chunk_end; c += 32) {
+                    __m256i va = _mm256_loadu_si256((const __m256i *)(a + c));
+                    __m256i a_nz = _mm256_andnot_si256(_mm256_cmpeq_epi8(va, vzero), vff);
 
-                __m256i vb1 = _mm256_loadu_si256((const __m256i *)(b1 + c));
-                __m256i bz1 = _mm256_cmpeq_epi8(_mm256_or_si256(va, vb1), vzero);
-                __m256i eq1 = _mm256_cmpeq_epi8(va, vb1);
-                z1 = _mm256_sub_epi8(z1, bz1);
-                h1 = _mm256_sub_epi8(h1, _mm256_andnot_si256(bz1, eq1));
+                    __m256i vb0 = _mm256_loadu_si256((const __m256i *)(b0 + c));
+                    __m256i bz0 = _mm256_cmpeq_epi8(vb0, vzero);
+                    __m256i eq0 = _mm256_cmpeq_epi8(va, vb0);
+                    n0 = _mm256_sub_epi8(n0, _mm256_andnot_si256(bz0, a_nz));
+                    h0 = _mm256_sub_epi8(h0, _mm256_and_si256(a_nz, eq0));
 
-                __m256i vb2 = _mm256_loadu_si256((const __m256i *)(b2 + c));
-                __m256i bz2 = _mm256_cmpeq_epi8(_mm256_or_si256(va, vb2), vzero);
-                __m256i eq2 = _mm256_cmpeq_epi8(va, vb2);
-                z2 = _mm256_sub_epi8(z2, bz2);
-                h2 = _mm256_sub_epi8(h2, _mm256_andnot_si256(bz2, eq2));
+                    __m256i vb1 = _mm256_loadu_si256((const __m256i *)(b1 + c));
+                    __m256i bz1 = _mm256_cmpeq_epi8(vb1, vzero);
+                    __m256i eq1 = _mm256_cmpeq_epi8(va, vb1);
+                    n1 = _mm256_sub_epi8(n1, _mm256_andnot_si256(bz1, a_nz));
+                    h1 = _mm256_sub_epi8(h1, _mm256_and_si256(a_nz, eq1));
 
-                __m256i vb3 = _mm256_loadu_si256((const __m256i *)(b3 + c));
-                __m256i bz3 = _mm256_cmpeq_epi8(_mm256_or_si256(va, vb3), vzero);
-                __m256i eq3 = _mm256_cmpeq_epi8(va, vb3);
-                z3 = _mm256_sub_epi8(z3, bz3);
-                h3 = _mm256_sub_epi8(h3, _mm256_andnot_si256(bz3, eq3));
+                    __m256i vb2 = _mm256_loadu_si256((const __m256i *)(b2 + c));
+                    __m256i bz2 = _mm256_cmpeq_epi8(vb2, vzero);
+                    __m256i eq2 = _mm256_cmpeq_epi8(va, vb2);
+                    n2 = _mm256_sub_epi8(n2, _mm256_andnot_si256(bz2, a_nz));
+                    h2 = _mm256_sub_epi8(h2, _mm256_and_si256(a_nz, eq2));
+
+                    __m256i vb3 = _mm256_loadu_si256((const __m256i *)(b3 + c));
+                    __m256i bz3 = _mm256_cmpeq_epi8(vb3, vzero);
+                    __m256i eq3 = _mm256_cmpeq_epi8(va, vb3);
+                    n3 = _mm256_sub_epi8(n3, _mm256_andnot_si256(bz3, a_nz));
+                    h3 = _mm256_sub_epi8(h3, _mm256_and_si256(a_nz, eq3));
+                }
+
+                htot0 = _mm256_add_epi64(htot0, _mm256_sad_epu8(h0, vzero));
+                ntot0 = _mm256_add_epi64(ntot0, _mm256_sad_epu8(n0, vzero));
+                htot1 = _mm256_add_epi64(htot1, _mm256_sad_epu8(h1, vzero));
+                ntot1 = _mm256_add_epi64(ntot1, _mm256_sad_epu8(n1, vzero));
+                htot2 = _mm256_add_epi64(htot2, _mm256_sad_epu8(h2, vzero));
+                ntot2 = _mm256_add_epi64(ntot2, _mm256_sad_epu8(n2, vzero));
+                htot3 = _mm256_add_epi64(htot3, _mm256_sad_epu8(h3, vzero));
+                ntot3 = _mm256_add_epi64(ntot3, _mm256_sad_epu8(n3, vzero));
             }
 
-            htot0 = _mm256_add_epi64(htot0, _mm256_sad_epu8(h0, vzero));
-            ztot0 = _mm256_add_epi64(ztot0, _mm256_sad_epu8(z0, vzero));
-            htot1 = _mm256_add_epi64(htot1, _mm256_sad_epu8(h1, vzero));
-            ztot1 = _mm256_add_epi64(ztot1, _mm256_sad_epu8(z1, vzero));
-            htot2 = _mm256_add_epi64(htot2, _mm256_sad_epu8(h2, vzero));
-            ztot2 = _mm256_add_epi64(ztot2, _mm256_sad_epu8(z2, vzero));
-            htot3 = _mm256_add_epi64(htot3, _mm256_sad_epu8(h3, vzero));
-            ztot3 = _mm256_add_epi64(ztot3, _mm256_sad_epu8(z3, vzero));
+            hits[0] = hsum_epi64_avx2(htot0);
+            hits[1] = hsum_epi64_avx2(htot1);
+            hits[2] = hsum_epi64_avx2(htot2);
+            hits[3] = hsum_epi64_avx2(htot3);
+            bnzs[0] = hsum_epi64_avx2(ntot0);
+            bnzs[1] = hsum_epi64_avx2(ntot1);
+            bnzs[2] = hsum_epi64_avx2(ntot2);
+            bnzs[3] = hsum_epi64_avx2(ntot3);
         }
 
-        uint64_t hits[4] = {
-            hsum_epi64_avx2(htot0), hsum_epi64_avx2(htot1),
-            hsum_epi64_avx2(htot2), hsum_epi64_avx2(htot3)
-        };
-        uint64_t zeros[4] = {
-            hsum_epi64_avx2(ztot0), hsum_epi64_avx2(ztot1),
-            hsum_epi64_avx2(ztot2), hsum_epi64_avx2(ztot3)
-        };
+        if (sig_a != 0) {
+            for (size_t u = 0; u < 4; u++) {
+                size_t ju = j + u;
+                if ((sig_a & sp_sig[ju]) != 0) {
+                    const uint32_t *eb = sp_ent + sp_off[ju];
+                    size_t nb = (size_t)(sp_off[ju + 1] - sp_off[ju]);
+                    trimal_sparse_merge(ea, na, eb, nb, &hits[u], &bnzs[u]);
+                }
+            }
+        }
+
+        size_t out_base = j - j_begin;
         for (size_t u = 0; u < 4; u++) {
-            uint64_t dst = (uint64_t)stride - zeros[u];
+            uint64_t dst = nz_a + (uint64_t)nz[j + u] - bnzs[u];
             float id = (float)hits[u] / (float)dst;
-            if (ident_out != NULL) ident_out[j + u] = id;
-            weight_out[j + u] = 100.0f - id * 100.0f;
+            if (ident_out != NULL) ident_out[out_base + u] = id;
+            if (weight_out != NULL) weight_out[out_base + u] = 100.0f - id * 100.0f;
         }
     }
 
-    for (; j < n_seqs; j++) {
-        const uint8_t *b = enc + j * stride;
-        __m256i htot = vzero, ztot = vzero;
-        size_t c = 0;
-        while (c < stride) {
-            size_t chunk_end = c + 255 * 32;
-            if (chunk_end > stride) chunk_end = stride;
-            __m256i h = vzero, z = vzero;
-            for (; c < chunk_end; c += 32) {
-                __m256i va = _mm256_loadu_si256((const __m256i *)(a + c));
-                __m256i vb = _mm256_loadu_si256((const __m256i *)(b + c));
-                __m256i bz = _mm256_cmpeq_epi8(_mm256_or_si256(va, vb), vzero);
-                __m256i eq = _mm256_cmpeq_epi8(va, vb);
-                z = _mm256_sub_epi8(z, bz);
-                h = _mm256_sub_epi8(h, _mm256_andnot_si256(bz, eq));
+    for (; j < j_end; j++) {
+        uint64_t hit = 0;
+        uint64_t bnz = 0;
+        if (stride > 0) {
+            const uint8_t *b = dense + j * stride;
+            __m256i htot = vzero, ntot = vzero;
+            size_t c = 0;
+            while (c < stride) {
+                size_t chunk_end = c + 255 * 32;
+                if (chunk_end > stride) chunk_end = stride;
+                __m256i h = vzero, n = vzero;
+                for (; c < chunk_end; c += 32) {
+                    __m256i va = _mm256_loadu_si256((const __m256i *)(a + c));
+                    __m256i a_nz = _mm256_andnot_si256(_mm256_cmpeq_epi8(va, vzero), vff);
+                    __m256i vb = _mm256_loadu_si256((const __m256i *)(b + c));
+                    __m256i bz = _mm256_cmpeq_epi8(vb, vzero);
+                    __m256i eq = _mm256_cmpeq_epi8(va, vb);
+                    n = _mm256_sub_epi8(n, _mm256_andnot_si256(bz, a_nz));
+                    h = _mm256_sub_epi8(h, _mm256_and_si256(a_nz, eq));
+                }
+                htot = _mm256_add_epi64(htot, _mm256_sad_epu8(h, vzero));
+                ntot = _mm256_add_epi64(ntot, _mm256_sad_epu8(n, vzero));
             }
-            htot = _mm256_add_epi64(htot, _mm256_sad_epu8(h, vzero));
-            ztot = _mm256_add_epi64(ztot, _mm256_sad_epu8(z, vzero));
+            hit = hsum_epi64_avx2(htot);
+            bnz = hsum_epi64_avx2(ntot);
         }
-        uint64_t hit = hsum_epi64_avx2(htot);
-        uint64_t dst = (uint64_t)stride - hsum_epi64_avx2(ztot);
+        if (sig_a != 0 && (sig_a & sp_sig[j]) != 0) {
+            const uint32_t *eb = sp_ent + sp_off[j];
+            size_t nb = (size_t)(sp_off[j + 1] - sp_off[j]);
+            trimal_sparse_merge(ea, na, eb, nb, &hit, &bnz);
+        }
+        uint64_t dst = nz_a + (uint64_t)nz[j] - bnz;
         float id = (float)hit / (float)dst;
-        if (ident_out != NULL) ident_out[j] = id;
-        weight_out[j] = 100.0f - id * 100.0f;
+        size_t out_idx = j - j_begin;
+        if (ident_out != NULL) ident_out[out_idx] = id;
+        if (weight_out != NULL) weight_out[out_idx] = 100.0f - id * 100.0f;
     }
 }
 

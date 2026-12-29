@@ -2,82 +2,127 @@
 
 #include <immintrin.h>
 
-void trimal_identity_row_avx512(
-    const uint8_t *enc,
-    size_t n_seqs,
-    size_t stride,
+void trimal_identity_range_avx512(
+    const TrimalEncoded *enc,
     size_t row_i,
+    size_t j_begin,
+    size_t j_end,
     float *ident_out,
     float *weight_out)
 {
-    const uint8_t *a = enc + row_i * stride;
+    if (j_begin >= j_end) {
+        return;
+    }
+    const uint8_t *dense = enc->dense;
+    const size_t stride = enc->dense_stride;
+    const uint32_t *nz = enc->nz;
+    const uint32_t *sp_off = enc->sparse_offsets;
+    const uint32_t *sp_ent = enc->sparse_entries;
+    const uint64_t *sp_sig = enc->sparse_sigs;
+
+    const uint8_t *a = dense + row_i * stride;
+    const uint64_t nz_a = (uint64_t)nz[row_i];
+    const int has_sparse = (sp_off != NULL);
+    const uint64_t sig_a = has_sparse ? sp_sig[row_i] : 0ULL;
+    const uint32_t *ea = has_sparse ? (sp_ent + sp_off[row_i]) : NULL;
+    const size_t na = has_sparse ? (size_t)(sp_off[row_i + 1] - sp_off[row_i]) : 0;
+
     const __m512i vzero = _mm512_setzero_si512();
-    size_t j = row_i + 1;
+    size_t j = j_begin;
 
-    for (; j + 4 <= n_seqs; j += 4) {
-        const uint8_t *b0 = enc + (j + 0) * stride;
-        const uint8_t *b1 = enc + (j + 1) * stride;
-        const uint8_t *b2 = enc + (j + 2) * stride;
-        const uint8_t *b3 = enc + (j + 3) * stride;
+    for (; j + 4 <= j_end; j += 4) {
+        uint64_t hits[4] = {0, 0, 0, 0};
+        uint64_t bnzs[4] = {0, 0, 0, 0};
 
-        uint64_t h0 = 0, z0 = 0;
-        uint64_t h1 = 0, z1 = 0;
-        uint64_t h2 = 0, z2 = 0;
-        uint64_t h3 = 0, z3 = 0;
+        if (stride > 0) {
+            const uint8_t *b0 = dense + (j + 0) * stride;
+            const uint8_t *b1 = dense + (j + 1) * stride;
+            const uint8_t *b2 = dense + (j + 2) * stride;
+            const uint8_t *b3 = dense + (j + 3) * stride;
 
-        for (size_t c = 0; c < stride; c += 64) {
-            __m512i va = _mm512_loadu_si512((const void *)(a + c));
+            uint64_t h0 = 0, n0 = 0;
+            uint64_t h1 = 0, n1 = 0;
+            uint64_t h2 = 0, n2 = 0;
+            uint64_t h3 = 0, n3 = 0;
 
-            __m512i vb0 = _mm512_loadu_si512((const void *)(b0 + c));
-            __mmask64 bz0 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(va, vb0), vzero);
-            __mmask64 eq0 = _mm512_cmpeq_epi8_mask(va, vb0);
-            z0 += (uint64_t)__builtin_popcountll((unsigned long long)bz0);
-            h0 += (uint64_t)__builtin_popcountll((unsigned long long)(eq0 & ~bz0));
+            for (size_t c = 0; c < stride; c += 64) {
+                __m512i va = _mm512_loadu_si512((const void *)(a + c));
+                __mmask64 a_nz = _mm512_cmpneq_epi8_mask(va, vzero);
 
-            __m512i vb1 = _mm512_loadu_si512((const void *)(b1 + c));
-            __mmask64 bz1 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(va, vb1), vzero);
-            __mmask64 eq1 = _mm512_cmpeq_epi8_mask(va, vb1);
-            z1 += (uint64_t)__builtin_popcountll((unsigned long long)bz1);
-            h1 += (uint64_t)__builtin_popcountll((unsigned long long)(eq1 & ~bz1));
+                __m512i vb0 = _mm512_loadu_si512((const void *)(b0 + c));
+                __mmask64 bnz0 = _mm512_mask_cmpneq_epi8_mask(a_nz, vb0, vzero);
+                __mmask64 hit0 = _mm512_mask_cmpeq_epi8_mask(a_nz, va, vb0);
+                n0 += (uint64_t)__builtin_popcountll((unsigned long long)bnz0);
+                h0 += (uint64_t)__builtin_popcountll((unsigned long long)hit0);
 
-            __m512i vb2 = _mm512_loadu_si512((const void *)(b2 + c));
-            __mmask64 bz2 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(va, vb2), vzero);
-            __mmask64 eq2 = _mm512_cmpeq_epi8_mask(va, vb2);
-            z2 += (uint64_t)__builtin_popcountll((unsigned long long)bz2);
-            h2 += (uint64_t)__builtin_popcountll((unsigned long long)(eq2 & ~bz2));
+                __m512i vb1 = _mm512_loadu_si512((const void *)(b1 + c));
+                __mmask64 bnz1 = _mm512_mask_cmpneq_epi8_mask(a_nz, vb1, vzero);
+                __mmask64 hit1 = _mm512_mask_cmpeq_epi8_mask(a_nz, va, vb1);
+                n1 += (uint64_t)__builtin_popcountll((unsigned long long)bnz1);
+                h1 += (uint64_t)__builtin_popcountll((unsigned long long)hit1);
 
-            __m512i vb3 = _mm512_loadu_si512((const void *)(b3 + c));
-            __mmask64 bz3 = _mm512_cmpeq_epi8_mask(_mm512_or_si512(va, vb3), vzero);
-            __mmask64 eq3 = _mm512_cmpeq_epi8_mask(va, vb3);
-            z3 += (uint64_t)__builtin_popcountll((unsigned long long)bz3);
-            h3 += (uint64_t)__builtin_popcountll((unsigned long long)(eq3 & ~bz3));
+                __m512i vb2 = _mm512_loadu_si512((const void *)(b2 + c));
+                __mmask64 bnz2 = _mm512_mask_cmpneq_epi8_mask(a_nz, vb2, vzero);
+                __mmask64 hit2 = _mm512_mask_cmpeq_epi8_mask(a_nz, va, vb2);
+                n2 += (uint64_t)__builtin_popcountll((unsigned long long)bnz2);
+                h2 += (uint64_t)__builtin_popcountll((unsigned long long)hit2);
+
+                __m512i vb3 = _mm512_loadu_si512((const void *)(b3 + c));
+                __mmask64 bnz3 = _mm512_mask_cmpneq_epi8_mask(a_nz, vb3, vzero);
+                __mmask64 hit3 = _mm512_mask_cmpeq_epi8_mask(a_nz, va, vb3);
+                n3 += (uint64_t)__builtin_popcountll((unsigned long long)bnz3);
+                h3 += (uint64_t)__builtin_popcountll((unsigned long long)hit3);
+            }
+
+            hits[0] = h0; hits[1] = h1; hits[2] = h2; hits[3] = h3;
+            bnzs[0] = n0; bnzs[1] = n1; bnzs[2] = n2; bnzs[3] = n3;
         }
 
-        uint64_t hits[4] = {h0, h1, h2, h3};
-        uint64_t zeros[4] = {z0, z1, z2, z3};
+        if (sig_a != 0) {
+            for (size_t u = 0; u < 4; u++) {
+                size_t ju = j + u;
+                if ((sig_a & sp_sig[ju]) != 0) {
+                    const uint32_t *eb = sp_ent + sp_off[ju];
+                    size_t nb = (size_t)(sp_off[ju + 1] - sp_off[ju]);
+                    trimal_sparse_merge(ea, na, eb, nb, &hits[u], &bnzs[u]);
+                }
+            }
+        }
+
+        size_t out_base = j - j_begin;
         for (size_t u = 0; u < 4; u++) {
-            uint64_t dst = (uint64_t)stride - zeros[u];
+            uint64_t dst = nz_a + (uint64_t)nz[j + u] - bnzs[u];
             float id = (float)hits[u] / (float)dst;
-            if (ident_out != NULL) ident_out[j + u] = id;
-            weight_out[j + u] = 100.0f - id * 100.0f;
+            if (ident_out != NULL) ident_out[out_base + u] = id;
+            if (weight_out != NULL) weight_out[out_base + u] = 100.0f - id * 100.0f;
         }
     }
 
-    for (; j < n_seqs; j++) {
-        const uint8_t *b = enc + j * stride;
-        uint64_t hit = 0, bz_cnt = 0;
-        for (size_t c = 0; c < stride; c += 64) {
-            __m512i va = _mm512_loadu_si512((const void *)(a + c));
-            __m512i vb = _mm512_loadu_si512((const void *)(b + c));
-            __mmask64 bz = _mm512_cmpeq_epi8_mask(_mm512_or_si512(va, vb), vzero);
-            __mmask64 eq = _mm512_cmpeq_epi8_mask(va, vb);
-            bz_cnt += (uint64_t)__builtin_popcountll((unsigned long long)bz);
-            hit += (uint64_t)__builtin_popcountll((unsigned long long)(eq & ~bz));
+    for (; j < j_end; j++) {
+        uint64_t hit = 0;
+        uint64_t bnz = 0;
+        if (stride > 0) {
+            const uint8_t *b = dense + j * stride;
+            for (size_t c = 0; c < stride; c += 64) {
+                __m512i va = _mm512_loadu_si512((const void *)(a + c));
+                __mmask64 a_nz = _mm512_cmpneq_epi8_mask(va, vzero);
+                __m512i vb = _mm512_loadu_si512((const void *)(b + c));
+                __mmask64 bnz_m = _mm512_mask_cmpneq_epi8_mask(a_nz, vb, vzero);
+                __mmask64 hit_m = _mm512_mask_cmpeq_epi8_mask(a_nz, va, vb);
+                bnz += (uint64_t)__builtin_popcountll((unsigned long long)bnz_m);
+                hit += (uint64_t)__builtin_popcountll((unsigned long long)hit_m);
+            }
         }
-        uint64_t dst = (uint64_t)stride - bz_cnt;
+        if (sig_a != 0 && (sig_a & sp_sig[j]) != 0) {
+            const uint32_t *eb = sp_ent + sp_off[j];
+            size_t nb = (size_t)(sp_off[j + 1] - sp_off[j]);
+            trimal_sparse_merge(ea, na, eb, nb, &hit, &bnz);
+        }
+        uint64_t dst = nz_a + (uint64_t)nz[j] - bnz;
         float id = (float)hit / (float)dst;
-        if (ident_out != NULL) ident_out[j] = id;
-        weight_out[j] = 100.0f - id * 100.0f;
+        size_t out_idx = j - j_begin;
+        if (ident_out != NULL) ident_out[out_idx] = id;
+        if (weight_out != NULL) weight_out[out_idx] = 100.0f - id * 100.0f;
     }
 }
 

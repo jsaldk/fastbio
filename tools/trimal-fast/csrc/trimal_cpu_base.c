@@ -25,8 +25,9 @@ static int detect_hw_simd(void) {
 
 int trimal_simd_level(void) {
     static int cached = -1;
-    if (cached >= 0) {
-        return cached;
+    int cur = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (cur >= 0) {
+        return cur;
     }
     int hw = detect_hw_simd();
     const char *env = getenv("TRIMAL_FAST_SIMD");
@@ -40,7 +41,7 @@ int trimal_simd_level(void) {
             lvl = TRIMAL_SIMD_AVX512;
         }
     }
-    cached = lvl;
+    __atomic_store_n(&cached, lvl, __ATOMIC_RELEASE);
     return lvl;
 }
 
@@ -52,33 +53,57 @@ const char *trimal_simd_name(int level) {
     }
 }
 
-static void trimal_identity_row_scalar(
-    const uint8_t *enc,
-    size_t n_seqs,
-    size_t stride,
+static void trimal_identity_range_scalar(
+    const TrimalEncoded *enc,
     size_t row_i,
+    size_t j_begin,
+    size_t j_end,
     float *ident_out,
     float *weight_out)
 {
-    const uint8_t *a = enc + row_i * stride;
-    for (size_t j = row_i + 1; j < n_seqs; j++) {
-        const uint8_t *b = enc + j * stride;
+    if (j_begin >= j_end) {
+        return;
+    }
+    const uint8_t *dense = enc->dense;
+    const size_t stride = enc->dense_stride;
+    const uint32_t *nz = enc->nz;
+    const uint32_t *sp_off = enc->sparse_offsets;
+    const uint32_t *sp_ent = enc->sparse_entries;
+    const uint64_t *sp_sig = enc->sparse_sigs;
+
+    const uint8_t *a = dense + row_i * stride;
+    const uint64_t nz_a = (uint64_t)nz[row_i];
+    const int has_sparse = (sp_off != NULL);
+    const uint64_t sig_a = has_sparse ? sp_sig[row_i] : 0ULL;
+    const uint32_t *ea = has_sparse ? (sp_ent + sp_off[row_i]) : NULL;
+    const size_t na = has_sparse ? (size_t)(sp_off[row_i + 1] - sp_off[row_i]) : 0;
+
+    for (size_t j = j_begin; j < j_end; j++) {
         uint64_t hit = 0;
-        uint64_t both_zero = 0;
-        for (size_t c = 0; c < stride; c++) {
-            uint8_t ca = a[c];
-            uint8_t cb = b[c];
-            uint8_t orv = (uint8_t)(ca | cb);
-            if (orv == 0) {
-                both_zero++;
-            } else if (ca == cb) {
-                hit++;
+        uint64_t bnz = 0;
+        if (stride > 0) {
+            const uint8_t *b = dense + j * stride;
+            for (size_t c = 0; c < stride; c++) {
+                uint8_t ca = a[c];
+                uint8_t cb = b[c];
+                if (ca != 0 && cb != 0) {
+                    bnz++;
+                    if (ca == cb) {
+                        hit++;
+                    }
+                }
             }
         }
-        uint64_t dst = (uint64_t)stride - both_zero;
+        if (sig_a != 0 && (sig_a & sp_sig[j]) != 0) {
+            const uint32_t *eb = sp_ent + sp_off[j];
+            size_t nb = (size_t)(sp_off[j + 1] - sp_off[j]);
+            trimal_sparse_merge(ea, na, eb, nb, &hit, &bnz);
+        }
+        uint64_t dst = nz_a + (uint64_t)nz[j] - bnz;
         float id = (float)hit / (float)dst;
-        if (ident_out != NULL) ident_out[j] = id;
-        weight_out[j] = 100.0f - id * 100.0f;
+        size_t out_idx = j - j_begin;
+        if (ident_out != NULL) ident_out[out_idx] = id;
+        if (weight_out != NULL) weight_out[out_idx] = 100.0f - id * 100.0f;
     }
 }
 
@@ -126,27 +151,27 @@ static void trimal_accum_rows_f32_scalar(
     }
 }
 
-void trimal_identity_row(
-    const uint8_t *enc,
-    size_t n_seqs,
-    size_t stride,
+void trimal_identity_range(
+    const TrimalEncoded *enc,
     size_t row_i,
+    size_t j_begin,
+    size_t j_end,
     float *ident_out,
     float *weight_out)
 {
     int lvl = trimal_simd_level();
 #if defined(__x86_64__) || defined(_M_X64)
     if (lvl == TRIMAL_SIMD_AVX512) {
-        trimal_identity_row_avx512(enc, n_seqs, stride, row_i, ident_out, weight_out);
+        trimal_identity_range_avx512(enc, row_i, j_begin, j_end, ident_out, weight_out);
         return;
     }
     if (lvl == TRIMAL_SIMD_AVX2) {
-        trimal_identity_row_avx2(enc, n_seqs, stride, row_i, ident_out, weight_out);
+        trimal_identity_range_avx2(enc, row_i, j_begin, j_end, ident_out, weight_out);
         return;
     }
 #endif
     (void)lvl;
-    trimal_identity_row_scalar(enc, n_seqs, stride, row_i, ident_out, weight_out);
+    trimal_identity_range_scalar(enc, row_i, j_begin, j_end, ident_out, weight_out);
 }
 
 void trimal_accum_rows_f64(
