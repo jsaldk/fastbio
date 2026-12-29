@@ -68,7 +68,7 @@ pub fn run(ctx: &Ctx, naa: usize, s1: &Sorted, s2: &Sorted, lim: &Limits, worker
             let mut wl = WordList::default();
             w.enc.encode(s2.seq[j], &mut wl);
             let req = ctx.required(len, Some(last_len), wl.skip, lb);
-            let q = Query { seq: s2.seq[j], wl: &wl, req, ident0: st_ro[j].identity };
+            let q = Query { seq: s2.seq[j], wl: wl.as_slice(), req, ident0: st_ro[j].identity };
             w.begin();
             let r = scan_table(w, ctx, &q, &table, nreps, u32::MAX, |r| (s1.seq[i + r as usize], r, PRE));
             if ctx.est && !ctx.cluster_best {

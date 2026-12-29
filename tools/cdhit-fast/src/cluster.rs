@@ -17,7 +17,7 @@ use crate::dense::DenseTable;
 use crate::gpu::{Gpu, HS};
 use crate::options::Options;
 use crate::par::par_map;
-use crate::words::{comp_word, WordList, WordTable};
+use crate::words::{comp_word, WordBatch, WordSlice, WordTable, REP_MASK};
 
 pub const MAX_TABLE_SEQ: u64 = 4_000_000;
 
@@ -229,12 +229,20 @@ impl<'g> Block<'g> {
             self.table.fresh_size()
         }
     }
+    fn fresh_words(&self) -> usize {
+        if self.external() {
+            0
+        } else {
+            self.table.fresh_words()
+        }
+    }
     /// Provisionally insert window members (local ids first, first + 1, ...).
-    fn add_window(&mut self, first: u32, wls: &[WordList], threads: usize) {
+    fn add_window(&mut self, first: u32, wls: &WordBatch, threads: usize) {
         let t = std::time::Instant::now();
         if let Some(d) = self.dense.as_mut() {
             debug_assert_eq!(d.len(), first as usize);
-            for wl in wls {
+            for k in 0..wls.len() {
+                let wl = wls.get(k);
                 d.push(wl);
                 self.ext_size += npost(wl) as usize;
             }
@@ -244,12 +252,12 @@ impl<'g> Block<'g> {
         } else {
             match self.gpu {
                 None => {
-                    let refs: Vec<&WordList> = wls.iter().collect();
-                    self.table.add_many(first, &refs, threads);
+                    self.table.add_batch(first, wls, threads);
                 }
                 Some(g) => {
                     let mut trip: Vec<u32> = Vec::new();
-                    for (k, wl) in wls.iter().enumerate() {
+                    for k in 0..wls.len() {
+                        let wl = wls.get(k);
                         let r = first + k as u32;
                         for (&c, &n) in wl.codes.iter().zip(wl.counts.iter()) {
                             if n != 0 && c >= 0 {
@@ -329,7 +337,7 @@ impl<'g> Block<'g> {
     }
 }
 
-fn npost(wl: &WordList) -> u64 {
+fn npost(wl: WordSlice<'_>) -> u64 {
     wl.counts.iter().zip(wl.codes.iter()).filter(|(&c, &w)| c != 0 && w >= 0).count() as u64
 }
 
@@ -408,7 +416,8 @@ impl<'a> Engine<'a> {
                 let ids: Vec<usize> = blk.seq.iter().map(|&x| x as usize).collect();
                 let wls = self.encode_all(&ids);
                 let mut trip: Vec<u32> = Vec::new();
-                for (l, wl) in wls.iter().enumerate() {
+                for l in 0..wls.len() {
+                    let wl = wls.get(l);
                     for (&c, &n) in wl.codes.iter().zip(wl.counts.iter()) {
                         if n != 0 && c >= 0 {
                             trip.extend_from_slice(&[c as u32, l as u32, n]);
@@ -426,13 +435,57 @@ impl<'a> Engine<'a> {
         true
     }
 
-    fn encode_all(&mut self, ids: &[usize]) -> Vec<WordList> {
+    fn encode_all(&mut self, ids: &[usize]) -> WordBatch {
         let s = self.s;
-        par_map(&mut self.workers, ids.len(), 64, |w, k| {
-            let mut wl = WordList::default();
-            w.enc.encode(s.seq[ids[k]], &mut wl);
-            wl
-        })
+        let naa = self.workers[0].enc.naa;
+        let n = ids.len();
+        let mut offs = Vec::with_capacity(n + 1);
+        offs.push(0usize);
+        let mut total = 0usize;
+        for &id in ids {
+            let len = s.seq[id].len();
+            if len >= naa {
+                total += len - naa + 1;
+            }
+            offs.push(total);
+        }
+        let mut codes = vec![0i32; total];
+        let mut counts = vec![0u32; total];
+        let mut skips = vec![0i32; n];
+        let nt = self.workers.len().max(1).min(n.max(1)).min(crate::par::pool().threads());
+        if nt <= 1 || n <= 1 {
+            let w = &mut self.workers[0];
+            for k in 0..n {
+                let (a, b) = (offs[k], offs[k + 1]);
+                skips[k] = w.enc.encode_into(s.seq[ids[k]], &mut codes[a..b], &mut counts[a..b]);
+            }
+        } else {
+            let wp = self.workers.as_mut_ptr() as usize;
+            let cp = codes.as_mut_ptr() as usize;
+            let np = counts.as_mut_ptr() as usize;
+            let sp = skips.as_mut_ptr() as usize;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let off_ref = &offs;
+            crate::par::par_threads(nt, &|tid: usize| {
+                let w = unsafe { &mut *(wp as *mut Worker).add(tid) };
+                loop {
+                    let a0 = next.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+                    if a0 >= n {
+                        break;
+                    }
+                    let b0 = (a0 + 64).min(n);
+                    for k in a0..b0 {
+                        let (a, b) = (off_ref[k], off_ref[k + 1]);
+                        let len = b - a;
+                        let cs = unsafe { std::slice::from_raw_parts_mut((cp as *mut i32).add(a), len) };
+                        let ns = unsafe { std::slice::from_raw_parts_mut((np as *mut u32).add(a), len) };
+                        let sk = w.enc.encode_into(s.seq[ids[k]], cs, ns);
+                        unsafe { *(sp as *mut i32).add(k) = sk };
+                    }
+                }
+            });
+        }
+        WordBatch { offs, codes, counts, skips }
     }
 
     /// Scan queries against the block table; query k only sees local ids < limits[k].
@@ -440,7 +493,7 @@ impl<'a> Engine<'a> {
     /// threshold on the device. Returns per query and strand the surviving candidates in
     /// CD-HIT order with their diag_test results.
     #[allow(clippy::type_complexity)]
-    fn gpu_filter(&mut self, ids: &[usize], wls: &[WordList], blk: &Block, limits: Option<&[u32]>) -> (Vec<[Vec<(u32, u32)>; 2]>, Vec<[Vec<Pre>; 2]>) {
+    fn gpu_filter(&mut self, ids: &[usize], wls: &WordBatch, blk: &Block, limits: Option<&[u32]>) -> (Vec<[Vec<(u32, u32)>; 2]>, Vec<[Vec<Pre>; 2]>) {
         let gpu = self.gpu.unwrap();
         let t_prep = std::time::Instant::now();
         let ctx = self.ctx;
@@ -462,7 +515,7 @@ impl<'a> Engine<'a> {
                 h[12] = 2; // no candidates at all
                 return (v, h, c0, c1);
             }
-            let wl = &wls[k];
+            let wl = wls.get(k);
             let req = ctx.required(len, None, wl.skip, 0);
             let aan_no = wl.codes.len() as i64;
             let kmax = (aan_no + 1 - req.aan as i64).clamp(-1, i32::MAX as i64) as i32;
@@ -487,10 +540,10 @@ impl<'a> Engine<'a> {
             if let (Some(d), true) = (dense, big) {
                 // saturated byte counts would not be exact: count this query on the CPU
                 h[12] = 1;
-                d.cands(level, &mut w.dq, &wl.codes, &wl.counts, req.aan, limit, &blk.class, &mut c0);
+                d.cands(level, &mut w.dq, wl.codes, wl.counts, req.aan, limit, &blk.class, &mut c0);
                 if ns == 2 {
                     let cc: Vec<i32> = wl.codes.iter().map(|&c| if c < 0 { c } else { comp_word(c, naa) }).collect();
-                    d.cands(level, &mut w.dq, &cc, &wl.counts, req.aan, limit, &blk.class, &mut c1);
+                    d.cands(level, &mut w.dq, &cc, wl.counts, req.aan, limit, &blk.class, &mut c1);
                 }
             }
             (v, h, c0, c1)
@@ -586,7 +639,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Dense-filter candidates for a batch (forward and, with -r 1, reverse strand).
-    fn dense_cands(&mut self, ids: &[usize], wls: &[WordList], blk: &Block, limits: Option<&[u32]>) -> Vec<[Vec<(u32, u32)>; 2]> {
+    fn dense_cands(&mut self, ids: &[usize], wls: &WordBatch, blk: &Block, limits: Option<&[u32]>) -> Vec<[Vec<(u32, u32)>; 2]> {
         let ctx = self.ctx;
         let s = self.s;
         let d = blk.dense.as_ref().unwrap();
@@ -598,18 +651,18 @@ impl<'a> Engine<'a> {
             if ctx.min_control > len || limit == 0 {
                 return r;
             }
-            let wl = &wls[k];
+            let wl = wls.get(k);
             let req = ctx.required(len, None, wl.skip, 0);
-            d.cands(level, &mut w.dq, &wl.codes, &wl.counts, req.aan, limit, &blk.class, &mut r[0]);
+            d.cands(level, &mut w.dq, wl.codes, wl.counts, req.aan, limit, &blk.class, &mut r[0]);
             if ctx.option_r {
                 let cc: Vec<i32> = wl.codes.iter().map(|&c| if c < 0 { c } else { comp_word(c, ctx.naa as usize) }).collect();
-                d.cands(level, &mut w.dq, &cc, &wl.counts, req.aan, limit, &blk.class, &mut r[1]);
+                d.cands(level, &mut w.dq, &cc, wl.counts, req.aan, limit, &blk.class, &mut r[1]);
             }
             r
         })
     }
 
-    fn scan_many(&mut self, ids: &[usize], wls: &[WordList], blk: &mut Block, limits: Option<&[u32]>) -> Vec<TableRes> {
+    fn scan_many(&mut self, ids: &[usize], wls: &WordBatch, blk: &mut Block, limits: Option<&[u32]>) -> Vec<TableRes> {
         let blk = &*blk;
         let (pre, pdiag) = if blk.gpu.is_some() {
             let (c, d) = self.gpu_filter(ids, wls, blk, limits);
@@ -652,7 +705,7 @@ impl<'a> Engine<'a> {
             if limit == 0 {
                 return TableRes::default();
             }
-            let wl = &wls[k];
+            let wl = wls.get(k);
             let req = ctx.required(len, None, wl.skip, 0);
             let q = Query { seq: s.seq[i], wl, req, ident0: st[i].identity };
             w.begin();
@@ -676,6 +729,7 @@ impl<'a> Engine<'a> {
         let pick_window = |gpu: bool| if fixed_window > 0 { fixed_window } else if gpu { 8192 } else { (threads * 128).clamp(512, 16384) };
         let mut window = pick_window(self.gpu.is_some());
         let tmax = lim.max_seqs as i64;
+        let mut shrunk_stage = 0u8;
         let mut i = 0usize;
         while i < n {
             let redundancy = ((self.reps.len() as f64 + 1.0) / (i as f64 + 1.0)) as f32;
@@ -705,11 +759,32 @@ impl<'a> Engine<'a> {
                 if ids.is_empty() {
                     continue;
                 }
+                let head_len = self.s.len(ids[0]);
+                if (shrunk_stage == 0 && head_len < 4096) || (shrunk_stage == 1 && head_len < 1024) {
+                    let cap_lim = if shrunk_stage == 0 { 262_144 } else { 65_536 };
+                    let drop_acc16 = shrunk_stage == 1;
+                    shrunk_stage += 1;
+                    let wp = self.workers.as_mut_ptr() as usize;
+                    let nt = self.workers.len();
+                    crate::par::par_threads(nt, &|tid| {
+                        let w = unsafe { &mut *(wp as *mut Worker).add(tid) };
+                        w.sc.shrink_oversized(cap_lim);
+                        if drop_acc16 {
+                            w.acc16 = Vec::new();
+                            w.acc32 = Vec::new();
+                            w.seen = Vec::new();
+                            w.seen_reps.shrink_to(4096);
+                        }
+                    });
+                }
                 let tq = std::time::Instant::now();
                 let wls = self.encode_all(&ids);
                 self.tm[0] += tq.elapsed().as_secs_f64();
                 // provisional insertion of the whole window
                 let tq = std::time::Instant::now();
+                if !blk.external() && blk.seq.len() + ids.len() > REP_MASK as usize {
+                    blk.compact(threads);
+                }
                 let first = blk.seq.len() as u32;
                 blk.add_window(first, &wls, threads);
                 for &id in &ids {
@@ -731,7 +806,33 @@ impl<'a> Engine<'a> {
                     let loc = first as usize + k;
                     let len = self.s.len(id);
                     let blocked = matches!(blk.last_len, Some(l) if len < ctx.min_red(l)) || ctx.min_control > len;
-                    let hit = if blocked { None } else { self.combine(&res[k], &blk, self.st[id].identity) };
+                    let mut hit = if blocked { None } else { self.combine(&res[k], &blk, self.st[id].identity) };
+                    if !blocked && !res[k].deferred.is_empty() {
+                        let cut = hit.map(|h| h.key()).unwrap_or((u32::MAX, u32::MAX));
+                        let mut aap_reset = false;
+                        let mut req_cache = None;
+                        for &(ord, pos) in &res[k].deferred {
+                            if (pos, ord) >= cut {
+                                break;
+                            }
+                            debug_assert_ne!(blk.class[ord as usize], PENDING);
+                            if blk.class[ord as usize] != PRE {
+                                continue;
+                            }
+                            let req = *req_cache.get_or_insert_with(|| ctx.required(len, None, wls.get(k).skip, 0));
+                            let w = &mut self.workers[0];
+                            if !aap_reset {
+                                w.aap_ready = false;
+                                w.aapc_ready = false;
+                                aap_reset = true;
+                            }
+                            let rep_seq = self.s.seq[blk.seq[ord as usize] as usize];
+                            if let Some((ident, cov)) = w.eval(ctx, &req, self.s.seq[id], rep_seq, false, None) {
+                                hit = Some(Hit { ident, pos, ord, minus: false, cov });
+                                break;
+                            }
+                        }
+                    }
                     let st = &mut self.st[id];
                     let mut became_rep = false;
                     if let Some(h) = hit {
@@ -754,13 +855,13 @@ impl<'a> Engine<'a> {
                         blk.cid[loc] = cid;
                         blk.live += 1;
                         blk.nrep += 1;
-                        blk.cd_size += npost(&wls[k]);
+                        blk.cd_size += npost(wls.get(k));
                         blk.last_len = Some(len);
                         became_rep = true;
                     }
                     if !became_rep {
                         blk.class[loc] = DEAD;
-                        blk.dead_postings += npost(&wls[k]) as usize;
+                        blk.dead_postings += npost(wls.get(k)) as usize;
                     }
                     if became_rep && (blk.cd_size >= lim.max_items || blk.nrep as i64 >= tmax) {
                         broke_at = Some(id + 1);
@@ -768,13 +869,24 @@ impl<'a> Engine<'a> {
                         break;
                     }
                 }
-                for (k, wl) in wls.iter().enumerate().take(ids.len()).skip(decided) {
+                for k in decided..ids.len() {
                     blk.class[first as usize + k] = DEAD;
-                    blk.dead_postings += npost(wl) as usize;
+                    blk.dead_postings += npost(wls.get(k)) as usize;
                 }
-                let fresh = blk.fresh();
-                if blk.dead_postings > blk.size() / 2 + 1_000_000 || fresh > (blk.size() - fresh) / 3 + 4_000_000 {
-                    blk.compact(threads);
+                if blk.external() {
+                    if blk.dead_postings > blk.size() / 2 + 1_000_000 {
+                        blk.compact(threads);
+                    }
+                } else {
+                    let sz = blk.size();
+                    let (dead_lim, fresh_lim) = if sz >= 100_000_000 {
+                        (6_000_000usize, 10_000_000usize)
+                    } else {
+                        ((sz / 6).clamp(2_000_000, 8_000_000), 20_000_000usize)
+                    };
+                    if blk.dead_postings > dead_lim || blk.fresh_words() > fresh_lim {
+                        blk.compact(threads);
+                    }
                 }
                 self.tm[3] += tq.elapsed().as_secs_f64();
             }

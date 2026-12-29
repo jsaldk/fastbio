@@ -2,7 +2,7 @@
 //! Produces exactly the candidate list of `Worker::count` (CD-HIT's CountWords) without
 //! posting lists: shared-word count = sum_w min(q[w], r[w]) over byte vectors.
 
-use crate::words::WordList;
+use crate::words::WordSlice;
 
 extern "C" {
     fn cdf_dense_scan(level: i32, q: *const u8, tab: *const u8, stride: usize, n: usize, thr: u32, cls: *const u8, out: *mut u32) -> usize;
@@ -51,7 +51,7 @@ impl DenseTable {
     }
 
     /// Append one sequence as the next local id.
-    pub fn push(&mut self, wl: &WordList) {
+    pub fn push(&mut self, wl: WordSlice<'_>) {
         let base = self.rows.len();
         self.rows.resize(base + self.stride, 0);
         let row = &mut self.rows[base..];

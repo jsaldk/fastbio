@@ -14,6 +14,12 @@ pub struct Scoring {
     pub matrix: [[i32; 23]; 23],
     pub gap: i32,
     pub ext_gap: i32,
+    pub raw_mat: [[i32; 32]; 23],
+    pub raw_mat8: [[i8; 32]; 23],
+    pub raw_gap: i32,
+    pub raw_ext: i32,
+    pub raw_max_abs: i32,
+    pub can_rescale: i32,
 }
 
 const BLOSUM62: [i32; 276] = [
@@ -69,7 +75,46 @@ impl Scoring {
                 upper[i] = bot[0][j];
             }
         }
-        Scoring { matrix: m, gap: MAX_SEQ as i32 * gap, ext_gap: MAX_SEQ as i32 * ext }
+        let mut s = Scoring {
+            matrix: m,
+            gap: MAX_SEQ as i32 * gap,
+            ext_gap: MAX_SEQ as i32 * ext,
+            raw_mat: [[0; 32]; 23],
+            raw_mat8: [[0; 32]; 23],
+            raw_gap: 0,
+            raw_ext: 0,
+            raw_max_abs: 0,
+            can_rescale: 0,
+        };
+        s.refresh_raw();
+        s
+    }
+    fn refresh_raw(&mut self) {
+        let scale = MAX_SEQ as i32;
+        if self.gap % scale != 0 || self.ext_gap % scale != 0 {
+            self.can_rescale = 0;
+            return;
+        }
+        let gr = self.gap / scale;
+        let er = self.ext_gap / scale;
+        let mut ma = gr.abs().max(er.abs());
+        for i in 0..23 {
+            for j in 0..23 {
+                let v = self.matrix[i][j];
+                if v % scale != 0 {
+                    self.can_rescale = 0;
+                    return;
+                }
+                let r = v / scale;
+                self.raw_mat[i][j] = r;
+                self.raw_mat8[i][j] = r.clamp(-128, 127) as i8;
+                ma = ma.max(r.abs());
+            }
+        }
+        self.raw_gap = gr;
+        self.raw_ext = er;
+        self.raw_max_abs = ma;
+        self.can_rescale = 1;
     }
     pub fn protein() -> Scoring {
         Scoring::from_lower(&BLOSUM62, 23, -11, -1)
@@ -99,6 +144,7 @@ impl Scoring {
         if let Some(g) = ext {
             s.ext_gap = MAX_SEQ as i32 * g;
         }
+        s.refresh_raw();
         s
     }
 }
@@ -193,6 +239,18 @@ impl Scratch {
     pub fn new() -> Scratch {
         Scratch { diag: Vec::new(), diag2: Vec::new(), dpk: Vec::new(), dpk32: Vec::new(), score: Vec::new(), back: Vec::new(), seqbuf: Vec::new() }
     }
+
+    pub fn shrink_oversized(&mut self, max_score_cap: usize) {
+        if self.score.capacity() > max_score_cap {
+            self.score = Vec::new();
+            self.back = Vec::new();
+            self.dpk = Vec::new();
+            self.dpk32 = Vec::new();
+            self.diag = Vec::new();
+            self.diag2 = Vec::new();
+            self.seqbuf = Vec::new();
+        }
+    }
 }
 
 #[repr(C)]
@@ -212,6 +270,12 @@ extern "C" {
         s2: *const u8,
         len2: i32,
         mat: *const i32,
+        raw_mat: *const i32,
+        raw_mat8: *const i8,
+        raw_gap: i32,
+        raw_ext: i32,
+        raw_max_abs: i32,
+        can_rescale: i32,
         gap: i64,
         ext: i64,
         band_left: i32,
@@ -263,6 +327,12 @@ pub fn band_align_c(
                 s2.as_ptr(),
                 s2.len() as i32,
                 mat.matrix.as_ptr() as *const i32,
+                mat.raw_mat.as_ptr() as *const i32,
+                mat.raw_mat8.as_ptr() as *const i8,
+                mat.raw_gap,
+                mat.raw_ext,
+                mat.raw_max_abs,
+                mat.can_rescale,
                 mat.gap as i64,
                 mat.ext_gap as i64,
                 band_left,
