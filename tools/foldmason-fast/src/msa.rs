@@ -598,7 +598,7 @@ fn total_upper_dp_cells(db: &StructDb) -> u64 {
     (sum_l * sum_l + sum_l2) / 2
 }
 
-fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<Vec<f64>, String> {
+fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistances, String> {
     let n = db.n();
     let sub_aa_m = SubMatrix::blosum62(opts.bitfactor_aa);
     let sub_3di_m = SubMatrix::mat3di(opts.bitfactor_3di);
@@ -687,30 +687,50 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<Vec<f64>, S
         }
     };
 
-    let mut self_scores = vec![1.0f64; n];
-    for i in 0..n {
-        self_scores[i] = (rows[i][0].max(1)) as f64;
-    }
-
-    let mut dist = vec![0.0f64; n * n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let raw = rows[i][j - i].max(0) as f64;
-            let denom = self_scores[i].min(self_scores[j]).max(1.0);
-            let sim = (raw / denom).clamp(0.0, 1.0);
-            let d = 1.0 - sim;
-            dist[i * n + j] = d;
-            dist[j * n + i] = d;
-        }
-    }
-    Ok(dist)
+    Ok(normalize_scores(rows))
 }
 
-fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
+// Row i stores d(i, i+1)..d(i, n-1). The diagonal is never read by
+// UPGMA. Consume each integer row as soon as its normalized row is ready.
+struct UpperDistances(Vec<Vec<f64>>);
+
+impl UpperDistances {
+    #[inline]
+    fn get(&self, a: usize, b: usize) -> f64 {
+        debug_assert_ne!(a, b);
+        let (i, j) = if a < b { (a, b) } else { (b, a) };
+        self.0[i][j - i - 1]
+    }
+
+    #[inline]
+    fn set(&mut self, a: usize, b: usize, value: f64) {
+        debug_assert_ne!(a, b);
+        let (i, j) = if a < b { (a, b) } else { (b, a) };
+        self.0[i][j - i - 1] = value;
+    }
+}
+
+fn normalize_scores(rows: Vec<Vec<i32>>) -> UpperDistances {
+    let self_scores: Vec<_> = rows.iter().map(|r| r[0].max(1) as f64).collect();
+    let mut dist = Vec::with_capacity(rows.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut upper = Vec::with_capacity(self_scores.len() - i - 1);
+        for j in (i + 1)..self_scores.len() {
+            let raw = row[j - i].max(0) as f64;
+            let denom = self_scores[i].min(self_scores[j]).max(1.0);
+            let sim = (raw / denom).clamp(0.0, 1.0);
+            upper.push(1.0 - sim);
+        }
+        dist.push(upper);
+    }
+    UpperDistances(dist)
+}
+
+fn build_upgma_tree(mut dist: UpperDistances) -> GuideTree {
+    let n = dist.0.len();
     if n == 1 {
         return GuideTree::Leaf(0);
     }
-    let mut dist = dist_in.to_vec();
     let mut active = vec![true; n];
     let mut sizes = vec![1usize; n];
     let mut nodes: Vec<Option<GuideTree>> = (0..n).map(|i| Some(GuideTree::Leaf(i))).collect();
@@ -718,13 +738,13 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
     // Per-row cached minimum over active j > i, preserving exact (d asc, i asc, j asc) tie-breaking.
     let mut row_min_d = vec![f64::INFINITY; n];
     let mut row_min_j = vec![0usize; n];
-    let recompute_row = |i: usize, dist: &[f64], active: &[bool]| -> (f64, usize) {
+    let recompute_row = |i: usize, dist: &UpperDistances, active: &[bool]| -> (f64, usize) {
         let mut bd = f64::INFINITY;
         let mut bj = 0usize;
-        let row = &dist[i * n..(i + 1) * n];
-        for j in (i + 1)..n {
-            if active[j] && row[j] < bd {
-                bd = row[j];
+        for (offset, &d) in dist.0[i].iter().enumerate() {
+            let j = i + 1 + offset;
+            if active[j] && d < bd {
+                bd = d;
                 bj = j;
             }
         }
@@ -758,9 +778,8 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
             if !active[k] || k == best_i {
                 continue;
             }
-            let dk = (si * dist[best_i * n + k] + sj * dist[best_j * n + k]) / ssum;
-            dist[best_i * n + k] = dk;
-            dist[k * n + best_i] = dk;
+            let dk = (si * dist.get(best_i, k) + sj * dist.get(best_j, k)) / ssum;
+            dist.set(best_i, k, dk);
         }
         nodes[best_i] = Some(GuideTree::Node(Box::new(li), Box::new(lj)));
         sizes[best_i] += sizes[best_j];
@@ -780,7 +799,7 @@ fn build_upgma_tree(n: usize, dist_in: &[f64]) -> GuideTree {
                 row_min_d[k] = kd;
                 row_min_j[k] = kj;
             } else if k < best_i {
-                let dk = dist[k * n + best_i];
+                let dk = dist.get(k, best_i);
                 if dk < row_min_d[k] || (dk == row_min_d[k] && best_i < row_min_j[k]) {
                     row_min_d[k] = dk;
                     row_min_j[k] = best_i;
@@ -1228,7 +1247,7 @@ pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, Stri
         if opts.verbosity >= 3 {
             eprintln!("Generating guide tree");
         }
-        build_upgma_tree(n, &dist)
+        build_upgma_tree(dist)
     };
 
     let newick = tree.to_newick(&names);
@@ -1392,6 +1411,45 @@ mod tests {
         nodes.into_iter().flatten().next().unwrap()
     }
 
+    fn pack(n: usize, square: &[f64]) -> UpperDistances {
+        UpperDistances((0..n).map(|i| square[i*n+i+1..(i+1)*n].to_vec()).collect())
+    }
+
+    #[test]
+    fn consuming_triangle_matches_dense_normalization_and_tree() {
+        for n in [1usize, 2, 3, 7, 16, 31, 64] {
+            let names: Vec<_> = (0..n).map(|i| format!("n{i}")).collect();
+            for seed in 0..8 {
+                let rows: Vec<Vec<i32>> = (0..n).map(|i| {
+                    (i..n).map(|j| ((17*i + 31*j + i*j) * seed % 23) as i32 - 4).collect()
+                }).collect();
+                let mut square = vec![0.0; n*n];
+                for i in 0..n {
+                    for j in i+1..n {
+                        let denom = rows[i][0].min(rows[j][0]).max(1) as f64;
+                        let raw = rows[i][j-i].max(0) as f64;
+                        let d = 1.0 - (raw / denom).clamp(0.0, 1.0);
+                        square[i*n+j] = d;
+                        square[j*n+i] = d;
+                    }
+                }
+                let upper = normalize_scores(rows);
+                assert_eq!(upper.0.iter().map(Vec::len).sum::<usize>(), n*(n-1)/2);
+                for i in 0..n {
+                    for j in i+1..n {
+                        assert_eq!(upper.get(i, j).to_bits(), square[i*n+j].to_bits());
+                        assert_eq!(upper.get(j, i).to_bits(), square[i*n+j].to_bits());
+                    }
+                }
+                assert_eq!(
+                    build_upgma_tree(upper).to_newick(&names),
+                    naive_upgma(n, &square).to_newick(&names),
+                    "n={n} seed={seed}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn newick_round_trip() {
         let names = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
@@ -1401,7 +1459,7 @@ mod tests {
             0.8, 0.85, 0.0, 0.2, //
             0.9, 0.92, 0.2, 0.0, //
         ];
-        let tree = build_upgma_tree(4, &dist);
+        let tree = build_upgma_tree(pack(4, &dist));
         let nw = tree.to_newick(&names);
         assert_eq!(nw, "((a,b),(c,d));");
         let parsed = parse_newick(&nw, &names).expect("parse newick");
@@ -1433,7 +1491,7 @@ mod tests {
                 dist[j * n + i] = d;
             }
         }
-        let fast = build_upgma_tree(n, &dist).to_newick(&names);
+        let fast = build_upgma_tree(pack(n, &dist)).to_newick(&names);
         let naive = naive_upgma(n, &dist).to_newick(&names);
         assert_eq!(fast, naive);
     }

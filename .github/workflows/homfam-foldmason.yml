@@ -1,0 +1,46 @@
+name: FoldMason triangular distance memory and parity
+on:
+  pull_request:
+    paths:
+      - "tools/foldmason-fast/**"
+      - ".github/workflows/homfam-foldmason.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test and build CPU binaries against the frozen baseline
+        run: |
+          set -euo pipefail
+          git fetch -q --no-tags --depth=1 https://github.com/jsaldk/fastbio.git 262b2dca8e17850554d390925573c661264e8fc5
+          mkdir baseline
+          git archive FETCH_HEAD tools/foldmason-fast | tar -xf - -C baseline
+          (cd tools/foldmason-fast && cargo test --locked --release --lib)
+          mkdir -p baseline/tools/foldmason-fast/examples
+          cp tools/foldmason-fast/examples/triangle_rss.rs baseline/tools/foldmason-fast/examples/
+          for root in baseline .; do
+            (cd "$root/tools/foldmason-fast" && cargo build --locked --release --example triangle_rss)
+          done
+          cp baseline/tools/foldmason-fast/target/release/examples/triangle_rss current
+          cp tools/foldmason-fast/target/release/examples/triangle_rss candidate
+      - name: Compare CPU guide tree and both raw alignments on synthetic chains
+        run: |
+          set -euo pipefail
+          for run in 0 1 2 3; do
+            order=(current candidate)
+            if ((run % 2 == 0)); then order=(candidate current); fi
+            for kind in "${order[@]}"; do
+              /usr/bin/time -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "$kind.$run"
+            done
+            for suffix in .nw _aa.fa _3di.fa; do
+              test -s "current.$run$suffix"
+              cmp "current.0$suffix" "current.$run$suffix"
+              cmp "current.$run$suffix" "candidate.$run$suffix"
+              sha256sum "candidate.$run$suffix"
+            done
+          done
