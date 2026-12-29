@@ -914,12 +914,12 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
             break;
         }
         let njr: &Nj = nj;
-        let results: Vec<std::sync::Mutex<Option<([f64; 3], f64)>>> =
-            (0..tasks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let mut results: Vec<Option<([f64; 3], f64)>> = vec![None; tasks.len()];
         // Keep only eligible site logs until the batch runs. The CPU path
         // does not retain site arrays or allocate a device staging buffer.
-        let site_logs: Vec<std::sync::Mutex<Option<[Vec<f64>; 3]>>> =
-            (0..if offload { tasks.len() } else { 0 }).map(|_| std::sync::Mutex::new(None)).collect();
+        let mut site_logs: Vec<Option<[Vec<f64>; 3]>> = (0..if offload { tasks.len() } else { 0 }).map(|_| None).collect();
+        let res_ptr = crate::pool::SyncMut::new(results.as_mut_ptr());
+        let sl_ptr = crate::pool::SyncMut::new(site_logs.as_mut_ptr());
         let run_one = |k: usize| {
             let (_, profs, len) = &tasks[k];
             let profiles = refs4(profs);
@@ -965,17 +965,17 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
                 for sites in &mut sl {
                     for x in sites { *x = x.ln(); }
                 }
-                *site_logs[k].lock().unwrap() = Some(sl);
+                unsafe { *sl_ptr.at(k) = Some(sl) };
             }
-            *results[k].lock().unwrap() = Some((loglk, support));
+            unsafe { *res_ptr.at(k) = Some((loglk, support)) };
         };
         crate::pool::par_chunks(tasks.len(), &run_one);
         if let Some(sh) = &mut gpu_sh {
             let mut input = Vec::with_capacity(tasks.len() * 3 * (n_pos + 1));
             let mut eligible = Vec::with_capacity(tasks.len());
-            for (k, logs) in site_logs.iter().enumerate() {
-                if let Some(sites) = logs.lock().unwrap().take() {
-                    let (ll, _) = results[k].lock().unwrap().unwrap();
+            for (k, logs) in site_logs.iter_mut().enumerate() {
+                if let Some(sites) = logs.take() {
+                    let (ll, _) = results[k].unwrap();
                     input.extend_from_slice(&ll);
                     for row in sites { input.extend_from_slice(&row); }
                     eligible.push(k);
@@ -985,8 +985,7 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
                 let mut counts = vec![0i32; eligible.len()];
                 sh.run(&input, &mut counts);
                 for (k, count) in eligible.into_iter().zip(counts) {
-                    let mut result = results[k].lock().unwrap();
-                    let (_, support) = result.as_mut().unwrap();
+                    let (_, support) = results[k].as_mut().unwrap();
                     let gpu = count as f64 / n_bootstrap as f64;
                     if check {
                         assert_eq!(gpu.to_bits(), support.to_bits(), "CUDA SH mismatch at node {}", tasks[k].0);
@@ -999,7 +998,7 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
         for (k, (node, profs, _)) in tasks.iter().enumerate() {
             let node = *node;
             let profiles = refs4(profs);
-            let (loglk, support) = results[k].lock().unwrap().take().unwrap();
+            let (loglk, support) = results[k].take().unwrap();
             let choice = best_choice(&loglk);
             let bad_split = loglk[choice] > loglk[ABVSCD] + o.tree_log_lk_delta; /* ignore small changes in likelihood */
 

@@ -15,13 +15,13 @@ thread_local! {
 }
 
 /// Positions per parallel chunk.
-const CHUNK: usize = 128;
+const CHUNK: usize = 512;
 /// Profiles shorter than this are handled on the calling thread. Only 20-state
 /// profiles are split: for 4 states the sequential fold dominates and the
 /// prefix scan plus fork-join would cost more than the pieces.
-const MIN_PAR_POS: usize = 1024;
+const MIN_PAR_POS: usize = 4096;
 /// 4-state profiles: the split pays off only for long alignments.
-const MIN_PAR_POS_NT: usize = 4096;
+const MIN_PAR_POS_NT: usize = 8192;
 
 #[derive(Clone, Copy)]
 struct SyncPtr<T>(*mut T);
@@ -83,7 +83,7 @@ pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&Di
     }
     let g = pd_args(p1, p2, dmat, nc);
     let (mut top, mut denom) = (0.0f64, 0.0f64);
-    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
+    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::avail_threads() > 1 {
         let mut offs = PD_OFFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
         let mut w = PD_W.with(|b| std::mem::take(&mut *b.borrow_mut()));
         let mut pc = PD_PC.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -138,7 +138,7 @@ pub fn average_vectors(p1: &Profile, p2: &Profile, out: &mut Profile, np: usize,
         eigentot: dmat.map(|d| d.eigentot.as_ptr()).unwrap_or(std::ptr::null()),
         tol: F_POST_TOTAL_TOLERANCE,
     };
-    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::n_threads() > 1 {
+    if (nc == MAXCODES || np >= MIN_PAR_POS_NT) && np >= MIN_PAR_POS && pool::avail_threads() > 1 {
         let mut offs = PD_OFFS.with(|b| std::mem::take(&mut *b.borrow_mut()));
         prefix_into(p1, p2, Some((&out.weights, &out.codes)), np, &mut offs);
         let n_chunks = offs.len() - 1;

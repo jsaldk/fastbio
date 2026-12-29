@@ -909,7 +909,16 @@ fn optimize_pair_length(pair1: &Profile, pair2: &Profile, xguess: f64, n_pos: i3
 pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Profile, n_pos: i32,
                            transmat: Option<&TransMat>, rates: &Rates, branch_lengths: &mut [f64; 5],
                            p_star_test: Option<&mut bool>, site_likelihoods: Option<&mut [f64]>) -> f64 {
+    ml_quartet_optimize_inner(p_a, p_b, p_c, p_d, n_pos, transmat, rates, branch_lengths, p_star_test, site_likelihoods,
+                              None)
+}
+
+fn ml_quartet_optimize_inner(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Profile, n_pos: i32,
+                             transmat: Option<&TransMat>, rates: &Rates, branch_lengths: &mut [f64; 5],
+                             p_star_test: Option<&mut bool>, site_likelihoods: Option<&mut [f64]>,
+                             cancel: Option<&std::sync::atomic::AtomicBool>) -> f64 {
     let o = opts();
+    let cancelled = || cancel.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed));
     let mut start_length = [0.0f64; 5];
     for j in 0..5 {
         start_length[j] = branch_lengths[j];
@@ -926,10 +935,20 @@ pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Pr
         *st = false;
     }
 
+    if cancelled() {
+        return 0.0;
+    }
+
     /* First optimize internal branch, then branch to A, B, C, D, in turn
        May use star test to quit after internal branch */
     let p_ab = posterior_profile(p_a, p_b, branch_lengths[LEN_A], branch_lengths[LEN_B], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     let p_cd = posterior_profile(p_c, p_d, branch_lengths[LEN_C], branch_lengths[LEN_D], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_I] = optimize_pair_length(&p_ab, &p_cd, branch_lengths[LEN_I], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
 
@@ -943,24 +962,54 @@ pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Pr
             return -negloglk + off;
         }
     }
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_ab);
     let p_bcd = posterior_profile(p_b, &p_cd, branch_lengths[LEN_B], branch_lengths[LEN_I], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_A] = optimize_pair_length(p_a, &p_bcd, branch_lengths[LEN_A], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_bcd);
     let p_acd = posterior_profile(p_a, &p_cd, branch_lengths[LEN_A], branch_lengths[LEN_I], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_B] = optimize_pair_length(p_b, &p_acd, branch_lengths[LEN_B], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_acd);
     drop(p_cd);
     let p_ab = posterior_profile(p_a, p_b, branch_lengths[LEN_A], branch_lengths[LEN_B], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     let p_abd = posterior_profile(&p_ab, p_d, branch_lengths[LEN_I], branch_lengths[LEN_D], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_C] = optimize_pair_length(p_c, &p_abd, branch_lengths[LEN_C], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_abd);
     let p_abc = posterior_profile(&p_ab, p_c, branch_lengths[LEN_I], branch_lengths[LEN_C], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_D] = optimize_pair_length(p_d, &p_abc, branch_lengths[LEN_D], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
 
     /* Compute the total quartet likelihood
        PairLogLk(ABC,D) + PairLogLk(AB,C) + PairLogLk(A,B) */
@@ -1010,28 +1059,45 @@ pub fn ml_quartet_nni(profiles: [&Profile; 4], transmat: Option<&TransMat>, rate
 
     let mut i_round = 0;
     while i_round < n_rounds {
-        if crate::accel::fast_paths() && crate::pool::n_threads() > 1 {
+        if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 {
             /* The three topologies of a round are independent: optimise them
                concurrently. AC/AD are speculative when the star test may end
-               the round; their operation counters are committed only if used. */
-            use std::sync::Mutex;
-            let slots: [Mutex<Option<(f64, [f64; 5], bool, counters::Deltas)>>; 3] =
-                [Mutex::new(None), Mutex::new(None), Mutex::new(None)];
+               the round; cancel them immediately on star hit and commit their
+               operation counters only if used. */
+            use std::sync::atomic::{AtomicBool, Ordering};
+            type QRes = Option<(f64, [f64; 5], bool, counters::Deltas)>;
+            let mut slots: [QRes; 3] = [None, None, None];
+            let sp = crate::pool::SyncMut::new(slots.as_mut_ptr());
+            let cancel = AtomicBool::new(false);
             let inputs = [(1usize, 2usize, 3usize, len_ab_vs_cd), (2, 1, 3, len_ac_vs_bd), (3, 2, 1, len_ad_vs_bc)];
-            let want = [true, b_consider_ac, b_consider_ad];
-            let tasks: Vec<usize> = (0..3).filter(|&t| want[t]).collect();
-            crate::pool::par_chunks(tasks.len(), &|k| {
+            let mut tasks = [0usize; 3];
+            let mut n_tasks = 0usize;
+            tasks[n_tasks] = 0;
+            n_tasks += 1;
+            if b_consider_ac {
+                tasks[n_tasks] = 1;
+                n_tasks += 1;
+            }
+            if b_consider_ad {
+                tasks[n_tasks] = 2;
+                n_tasks += 1;
+            }
+            crate::pool::par_chunks(n_tasks, &|k| {
                 let t = tasks[k];
                 let (b, c, d, mut lens) = inputs[t];
                 let mut star = false;
                 let star_arg = if t == 0 && b_fast { Some(&mut star) } else { None };
+                let cancel_arg = if t != 0 && b_fast { Some(&cancel) } else { None };
                 let (v, deltas) = counters::capture(|| {
-                    ml_quartet_optimize(profiles[0], profiles[b], profiles[c], profiles[d], n_pos, transmat, rates,
-                                        &mut lens, star_arg, None)
+                    ml_quartet_optimize_inner(profiles[0], profiles[b], profiles[c], profiles[d], n_pos, transmat,
+                                              rates, &mut lens, star_arg, None, cancel_arg)
                 });
-                *slots[t].lock().unwrap() = Some((v, lens, star, deltas));
+                if t == 0 && star {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                unsafe { *sp.at(t) = Some((v, lens, star, deltas)) };
             });
-            let (v, lens, star, deltas) = slots[0].lock().unwrap().take().unwrap();
+            let (v, lens, star, deltas) = slots[0].take().unwrap();
             counters::commit(deltas);
             len_ab_vs_cd = lens;
             criteria[ab] = v - penalty[ab];
@@ -1042,14 +1108,12 @@ pub fn ml_quartet_nni(profiles: [&Profile; 4], transmat: Option<&TransMat>, rate
                 len[LEN_I] = len_ab_vs_cd[LEN_I];
                 return Nni::ABvsCD;
             }
-            let r1 = slots[1].lock().unwrap().take();
-            if let Some((v, lens, _, deltas)) = r1 {
+            if let Some((v, lens, _, deltas)) = slots[1].take() {
                 counters::commit(deltas);
                 len_ac_vs_bd = lens;
                 criteria[ac] = v - penalty[ac];
             }
-            let r2 = slots[2].lock().unwrap().take();
-            if let Some((v, lens, _, deltas)) = r2 {
+            if let Some((v, lens, _, deltas)) = slots[2].take() {
                 counters::commit(deltas);
                 len_ad_vs_bc = lens;
                 criteria[ad] = v - penalty[ad];
@@ -1171,22 +1235,31 @@ fn tree_log_lk_par(nj: &Nj, mut site_likelihood: Option<&mut [f64]>, mut site_lo
     let want_sites = site_likelihood.is_some();
     let batch = (crate::pool::n_threads() * 4).max(8);
     let mut loglk = 0.0f64;
+    let mut lk_vals = vec![0.0f64; batch];
+    let mut site_slab = if want_sites { vec![1.0f64; batch * np] } else { Vec::new() };
     for chunk in order.chunks(batch) {
-        let slots: Vec<std::sync::Mutex<Option<(f64, Vec<f64>)>>> = chunk.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let lp = crate::pool::SyncMut::new(lk_vals.as_mut_ptr());
+        let sp = crate::pool::SyncMut::new(site_slab.as_mut_ptr());
         crate::pool::par_blocks(chunk.len(), &|k| {
             let node = chunk[k];
             assert!(nj.child[node as usize].n_child >= 2);
             let children = nj.child[node as usize].child;
             let (c0, c1) = (children[0] as usize, children[1] as usize);
-            let mut ones = if want_sites { vec![1.0f64; np] } else { Vec::new() };
+            let site_opt = if want_sites {
+                let s = unsafe { std::slice::from_raw_parts_mut(sp.at(k * np), np) };
+                s.fill(1.0);
+                Some(s)
+            } else {
+                None
+            };
             let l = pair_log_lk(nj.prof(children[0]), nj.prof(children[1]), nj.branchlength[c0] + nj.branchlength[c1],
-                                nj.n_pos, transmat, &nj.rates, if want_sites { Some(&mut ones[..]) } else { None });
-            *slots[k].lock().unwrap() = Some((l, ones));
+                                nj.n_pos, transmat, &nj.rates, site_opt);
+            unsafe { *lp.at(k) = l };
         });
         for (k, &node) in chunk.iter().enumerate() {
-            let (loglkchild, factors) = slots[k].lock().unwrap().take().expect("pair loglk computed");
-            loglk += loglkchild;
+            loglk += lk_vals[k];
             if let (Some(sl), Some(slk)) = (site_likelihood.as_deref_mut(), site_loglk.as_deref_mut()) {
+                let factors = &site_slab[k * np..(k + 1) * np];
                 for i in 0..np {
                     sl[i] *= factors[i];
                 }
@@ -1776,16 +1849,17 @@ fn recompute_by_height(nj: &mut Nj, make: &(dyn Fn(&Nj, i32) -> ProfileRef + Syn
         for &node in level {
             nj.profiles[node as usize] = None;
         }
-        let slots: Vec<std::sync::Mutex<Option<ProfileRef>>> = level.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let mut slots: Vec<Option<ProfileRef>> = vec![None; level.len()];
         {
             let nj_ref: &Nj = nj;
+            let sp = crate::pool::SyncMut::new(slots.as_mut_ptr());
             crate::pool::par_blocks(level.len(), &|k| {
                 let p = make(nj_ref, level[k]);
-                *slots[k].lock().unwrap() = Some(p);
+                unsafe { *sp.at(k) = Some(p) };
             });
         }
         for (k, &node) in level.iter().enumerate() {
-            nj.profiles[node as usize] = Some(slots[k].lock().unwrap().take().expect("profile computed"));
+            nj.profiles[node as usize] = Some(slots[k].take().expect("profile computed"));
         }
     }
 }

@@ -17,10 +17,12 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Below this many positions everything runs on the calling thread.
-const MIN_PAR_POS_AA: usize = 256;
+const MIN_PAR_POS_LK_AA: usize = 2048;
+const MIN_TASK_POS_LK_AA: usize = 1024;
+const MIN_PAR_POS_POST_AA: usize = 2048;
+const MIN_TASK_POS_POST_AA: usize = 1024;
 const MIN_PAR_POS_NT: usize = 4096;
-/// Minimum positions per parallel task.
-const MIN_TASK_POS: usize = 64;
+const MIN_TASK_POS_NT: usize = 1024;
 
 thread_local! {
     static OFFS_BUF: RefCell<Vec<[usize; 3]>> = const { RefCell::new(Vec::new()) };
@@ -76,13 +78,19 @@ fn has_vec(w: f64, c: u8) -> bool {
 /// at `start`; `out_vec(w1, c1, w2, c2)` says whether a position produces an
 /// output vector. Each job returns how many output vectors it wrote; the total
 /// is returned.
-fn drive(p1: &Profile, p2: &Profile, np: usize, min_par: usize, out_vec: &(dyn Fn(f64, u8, f64, u8) -> bool + Sync),
-         job: &(dyn Fn(usize, usize, [usize; 3]) -> usize + Sync)) -> usize {
-    let nt = pool::n_threads();
+fn drive<F, J>(p1: &Profile, p2: &Profile, np: usize, min_par: usize, min_task: usize, out_vec: F, job: J) -> usize
+where
+    F: Fn(f64, u8, f64, u8) -> bool + Sync,
+    J: Fn(usize, usize, [usize; 3]) -> usize + Sync,
+{
+    let nt = pool::avail_threads();
     if np < min_par || nt <= 1 {
         return job(0, np, [0, 0, 0]);
     }
-    let n_tasks = nt.min(np / MIN_TASK_POS).max(1);
+    let n_tasks = nt.min(np / min_task).max(1);
+    if n_tasks <= 1 {
+        return job(0, np, [0, 0, 0]);
+    }
     let len = (np + n_tasks - 1) / n_tasks;
     let mut offs = OFFS_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
     offs.clear();
@@ -120,7 +128,10 @@ fn not_gapgap(w1: f64, c1: u8, w2: f64, c2: u8) -> bool {
 /// Output vector buffer of exactly the size the output profile needs (positions where
 /// `out_vec` holds): one allocation per profile and no shrinking, which kept freed tails
 /// as heap holes (up to ~2x upstream peak RSS).
-fn out_buffer(p1: &Profile, p2: &Profile, np: usize, nc: usize, out_vec: &dyn Fn(f64, u8, f64, u8) -> bool) -> Vec<f64> {
+fn out_buffer<F>(p1: &Profile, p2: &Profile, np: usize, nc: usize, out_vec: F) -> Vec<f64>
+where
+    F: Fn(f64, u8, f64, u8) -> bool,
+{
     let (w1, c1, w2, c2) = (&p1.weights[..np], &p1.codes[..np], &p2.weights[..np], &p2.codes[..np]);
     let mut n = 0usize;
     for i in 0..np {
@@ -147,7 +158,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
     let mats = aa_mats(tm);
     let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let mut out_weights: Vec<f64> = vec![1.0; np];
-    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 20, &not_gapgap);
+    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 20, not_gapgap);
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
         w2: p2.weights.as_ptr(),
@@ -182,7 +193,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
         }
         used[2] as usize
     };
-    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_AA, &not_gapgap, &job);
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_POST_AA, MIN_TASK_POS_POST_AA, not_gapgap, job);
     let out_vectors = exact(out_vectors, n_vec_out * 20);
     let f = fail.load(std::sync::atomic::Ordering::Relaxed);
     assert!(f == usize::MAX, "fPostTot > fPostTotalTolerance (position {})", f);
@@ -258,8 +269,12 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         expeigen: expeigen_rates.as_ptr(),
         ratecat: rates.ratecat.as_ptr(),
     };
-    let min_par = if nc == MAXCODES { MIN_PAR_POS_AA } else { MIN_PAR_POS_NT };
-    if np < min_par || pool::n_threads() <= 1 {
+    let (min_par, min_task) = if nc == MAXCODES {
+        (MIN_PAR_POS_LK_AA, MIN_TASK_POS_LK_AA)
+    } else {
+        (MIN_PAR_POS_NT, MIN_TASK_POS_NT)
+    };
+    if np < min_par || pool::avail_threads() <= 1 {
         let mut used = 0i64;
         let r = unsafe { kernels::ft_lk_mat_serial(&args, 0, np as i32, site_ptr, &mut used) };
         assert!(!r.is_nan(), "lkAB > 0");
@@ -284,7 +299,7 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         }
         0
     };
-    drive(p_a, p_b, np, min_par, &|_, _, _, _| false, &job);
+    drive(p_a, p_b, np, min_par, min_task, |_, _, _, _| false, job);
     let r = fold_lk(&buf, false);
     LK_BUF.with(|b| *b.borrow_mut() = buf);
     counters::inc(&counters::N_LK_COMPUTE);
@@ -310,7 +325,7 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
         pdiff: p_diff.as_ptr(),
         ratecat: rates.ratecat.as_ptr(),
     };
-    if np < MIN_PAR_POS_NT || pool::n_threads() <= 1 {
+    if np < MIN_PAR_POS_NT || pool::avail_threads() <= 1 {
         let mut used = 0i64;
         let r = unsafe { kernels::ft_lk_jc_serial(&args, 0, np as i32, site_ptr, &mut used) };
         assert!(!r.is_nan(), "lkAB > 0");
@@ -335,7 +350,7 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
         }
         0
     };
-    drive(p_a, p_b, np, MIN_PAR_POS_NT, &|_, _, _, _| false, &job);
+    drive(p_a, p_b, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, |_, _, _, _| false, job);
     let r = fold_lk(&buf, true);
     LK_BUF.with(|b| *b.borrow_mut() = buf);
     counters::inc(&counters::N_LK_COMPUTE);
@@ -350,7 +365,7 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
     let np = n_pos as usize;
     let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let mut out_weights: Vec<f64> = vec![1.0; np];
-    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, &not_gapgap);
+    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, not_gapgap);
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
         w2: p2.weights.as_ptr(),
@@ -385,7 +400,7 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
         }
         used[2] as usize
     };
-    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &not_gapgap, &job);
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, not_gapgap, job);
     let f = fail.load(std::sync::atomic::Ordering::Relaxed);
     assert!(f == usize::MAX, "fPostTot > fPostTotalTolerance (position {})", f);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
@@ -420,7 +435,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         let simple = !has_vec(w1, c1) & !has_vec(w2, c2) & ((c1 == NOCODE) | (c2 == NOCODE) | (c1 == c2));
         !simple
     };
-    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, &out_vec);
+    let mut out_vectors: Vec<f64> = out_buffer(p1, p2, np, 4, out_vec);
     if verbose <= 1 {
         let args = kernels::PostJcArgs {
             w1: p1.weights.as_ptr(),
@@ -448,7 +463,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
             unsafe { kernels::ft_post_jc_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
             used[2] as usize
         };
-        let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &out_vec, &job);
+        let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, out_vec, job);
         let out_vectors = exact(out_vectors, n_vec_out * 4);
         return finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out);
     }
@@ -556,7 +571,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         }
         ivo - ivo_start
     };
-    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, &out_vec, &job);
+    let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, out_vec, job);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
     finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out)
 }

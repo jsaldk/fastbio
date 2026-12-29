@@ -164,18 +164,15 @@ pub fn corrected_pair_distances(profiles: &[&Profile], dmat: Option<&DistanceMat
             i_hit += 1;
         }
     }
-    if crate::accel::fast_paths() && crate::pool::n_threads() > 1 {
-        /* independent distances: one task each (results land in fixed slots) */
-        let slots: [std::sync::Mutex<BestHit>; 6] = Default::default();
+    if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 && n_pos >= 128 {
+        /* independent distances: one task each (results land in disjoint slots) */
+        let hp = crate::pool::SyncMut::new(hit.as_mut_ptr());
         crate::pool::par_chunks(i_hit, &|k| {
             let (i, j) = pairs[k];
             let mut h = BestHit::default();
             profile_dist(profiles[i], profiles[j], n_pos, dmat, &mut h);
-            *slots[k].lock().unwrap() = h;
+            unsafe { *hp.at(k) = h };
         });
-        for k in 0..i_hit {
-            hit[k] = *slots[k].lock().unwrap();
-        }
     } else {
         for k in 0..i_hit {
             let (i, j) = pairs[k];
@@ -559,7 +556,7 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
             nv
         };
         const CODES_CHUNK: usize = 2048;
-        out.n_vectors = if n >= 2 * CODES_CHUNK && crate::pool::n_threads() > 1 {
+        out.n_vectors = if n >= 2 * CODES_CHUNK && crate::pool::avail_threads() > 1 {
             /* elementwise, with an integer count: chunked in parallel */
             let n_chunks = (n + CODES_CHUNK - 1) / CODES_CHUNK;
             let counts: Vec<std::sync::atomic::AtomicI32> = (0..n_chunks).map(|_| Default::default()).collect();
@@ -702,7 +699,7 @@ pub fn out_profile(profiles: &[&Profile], n_pos: i32, n_constraints: i32, dmat: 
 
     let inweight = 1.0 / n_profiles as f64; /* The maximal output weight is 1.0 */
 
-    if crate::accel::fast_paths() && crate::pool::n_threads() > 1 && o.verbose <= 10 && n >= 256 {
+    if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 && o.verbose <= 10 && n >= 256 {
         out_profile_par(profiles, &mut out, n, inweight, dmat, n_codes);
     } else {
         out_profile_serial(profiles, &mut out, n, inweight, dmat, n_codes);
