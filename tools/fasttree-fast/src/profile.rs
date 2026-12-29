@@ -99,6 +99,26 @@ pub fn seq_dist(codes1: &[u8], codes2: &[u8], n_pos: i32, dmat: Option<&Distance
     let mut n_use: i32 = 0;
     let n = n_pos as usize;
     let (codes1, codes2) = (&codes1[..n], &codes2[..n]);
+    #[cfg(feature = "leaf-mask")]
+    if n >= 32 {
+        extern "C" {
+            fn ft_seq_mask(a: *const u8, b: *const u8, n: i32,
+                           matrix: *const f64, top: *mut f64) -> i32;
+        }
+        let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
+        // SAFETY: slices have n bytes. Matrix is absent or exactly 20x20
+        // contiguous doubles. The kernel checks indices and writes one sum.
+        const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
+        let used = unsafe {
+            ft_seq_mask(codes1.as_ptr(), codes2.as_ptr(), n_pos, matrix, &mut top)
+        };
+        if used >= 0 {
+            hit.weight = used as f64;
+            hit.dist = if used > 0 { top / used as f64 } else { 1.0 };
+            counters::inc(&counters::SEQ_OPS);
+            return;
+        }
+    }
     match dmat {
         None => {
             /* integer counts: branch-free, vectorised */
@@ -1003,6 +1023,38 @@ mod tests {
         ("N.cpd4", 0x3fd8068f710ef74a),
         ("N.cpd5", 0x3fbea8b2760e2185),
     ];
+
+    #[cfg(feature = "leaf-mask")]
+    #[test]
+    fn leaf_mask_matches_ordered_distance() {
+        let _g = crate::opts::test_guard();
+        let mut matrix = DistanceMatrix::default();
+        for (i, row) in matrix.distances.iter_mut().enumerate() {
+            for (j, score) in row.iter_mut().enumerate() {
+                *score = ((i * 13 + j) % 29) as f64 / 7.0;
+            }
+        }
+        let a: Vec<u8> = (0..515).map(|i| if i % 7 == 0 { NOCODE } else { (i % 20) as u8 }).collect();
+        let b: Vec<u8> = (0..515).map(|i| if i % 5 == 0 { NOCODE } else { (i % 13) as u8 }).collect();
+        for n in [0, 1, 31, 32, 33, 63, 64, 65, 256, 515] {
+            for dm in [Some(&matrix), None] {
+                let (mut top, mut used) = (0.0_f64, 0_usize);
+                for (&x, &y) in a[..n].iter().zip(&b[..n]) {
+                    if x == NOCODE || y == NOCODE { continue; }
+                    used += 1;
+                    top += match dm {
+                        Some(d) => d.distances[x as usize][y as usize],
+                        None => (x != y) as u8 as f64,
+                    };
+                }
+                let mut hit = BestHit::default();
+                seq_dist(&a, &b, n as i32, dm, &mut hit);
+                let dist = if used == 0 { 1.0 } else { top / used as f64 };
+                assert_eq!(hit.weight.to_bits(), (used as f64).to_bits());
+                assert_eq!(hit.dist.to_bits(), dist.to_bits());
+            }
+        }
+    }
 
     fn synthetic_dmat() -> DistanceMatrix {
         let mut dm = DistanceMatrix::default();
