@@ -12,6 +12,7 @@ use crate::tree::TreeStructure;
 use rayon::prelude::*;
 
 mod batches;
+mod wavefront;
 
 pub const DIR_D: u8 = 0;
 pub const DIR_H: u8 = 1;
@@ -355,7 +356,7 @@ fn dp_cell_edge(
     cont_h: i64,
     gap_corr_v: i64,
     cont_v: i64,
-    dp_row: &mut [u8],
+    dp_cell: &mut u8,
 ) {
     let pd = prev_d[j - 1];
     let th = prev_h[j - 1] + delta_t;
@@ -387,7 +388,7 @@ fn dp_cell_edge(
     };
     curr_v[j] = best_v;
 
-    dp_row[j] = dir_d | (dir_h << 2) | (dir_v << 4);
+    *dp_cell = dir_d | (dir_h << 2) | (dir_v << 4);
 }
 
 fn detect_single_ungapped(p1: &Profile, out_syms: &mut Vec<u8>) -> bool {
@@ -730,7 +731,7 @@ fn align_prof_prof_ordered(
                         j, t_slice[j], 0, gaps_p2_change[j],
                         h_start_slice[j], h_cont_slice[j],
                         v_gap_start[j], v_gap_cont[j],
-                        dp_row,
+                        &mut dp_row[j],
                     );
                 }
             } else if w2 >= 1 {
@@ -739,7 +740,7 @@ fn align_prof_prof_ordered(
                     1, t_slice[1], 0, gaps_p2_change[1],
                     h_start_slice[1], h_cont_slice[1],
                     v_gap_start[1], v_gap_cont[1],
-                    dp_row,
+                    &mut dp_row[1],
                 );
                 if w2 >= 2 {
                     unsafe {
@@ -866,7 +867,7 @@ fn align_prof_prof_ordered(
                             j, t_row[j], n2 * row_delta_t, gaps_p2_change[j] * col1_n_non_gaps,
                             n2 * row_h_start, n2 * row_h_cont,
                             v_gap_start[j] * col1_n_non_gaps, v_gap_cont[j] * col1_n_non_gaps,
-                            dp_row,
+                            &mut dp_row[j],
                         );
                     }
                 } else {
@@ -878,7 +879,7 @@ fn align_prof_prof_ordered(
                             1, t_row[1], n2 * row_delta_t, gaps_p2_change[1] * col1_n_non_gaps,
                             n2 * row_h_start, n2 * row_h_cont,
                             v_gap_start[1] * col1_n_non_gaps, v_gap_cont[1] * col1_n_non_gaps,
-                            dp_row,
+                            &mut dp_row[1],
                         );
                         simd_start = 2;
                     }
@@ -1219,7 +1220,8 @@ pub fn apply_path_to_gapped_seqs(
     out
 }
 
-/// Progressive alignment with Wave-Parallel GPU/CPU Scheduling + Lazy Tree-Op Gap Materialization.
+/// Progressive alignment with Wave-Parallel GPU / Dynamic Critical-Path + Wavefront CPU Scheduling
+/// and Lazy Tree-Op Gap Materialization.
 /// Returns (root_width, unique_leaf_col_maps[0..n_unique-1], root_profile).
 pub fn run_progressive_alignment(
     unique_seqs: &[&Sequence],
@@ -1227,13 +1229,10 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
-    // Experimental CPU scheduling. CUDA keeps its original batch shapes.
-    let width = if cuda.is_none() && std::env::var("FAMSA_CRITICAL_BATCH").as_deref() == Ok("1") {
-        Some(4 * rayon::current_num_threads())
-    } else {
-        None
-    };
-    run_progressive_impl(unique_seqs, tree, params, cuda, width)
+    if cuda.is_none() {
+        return wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
+    }
+    run_progressive_impl(unique_seqs, tree, params, cuda, None)
 }
 
 fn run_progressive_impl(
