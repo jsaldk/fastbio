@@ -64,13 +64,24 @@ fn configure_threads(threads: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
+fn bionj_stock_order_enabled(opts: &Options) -> bool {
+    use crate::cli::{BranchMode, NniMode, TreeMethod};
+    opts.method == TreeMethod::BioNj
+        && opts.user_tree.is_none()
+        && opts.nni == NniMode::None
+        && !opts.spr
+        && opts.bootstrap == 0
+        && opts.branch_mode == BranchMode::None
+        && std::env::var("FASTBIO_FASTME_BIONJ_ORDER").as_deref() == Ok("1")
+}
+
 /// Only native NJ-family trees can discard the initial distances immediately.
 fn infer_consuming_matrix(
     dm: DistanceMatrix,
     opts: &Options,
     user_tree: Option<&Tree>,
 ) -> (Tree, String) {
-    use crate::builders::{build_nj_family, NjKind};
+    use crate::builders::{build_nj_family_opts, NjKind};
     use crate::cli::{BranchMode, NniMode, TreeMethod};
 
     if user_tree.is_none() && opts.nni == NniMode::None && !opts.spr
@@ -84,18 +95,14 @@ fn infer_consuming_matrix(
                 return infer_tree_from_matrix(&dm, opts, user_tree);
             }
         };
-        return (build_nj_family(dm, kind), String::new());
+        let stock_order = kind == NjKind::BioNj && bionj_stock_order_enabled(opts);
+        return (build_nj_family_opts(dm, kind, stock_order), String::new());
     }
     infer_tree_from_matrix(&dm, opts, user_tree)
 }
 
 fn format_inferred_tree(tree: Tree, opts: &Options) -> String {
-    use crate::cli::{BranchMode, NniMode, TreeMethod};
-    if opts.method == TreeMethod::BioNj && opts.user_tree.is_none()
-        && opts.nni == NniMode::None && !opts.spr && opts.bootstrap == 0
-        && opts.branch_mode == BranchMode::None
-        && std::env::var("FASTBIO_FASTME_BIONJ_ORDER").as_deref() == Ok("1")
-    {
+    if bionj_stock_order_enabled(opts) {
         // Stock writes a blank line after each complete Newick record.
         // The output writer supplies the second newline.
         let mut record = tree.into_bionj_newick(opts.precision);
@@ -132,7 +139,6 @@ fn run(opts: Options) -> Result<(), String> {
 
     let mut out_trees: Vec<String> = Vec::with_capacity(opts.datasets);
     let mut out_boot_trees: Vec<String> = Vec::new();
-    let mut out_matrices: Vec<DistanceMatrix> = Vec::new();
     let mut dataset_logs: Vec<String> = Vec::with_capacity(opts.datasets);
 
     match opts.data_type {
@@ -189,7 +195,9 @@ fn run(opts: Options) -> Result<(), String> {
                     DataType::Matrix => unreachable!(),
                 };
                 if opts.matrix_only {
-                    out_matrices.push(dm);
+                    if let Some(ref mat_path) = opts.output_matrix {
+                        write_distance_matrix(mat_path, &dm, opts.precision, opts.append || idx > 0)?;
+                    }
                     dataset_logs.push(String::new());
                     continue;
                 }
@@ -200,13 +208,10 @@ fn run(opts: Options) -> Result<(), String> {
                     }
                     None => None,
                 };
-                let (mut tree, log) = if opts.output_matrix.is_some() {
-                    let result = infer_tree_from_matrix(&dm, &opts, ut.as_ref());
-                    out_matrices.push(dm);
-                    result
-                } else {
-                    infer_consuming_matrix(dm, &opts, ut.as_ref())
-                };
+                if let Some(ref mat_path) = opts.output_matrix {
+                    write_distance_matrix(mat_path, &dm, opts.precision, opts.append || idx > 0)?;
+                }
+                let (mut tree, log) = infer_consuming_matrix(dm, &opts, ut.as_ref());
                 if opts.bootstrap > 0 {
                     let boots = run_bootstrap(aln, &mut tree, &opts, ut.as_ref());
                     out_boot_trees.extend(boots);
@@ -216,13 +221,6 @@ fn run(opts: Options) -> Result<(), String> {
                 }
                 dataset_logs.push(log);
             }
-        }
-    }
-
-    // Write output matrix(ces)
-    if let Some(ref mat_path) = opts.output_matrix {
-        for (i, mat) in out_matrices.iter().enumerate() {
-            write_distance_matrix(mat_path, mat, opts.precision, opts.append || i > 0)?;
         }
     }
 
@@ -428,10 +426,10 @@ TaxE  0.5 0.45 0.4 0.3 0.0
                 data[j * n + i] = d;
             }
         }
-        let dm = DistanceMatrix {
-            names: (0..n).map(|i| format!("T{:02}", i + 1)).collect(),
-            data,
-        };
+        let dm = DistanceMatrix::from_square(
+            (0..n).map(|i| format!("T{:02}", i + 1)).collect(),
+            &data,
+        );
 
         let mut t1 = build_bionj(&dm);
         let l0 = t1.assign_balls_lengths(&dm);
@@ -651,10 +649,10 @@ GTACGGACGT
                 data[j * n + i] = d;
             }
         }
-        let dm = DistanceMatrix {
-            names: (0..n).map(|i| format!("T{:02}", i + 1)).collect(),
-            data,
-        };
+        let dm = DistanceMatrix::from_square(
+            (0..n).map(|i| format!("T{:02}", i + 1)).collect(),
+            &data,
+        );
         let mut t = build_bionj(&dm);
         let rep = run_nni(&mut t, &dm, false);
         assert!(rep.moves >= 3, "expected multiple OLS NNI moves, got {}", rep.moves);
@@ -770,6 +768,303 @@ S3        CCCCCCCCCC
         for rm in [false, true] {
             let df = compute_protein_distance_matrix(&aln3, ProteinModel::F81, None, rm, false);
             assert!((df.get(0, 1) - 0.111909631659).abs() < 1e-9);
+        }
+    }
+
+    /// Brute-force reference NJ/BioNJ/UNJ on full square matrix to verify packed-upper +
+    /// lazy row-min caching produces bit-for-bit identical trees on noisy, negative-intermediate,
+    /// and exact-tie matrices.
+    fn brute_force_nj_ref(dm: &DistanceMatrix, kind: crate::builders::NjKind) -> Tree {
+        use crate::builders::NjKind;
+        let n = dm.n();
+        let mut tree = Tree::with_leaves(dm.names.clone());
+        let mut d = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                d[i * n + j] = dm.get(i, j);
+            }
+        }
+        let mut v = if kind == NjKind::BioNj { d.clone() } else { Vec::new() };
+        let mut r_sum = vec![0.0f64; n];
+        let mut v_sum = if kind == NjKind::BioNj { vec![0.0f64; n] } else { Vec::new() };
+        for i in 0..n {
+            let mut s = 0.0;
+            for j in 0..n {
+                s += d[i * n + j];
+            }
+            r_sum[i] = s;
+            if kind == NjKind::BioNj {
+                v_sum[i] = s;
+            }
+        }
+        let mut r_scaled = vec![0.0f64; n];
+        let mut node_id: Vec<usize> = (0..n).collect();
+        let mut cluster_size = vec![1usize; n];
+        let mut next_internal = n;
+        let mut m = n;
+        while m > 3 {
+            let inv_m2 = 1.0 / ((m - 2) as f64);
+            for i in 0..m {
+                r_scaled[i] = r_sum[i] * inv_m2;
+            }
+            let mut best_val = f64::INFINITY;
+            let mut best_a = 0usize;
+            let mut best_b = 1usize;
+            for i in 0..(m - 1) {
+                let mut row_min = f64::INFINITY;
+                let mut j_min = i + 1;
+                for j in (i + 1)..m {
+                    let val = d[i * n + j] - r_scaled[j];
+                    if val < row_min {
+                        row_min = val;
+                        j_min = j;
+                    }
+                }
+                let cand = row_min - r_scaled[i];
+                if cand < best_val {
+                    best_val = cand;
+                    best_a = i;
+                    best_b = j_min;
+                }
+            }
+            let dab = d[best_a * n + best_b];
+            let (la, lb) = match kind {
+                NjKind::BioNj | NjKind::Nj => {
+                    let la = 0.5 * (dab + r_scaled[best_a] - r_scaled[best_b]);
+                    (la, dab - la)
+                }
+                NjKind::Unj => {
+                    let mut sum_w = 0.0;
+                    let mut diff_w = 0.0;
+                    for k in 0..m {
+                        if k != best_a && k != best_b {
+                            let wk = cluster_size[k] as f64;
+                            sum_w += wk;
+                            diff_w += wk * (d[best_a * n + k] - d[best_b * n + k]);
+                        }
+                    }
+                    let la = 0.5 * (dab + diff_w / sum_w);
+                    (la, dab - la)
+                }
+            };
+            let u_node = next_internal;
+            next_internal += 1;
+            tree.add_edge(u_node, node_id[best_a], la);
+            tree.add_edge(u_node, node_id[best_b], lb);
+            let lam = match kind {
+                NjKind::Nj => 0.5,
+                NjKind::Unj => cluster_size[best_a] as f64 / (cluster_size[best_a] + cluster_size[best_b]) as f64,
+                NjKind::BioNj => {
+                    let vab = v[best_a * n + best_b];
+                    if vab.abs() <= 1e-15 {
+                        0.5
+                    } else {
+                        (0.5 + (v_sum[best_b] - v_sum[best_a]) / (2.0 * (m - 2) as f64 * vab)).clamp(0.0, 1.0)
+                    }
+                }
+            };
+            let one_minus_lam = 1.0 - lam;
+            let vab = if kind == NjKind::BioNj { v[best_a * n + best_b] } else { 0.0 };
+            let lam_prod = lam * one_minus_lam * vab;
+            let mut new_r_sum = 0.0;
+            let mut new_v_sum = 0.0;
+            for k in 0..m {
+                if k == best_a || k == best_b {
+                    continue;
+                }
+                let dak = d[best_a * n + k];
+                let dbk = d[best_b * n + k];
+                let duk = if kind == NjKind::Nj {
+                    0.5 * (dak + dbk - dab)
+                } else {
+                    lam * (dak - la) + one_minus_lam * (dbk - lb)
+                };
+                r_sum[k] = r_sum[k] - dak - dbk + duk;
+                new_r_sum += duk;
+                d[best_a * n + k] = duk;
+                d[k * n + best_a] = duk;
+                if kind == NjKind::BioNj {
+                    let vak = v[best_a * n + k];
+                    let vbk = v[best_b * n + k];
+                    let vuk = lam * vak + one_minus_lam * vbk - lam_prod;
+                    v_sum[k] = v_sum[k] - vak - vbk + vuk;
+                    new_v_sum += vuk;
+                    v[best_a * n + k] = vuk;
+                    v[k * n + best_a] = vuk;
+                }
+            }
+            d[best_a * n + best_a] = 0.0;
+            r_sum[best_a] = new_r_sum;
+            if kind == NjKind::BioNj {
+                v[best_a * n + best_a] = 0.0;
+                v_sum[best_a] = new_v_sum;
+            }
+            node_id[best_a] = u_node;
+            cluster_size[best_a] += cluster_size[best_b];
+            let last = m - 1;
+            if best_b != last {
+                node_id[best_b] = node_id[last];
+                cluster_size[best_b] = cluster_size[last];
+                r_sum[best_b] = r_sum[last];
+                if kind == NjKind::BioNj {
+                    v_sum[best_b] = v_sum[last];
+                }
+                for k in 0..last {
+                    if k != best_b {
+                        let dk = d[last * n + k];
+                        d[best_b * n + k] = dk;
+                        d[k * n + best_b] = dk;
+                        if kind == NjKind::BioNj {
+                            let vk = v[last * n + k];
+                            v[best_b * n + k] = vk;
+                            v[k * n + best_b] = vk;
+                        }
+                    }
+                }
+            }
+            m -= 1;
+        }
+        let d01 = d[1];
+        let d02 = d[2];
+        let d12 = d[n + 2];
+        let center = next_internal;
+        tree.add_edge(center, node_id[0], 0.5 * (d01 + d02 - d12));
+        tree.add_edge(center, node_id[1], 0.5 * (d01 + d12 - d02));
+        tree.add_edge(center, node_id[2], 0.5 * (d02 + d12 - d01));
+        tree
+    }
+
+    #[test]
+    fn lazy_packed_nj_family_bit_exact_on_noisy_and_tied_matrices() {
+        use crate::builders::{build_nj_family, NjKind};
+        // Case 1: 80-taxon noisy matrix with large dynamic range (triggers negative intermediates & rebase)
+        let n = 80usize;
+        let mut s = 987654321u64;
+        let mut next_f = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut data = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = 0.05 + 4.95 * next_f();
+                data[i * n + j] = d;
+                data[j * n + i] = d;
+            }
+        }
+        let dm_noisy = DistanceMatrix::from_square(
+            (0..n).map(|i| format!("N{:03}", i)).collect(),
+            &data,
+        );
+
+        // Case 2: 32-taxon matrix with heavy exact ties (identical taxa + quantized distances)
+        let nt = 32usize;
+        let mut tdata = vec![0.0f64; nt * nt];
+        for i in 0..nt {
+            for j in (i + 1)..nt {
+                let d = if i / 4 == j / 4 { 0.0 } else { ((i / 4 + j / 4) % 3 + 1) as f64 * 0.25 };
+                tdata[i * nt + j] = d;
+                tdata[j * nt + i] = d;
+            }
+        }
+        let dm_tied = DistanceMatrix::from_square(
+            (0..nt).map(|i| format!("E{:02}", i)).collect(),
+            &tdata,
+        );
+
+        for dm in [&dm_noisy, &dm_tied] {
+            for kind in [NjKind::BioNj, NjKind::Nj, NjKind::Unj] {
+                let expected = brute_force_nj_ref(dm, kind);
+                let actual = build_nj_family(dm.clone(), kind);
+                assert_eq!(actual.edges.len(), expected.edges.len());
+                for (a, b) in actual.edges.iter().zip(&expected.edges) {
+                    assert_eq!(
+                        (a.u, a.v, a.length.to_bits()),
+                        (b.u, b.v, b.length.to_bits()),
+                        "mismatch for n={}",
+                        dm.n()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stock_order_bionj_fixes_m4_complementary_pair_divergence() {
+        use crate::builders::{build_nj_family_opts, NjKind};
+        // Asymmetric 4-taxon matrix where complementary pairs (0,1) vs (2,3) yield identical Q
+        // but different BioNJ lambda and different branch lengths.
+        // Stock FastME BIONJ.c scans (x > y) in original slot order and ALWAYS merges (0,1)
+        // (keeping slot 1, leaving slot 3 = last untouched until the final 3-star join).
+        let text = "\
+4
+T0 0.000 0.200 0.550 0.900
+T1 0.200 0.000 0.600 0.850
+T2 0.550 0.600 0.000 0.300
+T3 0.900 0.850 0.300 0.000
+";
+        let dm = parse_distance_matrices(text, 1).unwrap().pop().unwrap();
+        let tree = build_nj_family_opts(dm, NjKind::BioNj, true);
+        let nwk = tree.into_bionj_newick(12);
+        // Stock merges (T1, T0) with la = 0.5*(0.2 + 0.825 - 0.825) = 0.1, lb = 0.1,
+        // v_sum(0)=1.65, v_sum(1)=1.65 => lam=0.5, d(u,2)=0.475, d(u,3)=0.775, d(2,3)=0.300.
+        // Final 3-star: l_u=0.475, l_2=0.0, l_3=0.3 -> rooted at T3!
+        assert!(
+            nwk.ends_with(",T3:0.300000000000);"),
+            "expected stock BioNJ T3 root & exact length, got {}",
+            nwk
+        );
+    }
+
+    #[test]
+    fn tiled_avg_workspace_matches_direct_pauplin_bme_and_ols_on_70_taxa() {
+        let n = 70usize; // > 2 tiles of TILE_W=32, exercises multi-tile boundary & residual tile
+        let mut s = 135792468u64;
+        let mut next_f = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut data = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = 0.1 + 1.5 * next_f();
+                data[i * n + j] = d;
+                data[j * n + i] = d;
+            }
+        }
+        let dm = DistanceMatrix::from_square(
+            (0..n).map(|i| format!("L{:02}", i)).collect(),
+            &data,
+        );
+        let mut t = build_bionj(&dm);
+        let l_balls = t.assign_balls_lengths(&dm);
+        let l_pauplin = direct_pauplin_bme(&t, &dm);
+        assert!(
+            (l_balls - l_pauplin).abs() < 1e-11,
+            "tiled balls={} vs pauplin={}",
+            l_balls,
+            l_pauplin
+        );
+        // Verify symmetry of full E x E AvgWorkspace for both BalME and OLS!
+        for balanced in [true, false] {
+            let ws = t.compute_avg_workspace(&dm, balanced);
+            let e = ws.n_edges;
+            for i in 0..e {
+                assert_eq!(ws.get_by_pos(i, i), 0.0);
+                for j in (i + 1)..e {
+                    let a = ws.get_by_pos(i, j);
+                    let b = ws.get_by_pos(j, i);
+                    assert!(
+                        (a - b).abs() < 1e-12,
+                        "asymmetry balanced={} ({},{}): {} vs {}",
+                        balanced,
+                        i,
+                        j,
+                        a,
+                        b
+                    );
+                }
+            }
         }
     }
 }

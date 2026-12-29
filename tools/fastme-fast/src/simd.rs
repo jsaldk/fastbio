@@ -606,3 +606,273 @@ unsafe fn hsum256(v: std::arch::x86_64::__m256d) -> f64 {
     let shuf = _mm_unpackhi_pd(sum2, sum2);
     _mm_cvtsd_f64(_mm_add_sd(sum2, shuf))
 }
+
+/// Evaluate `(d1, d2)` derivatives only (skipping `p.ln()` when `f = -ll` is already known).
+/// Produces bit-identical `d1` and `d2` to `protein_nll_derivs_batch`.
+#[inline]
+pub fn protein_derivs_only_batch(
+    level: SimdLevel,
+    weights: &[[f64; 20]; 210],
+    active_pairs: &[(u16, f64)],
+    e: &[f64; 20],
+    de: &[f64; 20],
+    d2e: &[f64; 20],
+) -> Option<(f64, f64)> {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(level, SimdLevel::Avx2Fma | SimdLevel::Avx512F) {
+        // SAFETY: avx2+fma verified once by detect_simd().
+        return unsafe { protein_derivs_only_batch_avx2(weights, active_pairs, e, de, d2e) };
+    }
+    let _ = level;
+    let mut d1 = 0.0;
+    let mut d2 = 0.0;
+    for &(pidx, cnt) in active_pairs {
+        let w = &weights[pidx as usize];
+        let mut p = 0.0;
+        let mut dp = 0.0;
+        let mut d2p = 0.0;
+        for k in 0..20 {
+            let wk = w[k];
+            p += wk * e[k];
+            dp += wk * de[k];
+            d2p += wk * d2e[k];
+        }
+        if p <= 1e-300 {
+            return None;
+        }
+        let inv_p = 1.0 / p;
+        let r = dp * inv_p;
+        d1 += cnt * r;
+        d2 += cnt * (d2p * inv_p - r * r);
+    }
+    Some((-d1, -d2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn protein_derivs_only_batch_avx2(
+    weights: &[[f64; 20]; 210],
+    active_pairs: &[(u16, f64)],
+    e: &[f64; 20],
+    de: &[f64; 20],
+    d2e: &[f64; 20],
+) -> Option<(f64, f64)> {
+    use std::arch::x86_64::*;
+
+    let ep = e.as_ptr();
+    let dep = de.as_ptr();
+    let d2ep = d2e.as_ptr();
+
+    let e0 = _mm256_loadu_pd(ep);
+    let e1 = _mm256_loadu_pd(ep.add(4));
+    let e2 = _mm256_loadu_pd(ep.add(8));
+    let e3 = _mm256_loadu_pd(ep.add(12));
+    let e4 = _mm256_loadu_pd(ep.add(16));
+
+    let de0 = _mm256_loadu_pd(dep);
+    let de1 = _mm256_loadu_pd(dep.add(4));
+    let de2 = _mm256_loadu_pd(dep.add(8));
+    let de3 = _mm256_loadu_pd(dep.add(12));
+    let de4 = _mm256_loadu_pd(dep.add(16));
+
+    let dd0 = _mm256_loadu_pd(d2ep);
+    let dd1 = _mm256_loadu_pd(d2ep.add(4));
+    let dd2 = _mm256_loadu_pd(d2ep.add(8));
+    let dd3 = _mm256_loadu_pd(d2ep.add(12));
+    let dd4 = _mm256_loadu_pd(d2ep.add(16));
+
+    let mut d1 = 0.0;
+    let mut d2 = 0.0;
+
+    for &(pidx, cnt) in active_pairs {
+        let wp = weights.get_unchecked(pidx as usize).as_ptr();
+        let w0 = _mm256_loadu_pd(wp);
+        let w1 = _mm256_loadu_pd(wp.add(4));
+        let w2 = _mm256_loadu_pd(wp.add(8));
+        let w3 = _mm256_loadu_pd(wp.add(12));
+        let w4 = _mm256_loadu_pd(wp.add(16));
+
+        let mut a0 = _mm256_mul_pd(w0, e0);
+        let mut a1 = _mm256_mul_pd(w0, de0);
+        let mut a2 = _mm256_mul_pd(w0, dd0);
+
+        a0 = _mm256_fmadd_pd(w1, e1, a0);
+        a1 = _mm256_fmadd_pd(w1, de1, a1);
+        a2 = _mm256_fmadd_pd(w1, dd1, a2);
+
+        a0 = _mm256_fmadd_pd(w2, e2, a0);
+        a1 = _mm256_fmadd_pd(w2, de2, a1);
+        a2 = _mm256_fmadd_pd(w2, dd2, a2);
+
+        a0 = _mm256_fmadd_pd(w3, e3, a0);
+        a1 = _mm256_fmadd_pd(w3, de3, a1);
+        a2 = _mm256_fmadd_pd(w3, dd3, a2);
+
+        a0 = _mm256_fmadd_pd(w4, e4, a0);
+        a1 = _mm256_fmadd_pd(w4, de4, a1);
+        a2 = _mm256_fmadd_pd(w4, dd4, a2);
+
+        let p = hsum256(a0);
+        if p <= 1e-300 {
+            return None;
+        }
+        let dp = hsum256(a1);
+        let d2p = hsum256(a2);
+
+        let inv_p = 1.0 / p;
+        let r = dp * inv_p;
+        d1 += cnt * r;
+        d2 += cnt * (d2p * inv_p - r * r);
+    }
+
+    Some((-d1, -d2))
+}
+
+/// Evaluate `-d1` gradient only (skipping `p.ln()` and `d2` for convergence check).
+/// Produces bit-identical `d1` to `protein_nll_derivs_batch`.
+#[inline]
+pub fn protein_grad_only_batch(
+    level: SimdLevel,
+    weights: &[[f64; 20]; 210],
+    active_pairs: &[(u16, f64)],
+    e: &[f64; 20],
+    de: &[f64; 20],
+) -> Option<f64> {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(level, SimdLevel::Avx2Fma | SimdLevel::Avx512F) {
+        // SAFETY: avx2+fma verified once by detect_simd().
+        return unsafe { protein_grad_only_batch_avx2(weights, active_pairs, e, de) };
+    }
+    let _ = level;
+    let mut d1 = 0.0;
+    for &(pidx, cnt) in active_pairs {
+        let w = &weights[pidx as usize];
+        let mut p = 0.0;
+        let mut dp = 0.0;
+        for k in 0..20 {
+            let wk = w[k];
+            p += wk * e[k];
+            dp += wk * de[k];
+        }
+        if p <= 1e-300 {
+            return None;
+        }
+        d1 += cnt * (dp * (1.0 / p));
+    }
+    Some(-d1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn protein_grad_only_batch_avx2(
+    weights: &[[f64; 20]; 210],
+    active_pairs: &[(u16, f64)],
+    e: &[f64; 20],
+    de: &[f64; 20],
+) -> Option<f64> {
+    use std::arch::x86_64::*;
+
+    let ep = e.as_ptr();
+    let dep = de.as_ptr();
+
+    let e0 = _mm256_loadu_pd(ep);
+    let e1 = _mm256_loadu_pd(ep.add(4));
+    let e2 = _mm256_loadu_pd(ep.add(8));
+    let e3 = _mm256_loadu_pd(ep.add(12));
+    let e4 = _mm256_loadu_pd(ep.add(16));
+
+    let de0 = _mm256_loadu_pd(dep);
+    let de1 = _mm256_loadu_pd(dep.add(4));
+    let de2 = _mm256_loadu_pd(dep.add(8));
+    let de3 = _mm256_loadu_pd(dep.add(12));
+    let de4 = _mm256_loadu_pd(dep.add(16));
+
+    let mut d1 = 0.0;
+
+    for &(pidx, cnt) in active_pairs {
+        let wp = weights.get_unchecked(pidx as usize).as_ptr();
+        let w0 = _mm256_loadu_pd(wp);
+        let w1 = _mm256_loadu_pd(wp.add(4));
+        let w2 = _mm256_loadu_pd(wp.add(8));
+        let w3 = _mm256_loadu_pd(wp.add(12));
+        let w4 = _mm256_loadu_pd(wp.add(16));
+
+        let mut a0 = _mm256_mul_pd(w0, e0);
+        let mut a1 = _mm256_mul_pd(w0, de0);
+
+        a0 = _mm256_fmadd_pd(w1, e1, a0);
+        a1 = _mm256_fmadd_pd(w1, de1, a1);
+
+        a0 = _mm256_fmadd_pd(w2, e2, a0);
+        a1 = _mm256_fmadd_pd(w2, de2, a1);
+
+        a0 = _mm256_fmadd_pd(w3, e3, a0);
+        a1 = _mm256_fmadd_pd(w3, de3, a1);
+
+        a0 = _mm256_fmadd_pd(w4, e4, a0);
+        a1 = _mm256_fmadd_pd(w4, de4, a1);
+
+        let p = hsum256(a0);
+        if p <= 1e-300 {
+            return None;
+        }
+        let dp = hsum256(a1);
+        d1 += cnt * (dp * (1.0 / p));
+    }
+
+    Some(-d1)
+}
+
+/// Exact integer count of positions where `a[k] != b[k]` using AVX2 / scalar.
+#[inline]
+pub fn count_ne_u8_with_level(level: SimdLevel, a: &[u8], b: &[u8]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if matches!(level, SimdLevel::Avx2Fma | SimdLevel::Avx512F) {
+        // SAFETY: avx2 checked once by detect_simd().
+        return unsafe { count_ne_u8_avx2(a, b) };
+    }
+    let _ = level;
+    let mut diff = 0u32;
+    for k in 0..a.len() {
+        if a[k] != b[k] {
+            diff += 1;
+        }
+    }
+    diff
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_ne_u8_avx2(a: &[u8], b: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    let mut diff = 0u32;
+    while i + 64 <= n {
+        let va0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+        let vb0 = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+        let va1 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+        let vb1 = _mm256_loadu_si256(bp.add(i + 32) as *const __m256i);
+        let m0 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va0, vb0)) as u32);
+        let m1 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va1, vb1)) as u32);
+        diff += m0.count_ones() + m1.count_ones();
+        i += 64;
+    }
+    while i + 32 <= n {
+        let va = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+        let vb = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+        let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32);
+        diff += m.count_ones();
+        i += 32;
+    }
+    while i < n {
+        if *ap.add(i) != *bp.add(i) {
+            diff += 1;
+        }
+        i += 1;
+    }
+    diff
+}

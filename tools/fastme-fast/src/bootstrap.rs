@@ -7,17 +7,18 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::builders::{
-    build_bionj, build_nj, build_taxadd_balme, build_taxadd_olsme, build_unj,
+    build_bionj, build_nj, build_nj_family_with_scratch, build_taxadd_topology, build_unj,
+    NjKind, NjScratch,
 };
 use crate::cli::{BranchMode, DataType, NniMode, Options, TreeMethod};
 use crate::dna_dist::{compute_dna_from_packed_into, PackedDna, PreEncodedDna};
 use crate::io::{Alignment, DistanceMatrix};
-use crate::nni::run_nni;
+use crate::nni::{run_nni, run_nni_with_ws};
 use crate::prot_dist::{
     compute_protein_from_encoded_into, EncodedProtein, PreEncodedProtein,
 };
-use crate::spr::run_spr_balme;
-use crate::tree::Tree;
+use crate::spr::{run_spr_balme, run_spr_balme_with_ws, DirStep};
+use crate::tree::{AvgWorkspace, Tree};
 
 #[derive(Clone, Copy)]
 struct SplitMix64 {
@@ -51,6 +52,9 @@ pub fn infer_tree_from_matrix(
     user_tree: Option<&Tree>,
 ) -> (Tree, String) {
     let mut log = String::new();
+    let has_nni = opts.nni != NniMode::None;
+    let has_spr = opts.spr;
+    let need_taxadd_lengths = !has_nni && !has_spr && opts.branch_mode == BranchMode::None;
 
     let mut tree = if let Some(ut) = user_tree {
         ut.clone()
@@ -59,13 +63,10 @@ pub fn infer_tree_from_matrix(
             TreeMethod::BioNj => build_bionj(dm),
             TreeMethod::Nj => build_nj(dm),
             TreeMethod::Unj => build_unj(dm),
-            TreeMethod::TaxAddBalMe => build_taxadd_balme(dm),
-            TreeMethod::TaxAddOlsMe => build_taxadd_olsme(dm),
+            TreeMethod::TaxAddBalMe => build_taxadd_topology(dm, true, need_taxadd_lengths),
+            TreeMethod::TaxAddOlsMe => build_taxadd_topology(dm, false, need_taxadd_lengths),
         }
     };
-
-    let has_nni = opts.nni != NniMode::None;
-    let has_spr = opts.spr;
 
     if !has_nni && !has_spr {
         match opts.branch_mode {
@@ -84,20 +85,23 @@ pub fn infer_tree_from_matrix(
 
     if has_nni && has_spr {
         log.push_str("\tTwo tree searches are performed, with NNIs and SPRs respectively.\n");
+        let mut ws = AvgWorkspace::new(dm.n());
         let mut tree_nni = tree.clone();
         let bal_nni = opts.nni == NniMode::BalMe;
-        let rep_nni = run_nni(&mut tree_nni, dm, bal_nni);
+        let rep_nni = run_nni_with_ws(&mut tree_nni, dm, bal_nni, &mut ws);
         append_search_log(&mut log, "NNI", &rep_nni);
 
         let mut tree_spr = tree;
-        let rep_spr = run_spr_balme(&mut tree_spr, dm);
+        let mut spr_steps = Vec::with_capacity(2 * ws.n_edges);
+        let rep_spr = run_spr_balme_with_ws(&mut tree_spr, dm, &mut ws, &mut spr_steps);
         append_search_log(&mut log, "SPR", &rep_spr);
 
         // Compare BME lengths (or respective final lengths) and keep the shorter tree
         let len_nni = if bal_nni {
             rep_nni.final_length
         } else {
-            tree_nni.bme_length_from_ws(&tree_nni.compute_avg_workspace(dm, true))
+            ws.recompute(&tree_nni, dm, true);
+            tree_nni.bme_length_from_ws(&ws)
         };
         if rep_spr.final_length <= len_nni {
             tree = tree_spr;
@@ -114,6 +118,79 @@ pub fn infer_tree_from_matrix(
     }
 
     (tree, log)
+}
+
+/// Infer a bootstrap replicate tree reusing caller-owned `NjScratch`, `AvgWorkspace`, and `DirStep`.
+fn infer_replicate_with_scratch(
+    dm: &DistanceMatrix,
+    opts: &Options,
+    user_tree: Option<&Tree>,
+    nj_scratch: &mut NjScratch,
+    avg_ws: &mut Option<AvgWorkspace>,
+    spr_steps: &mut Vec<DirStep>,
+) -> Tree {
+    let has_nni = opts.nni != NniMode::None;
+    let has_spr = opts.spr;
+    let need_taxadd_lengths = !has_nni && !has_spr && opts.branch_mode == BranchMode::None;
+
+    let mut tree = if let Some(ut) = user_tree {
+        ut.clone()
+    } else {
+        match opts.method {
+            TreeMethod::BioNj => build_nj_family_with_scratch(dm, NjKind::BioNj, nj_scratch),
+            TreeMethod::Nj => build_nj_family_with_scratch(dm, NjKind::Nj, nj_scratch),
+            TreeMethod::Unj => build_nj_family_with_scratch(dm, NjKind::Unj, nj_scratch),
+            TreeMethod::TaxAddBalMe => build_taxadd_topology(dm, true, need_taxadd_lengths),
+            TreeMethod::TaxAddOlsMe => build_taxadd_topology(dm, false, need_taxadd_lengths),
+        }
+    };
+
+    if !has_nni && !has_spr {
+        if dm.n() > 2 {
+            match opts.branch_mode {
+                BranchMode::BalLs => {
+                    let ws = avg_ws.get_or_insert_with(|| AvgWorkspace::new(dm.n()));
+                    ws.recompute(&tree, dm, true);
+                    tree.assign_balls_from_ws(ws);
+                }
+                BranchMode::Ols => {
+                    let ws = avg_ws.get_or_insert_with(|| AvgWorkspace::new(dm.n()));
+                    ws.recompute(&tree, dm, false);
+                    tree.assign_ols_from_ws(ws);
+                }
+                BranchMode::None => {}
+            }
+        } else if opts.branch_mode != BranchMode::None {
+            tree.assign_balls_lengths(dm);
+        }
+        return tree;
+    }
+
+    let ws = avg_ws.get_or_insert_with(|| AvgWorkspace::new(dm.n()));
+    if has_nni && has_spr {
+        let mut tree_nni = tree.clone();
+        let bal_nni = opts.nni == NniMode::BalMe;
+        let rep_nni = run_nni_with_ws(&mut tree_nni, dm, bal_nni, ws);
+        let mut tree_spr = tree;
+        let rep_spr = run_spr_balme_with_ws(&mut tree_spr, dm, ws, spr_steps);
+        let len_nni = if bal_nni {
+            rep_nni.final_length
+        } else {
+            ws.recompute(&tree_nni, dm, true);
+            tree_nni.bme_length_from_ws(ws)
+        };
+        if rep_spr.final_length <= len_nni {
+            tree = tree_spr;
+        } else {
+            tree = tree_nni;
+        }
+    } else if has_nni {
+        let bal_nni = opts.nni == NniMode::BalMe;
+        run_nni_with_ws(&mut tree, dm, bal_nni, ws);
+    } else if has_spr {
+        run_spr_balme_with_ws(&mut tree, dm, ws, spr_steps);
+    }
+    tree
 }
 
 fn append_search_log(log: &mut String, kind: &str, rep: &crate::nni::SearchReport) {
@@ -197,6 +274,12 @@ pub fn run_bootstrap(
         packed_dna: PackedDna,
         enc_prot: EncodedProtein,
         dm: DistanceMatrix,
+        nj_scratch: NjScratch,
+        avg_ws: Option<AvgWorkspace>,
+        spr_steps: Vec<DirStep>,
+        bip_order: Vec<(usize, usize)>,
+        bip_stack: Vec<(usize, usize)>,
+        bip_bits: Vec<u64>,
     }
 
     // Run each replicate independently in parallel with deterministic seed mixing,
@@ -219,8 +302,14 @@ pub fn run_bootstrap(
                             },
                             dm: DistanceMatrix {
                                 names: aln.names.clone(),
-                                data: vec![0.0f64; n_taxa * n_taxa],
+                                upper: vec![0.0f64; DistanceMatrix::upper_len(n_taxa)],
                             },
+                            nj_scratch: NjScratch::default(),
+                            avg_ws: None,
+                            spr_steps: Vec::new(),
+                            bip_order: Vec::new(),
+                            bip_stack: Vec::new(),
+                            bip_bits: Vec::new(),
                         },
                         Vec::<(usize, String)>::new(),
                         HashMap::<Vec<u64>, usize>::new(),
@@ -257,7 +346,7 @@ pub fn run_bootstrap(
                                 *model,
                                 opts.gamma_alpha,
                                 false,
-                                &mut scratch.dm.data,
+                                &mut scratch.dm.upper,
                             );
                         }
                         PreEncoded::Protein(pre_prot, model) => {
@@ -270,16 +359,32 @@ pub fn run_bootstrap(
                                 opts.gamma_alpha,
                                 opts.empirical_freqs,
                                 false,
-                                &mut scratch.dm.data,
+                                &mut scratch.dm.upper,
                             );
                         }
                     }
 
-                    let (rep_tree, _) = infer_tree_from_matrix(&scratch.dm, opts, user_tree);
+                    let rep_tree = infer_replicate_with_scratch(
+                        &scratch.dm,
+                        opts,
+                        user_tree,
+                        &mut scratch.nj_scratch,
+                        &mut scratch.avg_ws,
+                        &mut scratch.spr_steps,
+                    );
                     nwks.push((rep_idx, rep_tree.to_newick(precision, false)));
-                    for (_, bs) in rep_tree.internal_bipartitions() {
-                        *counts.entry(bs).or_insert(0) += 1;
-                    }
+                    rep_tree.visit_internal_bipartitions(
+                        &mut scratch.bip_order,
+                        &mut scratch.bip_stack,
+                        &mut scratch.bip_bits,
+                        |_, bs| {
+                            if let Some(c) = counts.get_mut(bs) {
+                                *c += 1;
+                            } else {
+                                counts.insert(bs.to_vec(), 1);
+                            }
+                        },
+                    );
                     (scratch, nwks, counts)
                 },
             )

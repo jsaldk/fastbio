@@ -61,13 +61,13 @@ pub struct AvgWorkspace {
     pub parent_pos: Vec<usize>,
     pub tout: Vec<usize>,
     pub down_size: Vec<usize>,
-    /// Scratch buffers for `down_vs_leaf` and `up_vs_leaf` (`E x N`).
-    down_vs_leaf: Vec<f64>,
-    up_vs_leaf: Vec<f64>,
-    /// Reusable scratch buffers for zero-allocation `recompute()` calls.
+    /// Reusable scratch buffers for zero-allocation tiled `recompute()` calls.
     dfs_stack: Vec<(usize, usize, bool)>,
     parent_edge_for_eid: Vec<usize>,
-    leaf_pos_list: Vec<(usize, usize)>,
+    leaf_row_pos: Vec<usize>,
+    leaf_taxon_id: Vec<usize>,
+    ltin: Vec<usize>,
+    ltout: Vec<usize>,
 }
 
 impl AvgWorkspace {
@@ -84,11 +84,12 @@ impl AvgWorkspace {
             parent_pos: vec![usize::MAX; e_cnt],
             tout: vec![0; e_cnt],
             down_size: vec![0; e_cnt],
-            down_vs_leaf: vec![0.0; e_cnt * n_leaves],
-            up_vs_leaf: vec![0.0; e_cnt * n_leaves],
             dfs_stack: Vec::with_capacity(e_cnt * 2),
             parent_edge_for_eid: vec![usize::MAX; e_cnt],
-            leaf_pos_list: Vec::with_capacity(n_leaves),
+            leaf_row_pos: Vec::with_capacity(n_leaves),
+            leaf_taxon_id: Vec::with_capacity(n_leaves),
+            ltin: vec![0; e_cnt],
+            ltout: vec![0; e_cnt],
         }
     }
 
@@ -171,112 +172,245 @@ impl AvgWorkspace {
             }
         }
 
-        // 2. Bottom-up: `down_size[p]` and `down_vs_leaf[p][0..n]` using AVX2/AVX-512 `avg_half_f64`.
-        for p in (0..e_cnt).rev() {
-            let cl = self.child_l[p];
-            if cl == usize::MAX {
-                self.down_size[p] = 1;
-                let leaf = self.bot_node[p];
-                self.down_vs_leaf[p * n..(p + 1) * n]
-                    .copy_from_slice(&dm.data[leaf * n..(leaf + 1) * n]);
-            } else {
-                let cr = self.child_r[p];
-                self.down_size[p] = self.down_size[cl] + self.down_size[cr];
-                let ptr = self.down_vs_leaf.as_mut_ptr();
-                // SAFETY: p, cl, cr are distinct positions in 0..e_cnt.
-                unsafe {
-                    let sl = std::slice::from_raw_parts(ptr.add(cl * n), n);
-                    let sr = std::slice::from_raw_parts(ptr.add(cr * n), n);
-                    let dst = std::slice::from_raw_parts_mut(ptr.add(p * n), n);
-                    if balanced {
-                        avg_half_f64_with_level(simd, sl, sr, dst);
-                    } else {
-                        let tot = self.down_size[p] as f64;
-                        weighted_avg_f64_with_level(
-                            simd,
-                            sl,
-                            sr,
-                            self.down_size[cl] as f64 / tot,
-                            self.down_size[cr] as f64 / tot,
-                            dst,
-                        );
-                    }
-                }
-            }
-        }
-
-        // 3. Top-down: `up_vs_leaf[p][0..n]` using AVX2/AVX-512 `avg_half_f64`.
-        self.up_vs_leaf[0..n].copy_from_slice(&dm.data[0..n]);
-        for p in 0..e_cnt {
-            let cl = self.child_l[p];
-            if cl == usize::MAX {
-                continue;
-            }
-            let cr = self.child_r[p];
-            let sz_up_p = n - self.down_size[p];
-            let up_ptr = self.up_vs_leaf.as_mut_ptr();
-            let dn_ptr = self.down_vs_leaf.as_ptr();
-            // SAFETY: p, cl, cr are distinct positions in 0..e_cnt.
-            unsafe {
-                let up_p = std::slice::from_raw_parts(up_ptr.add(p * n), n);
-                let dn_l = std::slice::from_raw_parts(dn_ptr.add(cl * n), n);
-                let dn_r = std::slice::from_raw_parts(dn_ptr.add(cr * n), n);
-                let dst_l = std::slice::from_raw_parts_mut(up_ptr.add(cl * n), n);
-                let dst_r = std::slice::from_raw_parts_mut(up_ptr.add(cr * n), n);
-                if balanced {
-                    avg_half_f64_with_level(simd, up_p, dn_r, dst_l);
-                    avg_half_f64_with_level(simd, up_p, dn_l, dst_r);
-                } else {
-                    let tot_l = (sz_up_p + self.down_size[cr]) as f64;
-                    weighted_avg_f64_with_level(
-                        simd,
-                        up_p,
-                        dn_r,
-                        sz_up_p as f64 / tot_l,
-                        self.down_size[cr] as f64 / tot_l,
-                        dst_l,
-                    );
-                    let tot_r = (sz_up_p + self.down_size[cl]) as f64;
-                    weighted_avg_f64_with_level(
-                        simd,
-                        up_p,
-                        dn_l,
-                        sz_up_p as f64 / tot_r,
-                        self.down_size[cl] as f64 / tot_r,
-                        dst_r,
-                    );
-                }
-            }
-        }
-
-        // 4, 5, 6: Parallel column-banded (128-col = 1KB aligned bands, zero false sharing!)
-        // construction of the full E x E AvgMatrix!
-        self.leaf_pos_list.clear();
+        // 2. Build DFS-leaf order `[leaf_row_pos, leaf_taxon_id]` and leaf intervals `[ltin, ltout)`
+        //    plus `down_size[p]`. Leaf index 0 is root leaf 0 (edge pos 0); indices 1..n are leaves
+        //    in ascending DFS pre-order.
+        self.leaf_row_pos.clear();
+        self.leaf_taxon_id.clear();
+        self.leaf_row_pos.push(0);
+        self.leaf_taxon_id.push(0);
         for p in 1..e_cnt {
             if self.child_l[p] == usize::MAX {
-                self.leaf_pos_list.push((p, self.bot_node[p]));
+                let t = self.leaf_row_pos.len();
+                self.leaf_row_pos.push(p);
+                self.leaf_taxon_id.push(self.bot_node[p]);
+                self.ltin[p] = t;
+                self.ltout[p] = t + 1;
+                self.down_size[p] = 1;
+            }
+        }
+        for p in (0..e_cnt).rev() {
+            let cl = self.child_l[p];
+            if cl != usize::MAX {
+                let cr = self.child_r[p];
+                self.ltin[p] = self.ltin[cl];
+                self.ltout[p] = self.ltout[cr];
+                self.down_size[p] = self.down_size[cl] + self.down_size[cr];
             }
         }
 
-        let child_l_ref = &self.child_l;
-        let child_r_ref = &self.child_r;
-        let tout_ref = &self.tout;
-        let down_size_ref = &self.down_size;
-        let parent_ref = &self.parent_pos;
-        let dn_ref = &self.down_vs_leaf;
-        let up_ref = &self.up_vs_leaf;
-        let leaf_pos_list_ref = &self.leaf_pos_list;
-
-        // Raw pointer wrapper safe for disjoint column-band writes across threads.
+        // Raw pointer wrapper safe for disjoint row writes (Steps 2-4) and disjoint column-band
+        // writes (Steps 5-6) across Rayon worker threads.
         #[derive(Clone, Copy)]
         struct SendPtr(*mut f64);
-        // SAFETY: Each Rayon task writes strictly to its own disjoint column range `[c0..c1)`
-        // within every row, and only reads from columns inside `[c0..c1)`.
         unsafe impl Send for SendPtr {}
         unsafe impl Sync for SendPtr {}
 
         let base_ptr = SendPtr(self.data.as_mut_ptr());
-        let band_size = 128usize; // 128 f64s = 1024 bytes (16 cache lines) -> zero false sharing!
+        let child_l_ref = &self.child_l;
+        let child_r_ref = &self.child_r;
+        let bot_node_ref = &self.bot_node;
+        let tout_ref = &self.tout;
+        let down_size_ref = &self.down_size;
+        let ltin_ref = &self.ltin;
+        let ltout_ref = &self.ltout;
+        let leaf_row_pos_ref = &self.leaf_row_pos;
+        let leaf_taxon_id_ref = &self.leaf_taxon_id;
+
+        // 3. Tiled parallel zero-scratch computation of ALL leaf rows (row 0 and every leaf edge
+        //    row `p_leaf`) directly into `self.data`!
+        //    Each tile of `TILE_W = 32` consecutive DFS leaves fits in L2 cache (`E * 32 * 8B`),
+        //    eliminates persistent `down_vs_leaf` and `up_vs_leaf` (`32 N^2` bytes saved), halves
+        //    FLOPs (`1*E*N` vs `2*E*N`), and writes strictly disjoint rows of `self.data`.
+        const TILE_W: usize = 32;
+        let n_tiles = n.div_ceil(TILE_W);
+
+        let process_leaf_tile = |tile_idx: usize, tile_buf: &mut Vec<f64>| {
+            let t0 = tile_idx * TILE_W;
+            let t1 = (t0 + TILE_W).min(n);
+            let w = t1 - t0;
+            let need = e_cnt * w;
+            if tile_buf.len() < need {
+                tile_buf.resize(need, 0.0);
+            }
+            let buf = &mut tile_buf[..need];
+            let tile_taxa = &leaf_taxon_id_ref[t0..t1];
+            let tile_rows = &leaf_row_pos_ref[t0..t1];
+
+            // Pass 3a (bottom-up): compute `D(down(p), leaf(t))` ONLY for `t in [t0..t1) \ [ltin[p]..ltout[p])`.
+            let bptr = buf.as_mut_ptr();
+            for p in (1..e_cnt).rev() {
+                let cl = child_l_ref[p];
+                if cl == usize::MAX {
+                    let lp = bot_node_ref[p];
+                    let dst = &mut buf[p * w..(p + 1) * w];
+                    for k in 0..w {
+                        dst[k] = dm.get_unchecked_pair(lp, tile_taxa[k]);
+                    }
+                } else {
+                    let pin = ltin_ref[p];
+                    let pout = ltout_ref[p];
+                    let l_end = pin.clamp(t0, t1) - t0;
+                    let r_start = pout.clamp(t0, t1) - t0;
+                    if l_end == 0 && r_start == w {
+                        continue;
+                    }
+                    let cr = child_r_ref[p];
+                    unsafe {
+                        let scl = bptr.add(cl * w);
+                        let scr = bptr.add(cr * w);
+                        let dp = bptr.add(p * w);
+                        if l_end > 0 {
+                            let sl = std::slice::from_raw_parts(scl, l_end);
+                            let sr = std::slice::from_raw_parts(scr, l_end);
+                            let dst = std::slice::from_raw_parts_mut(dp, l_end);
+                            if balanced {
+                                avg_half_f64_with_level(simd, sl, sr, dst);
+                            } else {
+                                let tot = down_size_ref[p] as f64;
+                                weighted_avg_f64_with_level(
+                                    simd,
+                                    sl,
+                                    sr,
+                                    down_size_ref[cl] as f64 / tot,
+                                    down_size_ref[cr] as f64 / tot,
+                                    dst,
+                                );
+                            }
+                        }
+                        if r_start < w {
+                            let len = w - r_start;
+                            let sl = std::slice::from_raw_parts(scl.add(r_start), len);
+                            let sr = std::slice::from_raw_parts(scr.add(r_start), len);
+                            let dst = std::slice::from_raw_parts_mut(dp.add(r_start), len);
+                            if balanced {
+                                avg_half_f64_with_level(simd, sl, sr, dst);
+                            } else {
+                                let tot = down_size_ref[p] as f64;
+                                weighted_avg_f64_with_level(
+                                    simd,
+                                    sl,
+                                    sr,
+                                    down_size_ref[cl] as f64 / tot,
+                                    down_size_ref[cr] as f64 / tot,
+                                    dst,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Initialize root edge row `p = 0`: `up(0) = {leaf 0}` for `t >= 1`, and `0.0` for `t = 0`.
+            for k in 0..w {
+                buf[k] = dm.get_unchecked_pair(0, tile_taxa[k]);
+            }
+
+            // Pass 3b (top-down): compute `D(up(ch), leaf(t))` ONLY for internal children `ch` and
+            // `t in [ltin[ch]..ltout[ch]) ∩ [t0..t1)`. Leaf children keep their `0.0` diagonal untouched.
+            let mut p = 0usize;
+            while p < e_cnt {
+                if ltout_ref[p] <= t0 || ltin_ref[p] >= t1 {
+                    p = tout_ref[p];
+                    continue;
+                }
+                let cl = child_l_ref[p];
+                if cl != usize::MAX {
+                    let cr = child_r_ref[p];
+                    let sz_up_p = n - down_size_ref[p];
+                    unsafe {
+                        let sp = bptr.add(p * w);
+                        let scl = bptr.add(cl * w);
+                        let scr = bptr.add(cr * w);
+                        if child_l_ref[cl] != usize::MAX {
+                            let a = ltin_ref[cl].max(t0);
+                            let b = ltout_ref[cl].min(t1);
+                            if a < b {
+                                let off = a - t0;
+                                let len = b - a;
+                                let up_p = std::slice::from_raw_parts(sp.add(off), len);
+                                let dn_r = std::slice::from_raw_parts(scr.add(off), len);
+                                let dst_l = std::slice::from_raw_parts_mut(scl.add(off), len);
+                                if balanced {
+                                    avg_half_f64_with_level(simd, up_p, dn_r, dst_l);
+                                } else {
+                                    let tot_l = (sz_up_p + down_size_ref[cr]) as f64;
+                                    weighted_avg_f64_with_level(
+                                        simd,
+                                        up_p,
+                                        dn_r,
+                                        sz_up_p as f64 / tot_l,
+                                        down_size_ref[cr] as f64 / tot_l,
+                                        dst_l,
+                                    );
+                                }
+                            }
+                        }
+                        if child_l_ref[cr] != usize::MAX {
+                            let a = ltin_ref[cr].max(t0);
+                            let b = ltout_ref[cr].min(t1);
+                            if a < b {
+                                let off = a - t0;
+                                let len = b - a;
+                                let up_p = std::slice::from_raw_parts(sp.add(off), len);
+                                let dn_l = std::slice::from_raw_parts(scl.add(off), len);
+                                let dst_r = std::slice::from_raw_parts_mut(scr.add(off), len);
+                                if balanced {
+                                    avg_half_f64_with_level(simd, up_p, dn_l, dst_r);
+                                } else {
+                                    let tot_r = (sz_up_p + down_size_ref[cl]) as f64;
+                                    weighted_avg_f64_with_level(
+                                        simd,
+                                        up_p,
+                                        dn_l,
+                                        sz_up_p as f64 / tot_r,
+                                        down_size_ref[cl] as f64 / tot_r,
+                                        dst_r,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                p += 1;
+            }
+
+            // Pass 3c: cache-blocked transpose from `tile_buf[E][w]` into disjoint leaf rows of `self.data`.
+            let bp = base_ptr;
+            let dptr = bp.0;
+            const PBLK: usize = 32;
+            let mut p0 = 0usize;
+            while p0 < e_cnt {
+                let p1 = (p0 + PBLK).min(e_cnt);
+                for k in 0..w {
+                    let dst_row = unsafe { dptr.add(tile_rows[k] * e_cnt) };
+                    for p in p0..p1 {
+                        unsafe {
+                            *dst_row.add(p) = *bptr.add(p * w + k);
+                        }
+                    }
+                }
+                p0 = p1;
+            }
+        };
+
+        if n_tiles >= 2 && e_cnt >= 256 {
+            (0..n_tiles).into_par_iter().for_each_init(
+                || Vec::<f64>::with_capacity(e_cnt * TILE_W),
+                |tile_buf, tile_idx| process_leaf_tile(tile_idx, tile_buf),
+            );
+        } else {
+            let mut tile_buf = Vec::with_capacity(e_cnt * TILE_W);
+            for tile_idx in 0..n_tiles {
+                process_leaf_tile(tile_idx, &mut tile_buf);
+            }
+        }
+
+        // 4, 5: Parallel column-banded (cache-line-aligned, zero false sharing) construction of
+        // all internal rows of the E x E AvgMatrix!
+        let n_threads = rayon::current_num_threads().max(1);
+        let raw_band = e_cnt.div_ceil(n_threads * 2);
+        let band_size = (raw_band.div_ceil(16) * 16).clamp(32, 128);
         let n_bands = e_cnt.div_ceil(band_size);
 
         let process_band = |band_idx: usize| {
@@ -286,29 +420,6 @@ impl AvgWorkspace {
             let dptr = bp.0;
 
             unsafe {
-                let row0 = dptr;
-                for p2 in c0..c1 {
-                    *row0.add(p2) = if p2 == 0 { 0.0 } else { *dn_ref.get_unchecked(p2 * n) };
-                }
-                for p2 in c0..c1 {
-                    let dn_p2 = dn_ref.as_ptr().add(p2 * n);
-                    for &(p_leaf, leaf_id) in leaf_pos_list_ref {
-                        *dptr.add(p_leaf * e_cnt + p2) = *dn_p2.add(leaf_id);
-                    }
-                }
-                for &(p_leaf, leaf_id) in leaf_pos_list_ref {
-                    let mut a = parent_ref[p_leaf];
-                    while a != usize::MAX {
-                        if a >= c0 && a < c1 {
-                            *dptr.add(p_leaf * e_cnt + a) = *up_ref.get_unchecked(a * n + leaf_id);
-                        }
-                        a = parent_ref[a];
-                    }
-                    if p_leaf >= c0 && p_leaf < c1 {
-                        *dptr.add(p_leaf * e_cnt + p_leaf) = 0.0;
-                    }
-                }
-
                 // Step 5: Bottom-up AVX2/AVX-512 streaming merge for internal rows `p in (1..e_cnt).rev()`,
                 // restricted to `[c0..c1) \ [p..tout[p])`!
                 for p in (1..e_cnt).rev() {
@@ -872,17 +983,36 @@ impl Tree {
     }
 
     pub fn internal_bipartitions(&self) -> Vec<(usize, Vec<u64>)> {
+        let mut order = Vec::new();
+        let mut stack = Vec::new();
+        let mut bitsets = Vec::new();
+        let mut res = Vec::with_capacity(self.n_leaves.saturating_sub(3));
+        self.visit_internal_bipartitions(&mut order, &mut stack, &mut bitsets, |e, bs| {
+            res.push((e, bs.to_vec()));
+        });
+        res
+    }
+
+    /// Zero-allocation traversal of internal bipartitions using caller-owned scratch buffers.
+    pub fn visit_internal_bipartitions<F: FnMut(usize, &[u64])>(
+        &self,
+        order: &mut Vec<(usize, usize)>,
+        stack: &mut Vec<(usize, usize)>,
+        bitsets: &mut Vec<u64>,
+        mut f: F,
+    ) {
         let n = self.n_leaves;
         if n <= 3 {
-            return Vec::new();
+            return;
         }
         let words = n.div_ceil(64);
         let e_root = self.adj[0][0].edge;
         let root_int = self.adj[0][0].to;
         let e_cnt = self.edges.len();
 
-        let mut order: Vec<(usize, usize)> = Vec::with_capacity(e_cnt);
-        let mut stack: Vec<(usize, usize)> = vec![(e_root, root_int)];
+        order.clear();
+        stack.clear();
+        stack.push((e_root, root_int));
         while let Some((e, node)) = stack.pop() {
             order.push((e, node));
             if self.deg[node] == 3 {
@@ -892,8 +1022,9 @@ impl Tree {
             }
         }
 
-        let mut bitsets: Vec<u64> = vec![0u64; e_cnt * words];
-        let mut res = Vec::with_capacity(n.saturating_sub(3));
+        let need = e_cnt * words;
+        bitsets.clear();
+        bitsets.resize(need, 0u64);
 
         for &(e, node) in order.iter().rev() {
             let e_off = e * words;
@@ -907,11 +1038,10 @@ impl Tree {
                     bitsets[e_off + w] = bitsets[c1_off + w] | bitsets[c2_off + w];
                 }
                 if e != e_root {
-                    res.push((e, bitsets[e_off..e_off + words].to_vec()));
+                    f(e, &bitsets[e_off..e_off + words]);
                 }
             }
         }
-        res
     }
 
     pub fn to_newick(&self, precision: usize, abs_bl_for_boot: bool) -> String {

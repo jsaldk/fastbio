@@ -53,11 +53,35 @@ pub fn run_nni(tree: &mut Tree, dm: &DistanceMatrix, balanced: bool) -> SearchRe
         };
     }
 
-    let mut ws = tree.compute_avg_workspace(dm, balanced);
+    let mut ws = AvgWorkspace::new(tree.n_leaves);
+    run_nni_with_ws(tree, dm, balanced, &mut ws)
+}
+
+pub(crate) fn run_nni_with_ws(
+    tree: &mut Tree,
+    dm: &DistanceMatrix,
+    balanced: bool,
+    ws: &mut AvgWorkspace,
+) -> SearchReport {
+    if tree.n_leaves <= 3 {
+        let len = if balanced {
+            tree.assign_balls_lengths(dm)
+        } else {
+            tree.assign_ols_lengths(dm)
+        };
+        return SearchReport {
+            initial_length: len,
+            final_length: len,
+            moves: 0,
+            step_lengths: Vec::new(),
+        };
+    }
+
+    ws.recompute(tree, dm, balanced);
     let initial_length = if balanced {
-        tree.assign_balls_from_ws(&ws)
+        tree.assign_balls_from_ws(ws)
     } else {
-        tree.assign_ols_from_ws(&ws)
+        tree.assign_ols_from_ws(ws)
     };
 
     let mut cur_len = initial_length;
@@ -67,7 +91,7 @@ pub fn run_nni(tree: &mut Tree, dm: &DistanceMatrix, balanced: bool) -> SearchRe
     let eps = 1e-10;
 
     for _ in 0..max_iters {
-        let best = find_best_nni(tree, &ws, balanced);
+        let best = find_best_nni(tree, ws, balanced);
         match best {
             Some((delta, eid, ea, eb, ec, ed)) if delta < -eps => {
                 tree.apply_nni(eid, eb, ec);
@@ -82,9 +106,9 @@ pub fn run_nni(tree: &mut Tree, dm: &DistanceMatrix, balanced: bool) -> SearchRe
 
     // Assign exact final branch lengths from the maintained workspace (O(N)!)
     let final_length = if balanced {
-        tree.assign_balls_from_ws(&ws)
+        tree.assign_balls_from_ws(ws)
     } else {
-        tree.assign_ols_from_ws(&ws)
+        tree.assign_ols_from_ws(ws)
     };
 
     SearchReport {
