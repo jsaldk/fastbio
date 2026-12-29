@@ -1,5 +1,7 @@
 use famsa_fast::lcs::{
-    calc_dist_f64, calc_pid_f32, famsa_cpu_build_bitmasks_u64, famsa_cpu_lcs_one_vs_many,
+    calc_dist_f64, calc_pid_f32, famsa_cpu_build_bitmasks_u64, famsa_cpu_dp_row_profprof,
+    famsa_cpu_dp_row_profprof_scalar, famsa_cpu_dp_row_seqprof, famsa_cpu_dp_row_seqprof_scalar,
+    famsa_cpu_dp_row_seqseq, famsa_cpu_dp_row_seqseq_scalar, famsa_cpu_lcs_one_vs_many,
     famsa_cpu_lcs_scalar,
 };
 use famsa_fast::params::{DistanceMeasure, GuideTreeHeuristic, GuideTreeMethod, MedoidParams, Params};
@@ -72,6 +74,141 @@ fn lcs_simd_matches_scalar_multiword() {
     }
     assert_eq!(out_scalar, out_simd);
     assert_eq!(out_simd[0], q.data.len() as u32);
+}
+
+#[test]
+fn dp_row_simd_matches_scalar_with_ties() {
+    let n = 67usize; // odd tail length across AVX2 (4) and AVX-512 (8)
+    let mut prev_d = vec![0i64; n];
+    let mut prev_h = vec![0i64; n];
+    let mut prev_v = vec![0i64; n];
+    let mut t_row = vec![0i64; n];
+    let mut g2 = vec![0i64; n];
+    let mut p2_n = vec![0i64; n];
+    let mut h_s = vec![0i64; n];
+    let mut h_c = vec![0i64; n];
+    let mut v_s = vec![0i64; n];
+    let mut v_c = vec![0i64; n];
+
+    // Seed with deterministic pseudo-random + deliberate tie patterns (equal d/h/v values)
+    let mut st = 0x1234_5678_9abc_def0u64;
+    let mut next_i64 = || -> i64 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 33) as i64) - (1i64 << 30)
+    };
+    for j in 0..n {
+        if j % 5 == 0 {
+            let v = (next_i64() % 1000) * 100;
+            prev_d[j] = v;
+            prev_h[j] = v;
+            prev_v[j] = v;
+        } else {
+            prev_d[j] = (next_i64() % 5000) * 100;
+            prev_h[j] = (next_i64() % 5000) * 100;
+            prev_v[j] = (next_i64() % 5000) * 100;
+        }
+        t_row[j] = (next_i64() % 2000) * 100;
+        g2[j] = if j % 3 == 0 { 0 } else { (next_i64() % 50) * 100 };
+        p2_n[j] = ((j as i64) * 7 + 1) % 37;
+        h_s[j] = -14850 * p2_n[j];
+        h_c[j] = -1250 * p2_n[j];
+        v_s[j] = -14850 * ((j as i64 % 5) + 1);
+        v_c[j] = -1250 * ((j as i64 % 5) + 1);
+    }
+
+    let score_row: [i64; 24] = famsa_fast::matrices::PFASUM43[0];
+    let seq2_syms: Vec<u8> = (0..n).map(|j| (j % 24) as u8).collect();
+
+    for &(j_start, j_end) in &[(2u32, (n - 1) as u32), (2, 2), (2, 5), (7, 33)] {
+        let mut cd_s = vec![0i64; n];
+        let mut ch_s = vec![0i64; n];
+        let mut cv_s = vec![0i64; n];
+        let mut dp_s = vec![0u8; n];
+        cd_s[(j_start - 1) as usize] = -50000;
+        ch_s[(j_start - 1) as usize] = -50000;
+        cv_s[(j_start - 1) as usize] = -50000;
+
+        let mut cd_v = cd_s.clone();
+        let mut ch_v = ch_s.clone();
+        let mut cv_v = cv_s.clone();
+        let mut dp_v = dp_s.clone();
+
+        unsafe {
+            famsa_cpu_dp_row_seqseq_scalar(
+                prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                score_row.as_ptr(), seq2_syms.as_ptr(),
+                -14850, -1250, -14850, -1250, j_start, j_end, dp_s.as_mut_ptr(),
+            );
+            famsa_cpu_dp_row_seqseq(
+                prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                cd_v.as_mut_ptr(), ch_v.as_mut_ptr(), cv_v.as_mut_ptr(),
+                score_row.as_ptr(), seq2_syms.as_ptr(),
+                -14850, -1250, -14850, -1250, j_start, j_end, dp_v.as_mut_ptr(),
+            );
+        }
+        assert_eq!(cd_s, cd_v);
+        assert_eq!(ch_s, ch_v);
+        assert_eq!(cv_s, cv_v);
+        assert_eq!(dp_s, dp_v);
+
+        cd_s.fill(0); ch_s.fill(0); cv_s.fill(0); dp_s.fill(0);
+        cd_s[(j_start - 1) as usize] = -50000;
+        ch_s[(j_start - 1) as usize] = -50000;
+        cv_s[(j_start - 1) as usize] = -50000;
+        cd_v = cd_s.clone(); ch_v = ch_s.clone(); cv_v = cv_s.clone(); dp_v = dp_s.clone();
+
+        unsafe {
+            famsa_cpu_dp_row_seqprof_scalar(
+                prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                t_row.as_ptr(), g2.as_ptr(), h_s.as_ptr(), h_c.as_ptr(),
+                v_s.as_ptr(), v_c.as_ptr(), j_start, j_end, dp_s.as_mut_ptr(),
+            );
+            famsa_cpu_dp_row_seqprof(
+                prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                cd_v.as_mut_ptr(), ch_v.as_mut_ptr(), cv_v.as_mut_ptr(),
+                t_row.as_ptr(), g2.as_ptr(), h_s.as_ptr(), h_c.as_ptr(),
+                v_s.as_ptr(), v_c.as_ptr(), j_start, j_end, dp_v.as_mut_ptr(),
+            );
+        }
+        assert_eq!(cd_s, cd_v);
+        assert_eq!(ch_s, ch_v);
+        assert_eq!(cv_s, cv_v);
+        assert_eq!(dp_s, dp_v);
+
+        for &(c1_ng, r_dt, r_hs, r_hc) in &[
+            (0i64, 0i64, -14850i64, -1250i64),
+            (1, 0, -14850, -1250),
+            (17, 13600 * 3, -14850 * 11 - 1250 * 6, -1250 * 17),
+            (251, -13600 * 9, -660 * 251, -660 * 251),
+        ] {
+            cd_s.fill(0); ch_s.fill(0); cv_s.fill(0); dp_s.fill(0);
+            cd_s[(j_start - 1) as usize] = 123400;
+            ch_s[(j_start - 1) as usize] = 123400;
+            cv_s[(j_start - 1) as usize] = 123400;
+            cd_v = cd_s.clone(); ch_v = ch_s.clone(); cv_v = cv_s.clone(); dp_v = dp_s.clone();
+
+            unsafe {
+                famsa_cpu_dp_row_profprof_scalar(
+                    prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                    cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                    t_row.as_ptr(), g2.as_ptr(), p2_n.as_ptr(), v_s.as_ptr(), v_c.as_ptr(),
+                    c1_ng, r_dt, r_hs, r_hc, j_start, j_end, dp_s.as_mut_ptr(),
+                );
+                famsa_cpu_dp_row_profprof(
+                    prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                    cd_v.as_mut_ptr(), ch_v.as_mut_ptr(), cv_v.as_mut_ptr(),
+                    t_row.as_ptr(), g2.as_ptr(), p2_n.as_ptr(), v_s.as_ptr(), v_c.as_ptr(),
+                    c1_ng, r_dt, r_hs, r_hc, j_start, j_end, dp_v.as_mut_ptr(),
+                );
+            }
+            assert_eq!(cd_s, cd_v);
+            assert_eq!(ch_s, ch_v);
+            assert_eq!(cv_s, cv_v);
+            assert_eq!(dp_s, dp_v);
+        }
+    }
 }
 
 #[test]

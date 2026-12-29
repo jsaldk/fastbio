@@ -86,6 +86,165 @@ void famsa_cpu_dp_dot_row_avx512(
     const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
     uint32_t j_start, uint32_t j_end, int64_t* out_t);
 
+// Fused branchless Seq-vs-Seq DP row kernel (exact FAMSA 2.5.2 AlignSeqSeq: t_H >= t_V, 2-way H/V)
+void famsa_cpu_dp_row_seqseq(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqseq_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqseq_avx2(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqseq_avx512(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row);
+
+// Fused branchless profile-profile DP row kernels for interior cells (i > 1, j >= j_start >= 2).
+// Writes curr_{d,h,v}[j_start..=j_end] and dp_row[j_start..=j_end] with exact FAMSA 2.5.2 tie rules.
+void famsa_cpu_dp_row_seqprof(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqprof_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqprof_avx2(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_seqprof_avx512(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_profprof(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_profprof_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_profprof_avx2(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
+void famsa_cpu_dp_row_profprof_avx512(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row);
+
 #ifdef __cplusplus
 }
 #endif
