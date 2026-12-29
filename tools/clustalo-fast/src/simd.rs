@@ -11,6 +11,7 @@ pub enum Level {
 }
 
 static LEVEL: OnceLock<Level> = OnceLock::new();
+static AVX512BW: OnceLock<bool> = OnceLock::new();
 
 pub fn level() -> Level {
     *LEVEL.get_or_init(|| {
@@ -23,6 +24,23 @@ pub fn level() -> Level {
             };
         }
         detect()
+    })
+}
+
+#[inline]
+pub fn has_avx512bw() -> bool {
+    *AVX512BW.get_or_init(|| {
+        if level() != Level::Avx512 {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            return is_x86_feature_detected!("avx512bw");
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     })
 }
 
