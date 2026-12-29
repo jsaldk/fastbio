@@ -37,6 +37,8 @@ jobs:
           git init -q upstream
           git -C upstream fetch -q --depth=1 https://github.com/GSLBiotech/clustal-omega.git d21fab82d380638c568c9427ed39cb42dd87d93b
           git -C upstream checkout -q --detach FETCH_HEAD
+          # Git does not preserve generated file timestamps from the release.
+          (cd upstream && touch aclocal.m4 && touch configure && find . -name Makefile.in -exec touch {} + && touch src/config.h.in)
           (cd upstream && CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" CFLAGS="-O3 -fcommon" bash configure --disable-shared > configure.log && make -s -j2)
           cp upstream/src/clustalo stock
       - name: Verify HomFam SDR and select unaligned records
