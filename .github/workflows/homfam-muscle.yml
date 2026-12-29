@@ -60,8 +60,11 @@ jobs:
                   seqs[-1] += line.strip()
           with open("longest", "w") as out:
               for i, seq in sorted(enumerate(seqs, 1), key=lambda t: -len(t[1]))[:24]:
-                  print(f">s{i}\\n{seq}", file=out)
+                  print(f">s{i}", file=out)
+                  print(seq, file=out)
           PY
+          test "$(grep -c '^>' longest)" -eq 24
+          test "$(grep -vc '^>' longest)" -eq 24
           failed=0
           for dataset in prefix longest; do
             echo "SDR panel $dataset"
