@@ -69,7 +69,24 @@ jobs:
           "$ref" prepare <sdr.fa >sdr.bin
           test "$(stat -c %s sdr.bin)" -eq 35988008
           sha256sum sdr.bin
+          tar -xzOf homfam.tgz --wildcards '*/homfam_rvp_sub5k.fa' > rvp.fa
+          echo '61e28551134ce6ca5fa7aa65ee653f97  rvp.fa' | md5sum -c -
+          test "$(grep -c '^>' rvp.fa)" -eq 5000
+          "$ref" prepare <rvp.fa >rvp.bin
+          test "$(stat -c %s rvp.bin)" -eq 99980008
+          sha256sum rvp.bin
+          # Compare against the consuming Rust path from #98 to isolate the allocation change.
+          git fetch --depth=1 --no-tags https://github.com/jsaldk/fastbio.git 9a4b4c27266a2ebe6bd62b305d337c0ad51c842b
+          mkdir reuse
+          git archive 9a4b4c27266a2ebe6bd62b305d337c0ad51c842b tools/mafft-fast | tar -xf - -C reuse
+          mkdir -p "reuse/$tool/crates/mafft-tree/examples"
+          sed -e 's/musclesupg};/musclesupg_owned};/' -e 's/musclesupg(\&dm,/musclesupg_owned(dm,/' experiments/homfam-asm/tree_ref.rs >"reuse/$tool/crates/mafft-tree/examples/tree_owned.rs"
+          grep -Fq 'musclesupg_owned(dm,' "reuse/$tool/crates/mafft-tree/examples/tree_owned.rs"
+          cargo build --manifest-path "reuse/$tool/Cargo.toml" --locked --release -p mafft-tree --example tree_owned
+          owned="$PWD/reuse/$tool/target/release/examples/tree_owned"
           cd experiments/homfam-asm
           make check
           cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
-          taskset -c "$cpu" python3 run_tree.py ../../sdr.bin "$ref" ./tree "$bin"
+          for panel in sdr rvp; do
+            taskset -c "$cpu" python3 run_tree.py "../../$panel.bin" "$ref" "$owned" ./tree "$bin"
+          done
