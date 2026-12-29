@@ -49,21 +49,39 @@ jobs:
       - name: Compare wall time, peak RSS and complete output bytes
         run: |
           set -euo pipefail
+          mv panel prefix
+          python3 - <<'PY'
+          # Select complete records, longest first with stable ties.
+          seqs = []
+          for line in open("sdr.fa"):
+              if line.startswith(">"):
+                  seqs.append("")
+              else:
+                  seqs[-1] += line.strip()
+          with open("longest", "w") as out:
+              for i, seq in sorted(enumerate(seqs, 1), key=lambda t: -len(t[1]))[:24]:
+                  print(f">s{i}\\n{seq}", file=out)
+          PY
           failed=0
-          for run in 0 1 2 3; do
-            order=(stock current candidate)
-            if ((run % 2 == 0)); then order=(candidate current stock); fi
-            for kind in "${order[@]}"; do
-              out="$kind.$run"
-              flags=(-align panel -output "$out.fa" -threads 2)
-              if [[ "$kind" != stock ]]; then flags+=(--device cpu); fi
-              /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
-              cat perf
-              test -s "$out.fa"
-              sha256sum "$out.fa"
+          for dataset in prefix longest; do
+            echo "SDR panel $dataset"
+            cp "$dataset" panel
+            sha256sum panel
+            for run in 0 1 2 3; do
+              order=(stock current candidate)
+              if ((run % 2 == 0)); then order=(candidate current stock); fi
+              for kind in "${order[@]}"; do
+                out="$dataset.$kind.$run"
+                flags=(-align panel -output "$out.fa" -threads 2)
+                if [[ "$kind" != stock ]]; then flags+=(--device cpu); fi
+                /usr/bin/time -o perf -f "$dataset run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" >stdout.log 2>stderr.log || { tail stdout.log stderr.log; exit 1; }
+                cat perf
+                test -s "$out.fa"
+                sha256sum "$out.fa"
+              done
+              cmp "$dataset.current.0.fa" "$dataset.current.$run.fa" || failed=1
+              cmp "$dataset.current.$run.fa" "$dataset.candidate.$run.fa" || failed=1
+              cmp "$dataset.stock.$run.fa" "$dataset.candidate.$run.fa" || failed=1
             done
-            cmp current.0.fa "current.$run.fa" || failed=1
-            cmp "current.$run.fa" "candidate.$run.fa" || failed=1
-            cmp "stock.$run.fa" "candidate.$run.fa" || failed=1
           done
           exit "$failed"
