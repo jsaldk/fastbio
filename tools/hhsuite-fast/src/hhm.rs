@@ -159,6 +159,10 @@ fn prob_entry(x: i32) -> f32 {
 /// Port of `HMM::Read`. `path` is prepended to the FILE record (upstream `Pathname` of
 /// the input file). Overwrites `pb` from the NULL record like upstream.
 pub fn read_hhm(text: &[u8], par: &Parameters, pb: &mut [f32; 20], path: &str) -> Hmm {
+    read_hhm_impl(text, par, pb, path, true)
+}
+
+fn read_hhm_impl(text: &[u8], par: &Parameters, pb: &mut [f32; 20], path: &str, keep_all_seqs: bool) -> Hmm {
     let maxcol = par.maxcol as usize;
     let maxres = par.maxres as usize;
     let nseqdis = par.nseqdis;
@@ -236,7 +240,7 @@ pub fn read_hhm(text: &[u8], par: &Parameters, pb: &mut [f32; 20], path: &str) -
         } else if str4 == b"DESC" || str3 == b"COM" || str4 == b"DATE" {
             continue;
         } else if str3 == b"SEQ" {
-            read_seq_block(&mut q, &mut it, &name_b, maxcol, nseqdis);
+            read_seq_block(&mut q, &mut it, &name_b, maxcol, nseqdis, keep_all_seqs);
         } else if str4 == b"FREQ" {
             panic!("{}: obsolete HHM format (FREQ record)", q.name);
         } else if str4 == b"AVER" {
@@ -358,12 +362,14 @@ pub fn read_hhm(text: &[u8], par: &Parameters, pb: &mut [f32; 20], path: &str) -
 }
 
 /// The SEQ block of `HMM::Read`: display sequences up to the '#' line.
-fn read_seq_block(q: &mut Hmm, it: &mut crate::alignment::Lines, name: &[u8], maxcol: usize, nseqdis: i32) {
-    let name = String::from_utf8_lossy(name).into_owned();
+fn read_seq_block(q: &mut Hmm, it: &mut crate::alignment::Lines, name: &[u8], maxcol: usize, nseqdis: i32, keep_all_seqs: bool) {
     let mut cur: Vec<u8> = vec![b'-'];
+    let mut total_k: i32 = -1;
     let mut k: i32 = -1;
     let mut i: usize = 1;
     let mut n_seq = 0;
+    let mut skip_cur = false;
+    let seq_cap = nseqdis.max(1);
     q.sname.clear();
     q.seq.clear();
     while let Some(line) = it.next() {
@@ -371,8 +377,8 @@ fn read_seq_block(q: &mut Hmm, it: &mut crate::alignment::Lines, name: &[u8], ma
             break;
         }
         if line.first() == Some(&b'>') {
-            if k >= MAXSEQDIS as i32 - 1 {
-                eprintln!("WARNING: number of sequences in HMM {name} exceeds {MAXSEQDIS}. Skipping sequences.");
+            if total_k >= MAXSEQDIS as i32 - 1 {
+                eprintln!("WARNING: number of sequences in HMM {} exceeds {MAXSEQDIS}. Skipping sequences.", String::from_utf8_lossy(name));
                 for l in it.by_ref() {
                     if l.first() == Some(&b'#') {
                         break;
@@ -380,32 +386,47 @@ fn read_seq_block(q: &mut Hmm, it: &mut crate::alignment::Lines, name: &[u8], ma
                 }
                 break;
             }
-            k += 1;
-            if line.starts_with(b">ss_dssp") {
-                q.nss_dssp = k;
-            } else if line.starts_with(b">sa_dssp") {
-                q.nsa_dssp = k;
-            } else if line.starts_with(b">ss_pred") {
-                q.nss_pred = k;
-            } else if line.starts_with(b">ss_conf") {
-                q.nss_conf = k;
-            } else if line.starts_with(b">Cons-") || line.starts_with(b">Consensus") {
-                q.ncons = k;
-            } else {
-                if q.nfirst == -1 {
-                    q.nfirst = k;
-                }
-                n_seq += 1;
-            }
-            if k > 0 {
+            if k >= 0 && !skip_cur {
                 q.seq.push(cur.clone());
+            }
+            total_k += 1;
+            let is_ss_dssp = line.starts_with(b">ss_dssp");
+            let is_sa_dssp = line.starts_with(b">sa_dssp");
+            let is_ss_pred = line.starts_with(b">ss_pred");
+            let is_ss_conf = line.starts_with(b">ss_conf");
+            let is_cons = line.starts_with(b">Cons-") || line.starts_with(b">Consensus");
+            let is_special = is_ss_dssp || is_sa_dssp || is_ss_pred || is_ss_conf || is_cons;
+            if !is_special {
+                n_seq += 1;
+                if !keep_all_seqs && n_seq > seq_cap && q.nfirst >= 0 {
+                    skip_cur = true;
+                    continue;
+                }
+            }
+            skip_cur = false;
+            k += 1;
+            if is_ss_dssp {
+                q.nss_dssp = k;
+            } else if is_sa_dssp {
+                q.nsa_dssp = k;
+            } else if is_ss_pred {
+                q.nss_pred = k;
+            } else if is_ss_conf {
+                q.nss_conf = k;
+            } else if is_cons {
+                q.ncons = k;
+            } else if q.nfirst == -1 {
+                q.nfirst = k;
             }
             q.sname.push(to_string(crate::alignment::first_word(&line[1..]), "sequence name"));
             cur.truncate(1);
             i = 1;
         } else {
+            if skip_cur {
+                continue;
+            }
             if k == -1 {
-                eprintln!("WARNING: ignoring line while reading HMM {name}");
+                eprintln!("WARNING: ignoring line while reading HMM {}", String::from_utf8_lossy(name));
                 continue;
             }
             for &ch in line {
@@ -454,7 +475,7 @@ fn read_seq_block(q: &mut Hmm, it: &mut crate::alignment::Lines, name: &[u8], ma
             q.n_display = k + 1;
         }
     }
-    if k >= 0 {
+    if k >= 0 && !skip_cur {
         q.seq.push(cur);
     }
     q.n_seqs = k + 1;
@@ -731,7 +752,7 @@ pub fn template_from_entry(
     if line.starts_with(b"HMMER") {
         panic!("{name}: HMMER templates are not supported");
     } else if line.starts_with(b"HH") {
-        let mut t = read_hhm(data, par, pb, &pathname(name));
+        let mut t = read_hhm_impl(data, par, pb, &pathname(name), false);
         t.file = remove_extension(name);
         (t, 0)
     } else if line[0] == b'#' || line[0] == b'>' {
@@ -739,7 +760,14 @@ pub fn template_from_entry(
         tali.compress(name, par.m_template);
         tali.n_filtered = tali.filter(par.max_seqid_db, &m.s, par.coverage_db, par.qid_db, par.qsc_db, par.ndiff_db);
         let mut t = Hmm::with_len(0);
-        tali.frequencies_and_transitions(&mut t, use_global_weights, par, MAXSEQDIS, pb, &m.sim);
+        let n_annot = (tali.kss_dssp >= 0) as usize
+            + (tali.ksa_dssp >= 0) as usize
+            + (tali.kss_pred >= 0) as usize
+            + (tali.kss_conf >= 0) as usize
+            + par.showcons as usize
+            + par.cons as usize;
+        let maxdis = (par.nseqdis.max(1) as usize + n_annot).min(MAXSEQDIS);
+        tali.frequencies_and_transitions_template(&mut t, use_global_weights, par, maxdis, pb, &m.sim);
         (t, 0)
     } else {
         panic!("unrecognized HMM file format in '{name}'");

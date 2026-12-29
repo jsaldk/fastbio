@@ -62,6 +62,9 @@ pub struct Workspace {
     ttr: Vec<f32>,
     row: Vec<f32>,
     bt: Vec<u8>,
+    bt_i: Vec<i32>,
+    bt_j: Vec<i32>,
+    bt_s: Vec<u8>,
 }
 
 /// Template view handed to the batch kernels: emissions rows 0..=l (20 floats each) and
@@ -123,7 +126,9 @@ pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f
             _ => panic!("align_batch: unsupported width {w}"),
         }
     }
-    (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
+    (0..ts.len())
+        .map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane], &mut ws.bt_i, &mut ws.bt_j, &mut ws.bt_s))
+        .collect()
 }
 
 /// Align up to `width` templates with excluded cells (`CELL_OFF = 0x80` bit in backtrace matrix).
@@ -167,7 +172,6 @@ pub fn align_batch_cell_off(
     if ws.bt.len() < bt_len {
         ws.bt.resize(bt_len, 0);
     }
-    ws.bt[..bt_len].fill(0);
     let pw = crate::params::VITERBI_PATH_WIDTH;
     for (lane, ex_list) in excluded.iter().enumerate() {
         let lt = ts[lane].l as i32;
@@ -175,11 +179,15 @@ pub fn align_batch_cell_off(
         for p in *ex_list {
             for step in 1..p.nsteps as usize {
                 let (i, j) = (p.i[step], p.j[step]);
-                for ii in (i - pw).max(1)..=(i + pw).min(lq) {
-                    ws.bt[(ii as usize * rows + j as usize) * w + lane] |= 0x80;
+                if j >= 1 && j <= lt {
+                    for ii in (i - pw).max(1)..=(i + pw).min(lq) {
+                        ws.bt[(ii as usize * rows + j as usize) * w + lane] |= 0x80;
+                    }
                 }
-                for jj in (j - pw).max(1)..=(j + pw).min(lt) {
-                    ws.bt[(i as usize * rows + jj as usize) * w + lane] |= 0x80;
+                if i >= 1 && i <= lq {
+                    for jj in (j - pw).max(1)..=(j + pw).min(lt) {
+                        ws.bt[(i as usize * rows + jj as usize) * w + lane] |= 0x80;
+                    }
                 }
             }
         }
@@ -195,20 +203,41 @@ pub fn align_batch_cell_off(
             _ => panic!("align_batch_cell_off: unsupported width {w}"),
         }
     }
-    (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
+    (0..ts.len())
+        .map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane], &mut ws.bt_i, &mut ws.bt_j, &mut ws.bt_s))
+        .collect()
 }
 
 /// Viterbi::Backtrace over the lane-interleaved byte matrix.
-fn backtrace(bt: &[u8], rows: usize, w: usize, lane: usize, score: f32, bi: i32, bj: i32) -> VitOut {
+#[allow(clippy::too_many_arguments)]
+fn backtrace(
+    bt: &[u8],
+    rows: usize,
+    w: usize,
+    lane: usize,
+    score: f32,
+    bi: i32,
+    bj: i32,
+    ws_i: &mut Vec<i32>,
+    ws_j: &mut Vec<i32>,
+    ws_s: &mut Vec<u8>,
+) -> VitOut {
     let cap = (bi + bj + 2) as usize;
-    let mut out = VitOut { score, i2: bi, j2: bj, i_steps: vec![0; cap], j_steps: vec![0; cap], states: vec![0; cap], ..Default::default() };
+    if ws_i.len() < cap {
+        ws_i.resize(cap, 0);
+        ws_j.resize(cap, 0);
+        ws_s.resize(cap, 0);
+    }
     let get = |i: i32, j: i32| bt[(i as usize * rows + j as usize) * w + lane];
     let (mut i, mut j, mut state, mut step, mut matched) = (bi, bj, S_MM, 0usize, 0);
+    ws_i[0] = 0;
+    ws_j[0] = 0;
+    ws_s[0] = 0;
     while state != S_STOP {
         step += 1;
-        out.states[step] = state;
-        out.i_steps[step] = i;
-        out.j_steps[step] = j;
+        ws_s[step] = state;
+        ws_i[step] = i;
+        ws_j[step] = j;
         match state {
             S_MM => {
                 matched += 1;
@@ -245,10 +274,17 @@ fn backtrace(bt: &[u8], rows: usize, w: usize, lane: usize, score: f32, bi: i32,
             _ => panic!("Viterbi backtrace: invalid state {state} at ({i},{j})"),
         }
     }
-    out.states[step] = S_MM;
-    out.nsteps = step as i32;
-    out.matched_cols = matched;
-    out
+    ws_s[step] = S_MM;
+    VitOut {
+        score,
+        i2: bi,
+        j2: bj,
+        nsteps: step as i32,
+        matched_cols: matched,
+        i_steps: ws_i[..=step].to_vec(),
+        j_steps: ws_j[..=step].to_vec(),
+        states: ws_s[..=step].to_vec(),
+    }
 }
 
 macro_rules! dp_kernel {

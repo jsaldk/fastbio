@@ -396,13 +396,44 @@ impl<'a> Search<'a> {
                     let kts: Vec<KTemplate> = util::par_map(blk.len(), 16, |k| KTemplate::from_hmm(&kept[&blk[k]]));
                     let views: Vec<_> = kts.iter().map(|k| k.view()).collect();
                     let exs: Vec<&[ExcludedPath]> = blk.iter().map(|id| excluded.get(id).map(|v| v.as_slice()).unwrap_or(&[])).collect();
-                    let outs = pass1::run_cpu_cell_off(&qprof, &views, &exs, dp);
-                    let res: Vec<(Hit, Option<Hmm>)> = util::par_map(blk.len(), 8, |k| {
-                        let id = blk[k];
-                        let t = &kept[&id];
-                        let hit = viterbi::hit_from_vitout(par, q, t, id, &self.entries[id].name, outs[k].clone());
-                        (hit, None)
-                    });
+                    let mut outs = pass1::run_cpu_cell_off(&qprof, &views, &exs, dp);
+                    let res: Vec<(Hit, Option<Hmm>)> = if util::workers() <= 1 || blk.len() < 8 {
+                        outs.into_iter()
+                            .enumerate()
+                            .map(|(k, vo)| {
+                                let id = blk[k];
+                                let t = &kept[&id];
+                                (viterbi::hit_from_vitout(par, q, t, id, &self.entries[id].name, vo), None)
+                            })
+                            .collect()
+                    } else {
+                        let entries = &self.entries;
+                        let blk_ref = &blk;
+                        let kept_ref = &kept;
+                        let chunk = outs.len().div_ceil(util::workers()).max(8);
+                        let chunks: Vec<Vec<(Hit, Option<Hmm>)>> = std::thread::scope(|sc| {
+                            let hs: Vec<_> = outs
+                                .chunks_mut(chunk)
+                                .enumerate()
+                                .map(|(ci, ch)| {
+                                    let base = ci * chunk;
+                                    sc.spawn(move || {
+                                        ch.iter_mut()
+                                            .enumerate()
+                                            .map(|(j, vo)| {
+                                                let id = blk_ref[base + j];
+                                                let t = &kept_ref[&id];
+                                                let vo = std::mem::take(vo);
+                                                (viterbi::hit_from_vitout(par, q, t, id, &entries[id].name, vo), None)
+                                            })
+                                            .collect()
+                                    })
+                                })
+                                .collect();
+                            hs.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
+                        });
+                        chunks.into_iter().flatten().collect()
+                    };
                     self.timing.add("viterbi alt passes (simd)", t0);
                     res
                 };
@@ -468,21 +499,21 @@ impl<'a> Search<'a> {
             let entries = &self.entries;
             let dbs = &self.dbs;
             let nw = util::workers().min(ng).max(1);
-            let group_hits: Vec<Vec<Hit>> = groups
+            let group_slots: Vec<std::sync::Mutex<Vec<Hit>>> = groups
                 .iter()
-                .map(|(g, _)| g.iter().map(|&k| self.hitlist.hits[k].clone()).collect())
+                .map(|(g, _)| {
+                    std::sync::Mutex::new(g.iter().map(|&k| std::mem::take(&mut self.hitlist.hits[k])).collect())
+                })
                 .collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let out: std::sync::Mutex<Vec<Option<Vec<Hit>>>> = std::sync::Mutex::new((0..ng).map(|_| None).collect());
             let work = || {
                 let mut ws = posterior::PosteriorWorkspace::default();
-                let mut local: Vec<(usize, Vec<Hit>)> = Vec::new();
                 loop {
                     let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if gi >= ng {
                         break;
                     }
-                    let mut hits = group_hits[gi].clone();
+                    let mut hits = std::mem::take(&mut *group_slots[gi].lock().unwrap());
                     let mut g_pb = groups[gi].1;
                     let id = hits[0].entry;
                     let ent = &entries[id];
@@ -494,11 +525,7 @@ impl<'a> Search<'a> {
                         posterior::realign(par, q, &mut t, hit, &excluded, &mut ws);
                         excluded.push((hit.alt_i.clone(), hit.alt_j.clone()));
                     }
-                    local.push((gi, hits));
-                }
-                let mut o = out.lock().unwrap();
-                for (gi, hits) in local {
-                    o[gi] = Some(hits);
+                    *group_slots[gi].lock().unwrap() = hits;
                 }
             };
             if nw == 1 {
@@ -510,9 +537,8 @@ impl<'a> Search<'a> {
                     }
                 });
             }
-            let done = out.into_inner().unwrap();
-            for ((g, _), hits_opt) in groups.into_iter().zip(done) {
-                for (k, h) in g.into_iter().zip(hits_opt.expect("realign group missing")) {
+            for ((g, _), slot) in groups.into_iter().zip(group_slots) {
+                for (k, h) in g.into_iter().zip(slot.into_inner().unwrap()) {
                     self.hitlist.hits[k] = h;
                 }
             }
@@ -712,11 +738,16 @@ impl<'a> Search<'a> {
                 || !self.par.psifile.is_empty()
                 || !self.par.hhmfile.is_empty();
             if need_ali {
+                let t0 = Instant::now();
                 if new_hits > 0 {
-                    let hits = self.hitlist.hits.clone();
+                    let hits = std::mem::take(&mut self.hitlist.hits);
                     self.merge_hits_to_query(&hits, MINCOLS_REALIGN);
+                    self.hitlist.hits = hits;
                 }
+                self.timing.add("end-of-round: merge + filter", t0);
+                let t0 = Instant::now();
                 self.rebuild_query();
+                self.timing.add("end-of-round: rebuild query", t0);
             }
             if new_hits == 0
                 || round == self.par.num_rounds
@@ -864,18 +895,17 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn hhr_hits(&self) -> Vec<HhrHit> {
-        self.hitlist
-            .hits
-            .iter()
+    fn take_hhr_hits(&mut self) -> Vec<HhrHit> {
+        std::mem::take(&mut self.hitlist.hits)
+            .into_iter()
             .map(|h| HhrHit {
-                name: h.name.clone(),
-                longname: h.longname.clone(),
-                file: h.file.clone(),
-                fam: h.fam.clone(),
-                sfam: h.sfam.clone(),
-                fold: h.fold.clone(),
-                cl: h.cl.clone(),
+                name: h.name,
+                longname: h.longname,
+                file: h.file,
+                fam: h.fam,
+                sfam: h.sfam,
+                fold: h.fold,
+                cl: h.cl,
                 l: h.l,
                 score: h.score,
                 score_ss: h.score_ss,
@@ -893,14 +923,14 @@ impl<'a> Search<'a> {
                 sum_of_probs: h.sum_of_probs,
                 neff_hmm: h.neff_hmm,
                 nsteps: h.nsteps,
-                i: h.i.clone(),
-                j: h.j.clone(),
-                states: h.states.clone(),
-                s: h.s.clone(),
-                p_posterior: h.p_posterior.clone(),
+                i: h.i,
+                j: h.j,
+                states: h.states,
+                s: h.s,
+                p_posterior: h.p_posterior,
                 seqs: DisplaySeqs {
-                    sname: h.sname.clone(),
-                    seq: h.seq.clone(),
+                    sname: h.sname,
+                    seq: h.seq,
                     n_display: h.n_display,
                     nfirst: h.nfirst,
                     nss_dssp: h.nss_dssp,
@@ -915,9 +945,9 @@ impl<'a> Search<'a> {
 
     /// The app's output stage (`printHitList` + `write*File`).
     pub fn write_outputs(&mut self) {
-        let par = &self.par;
         let date = hhr::ctime_now();
-        let hits = self.hhr_hits();
+        let hits = self.take_hhr_hits();
+        let par = &self.par;
         if par.v >= 2 {
             let mut out = Vec::new();
             hhr::write_hit_list(&mut out, &Self::hhr_query(&self.q), &hits, par, self.hitlist.n_searched, &date);

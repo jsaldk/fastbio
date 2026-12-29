@@ -447,7 +447,7 @@ pub fn hit_from_vitout(par: &Parameters, q: &Hmm, t: &Hmm, idx: usize, name: &st
     hit.score = score;
     hit.score_ss = 0.0;
     hit.score_aass = -score;
-    hit.s_ss = vec![0.0; s.len()];
+    hit.s_ss = Vec::new();
     hit.s = s;
     let n = path.nsteps as usize;
     hit.i1 = path.i[n];
