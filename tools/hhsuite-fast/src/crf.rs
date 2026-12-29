@@ -285,37 +285,55 @@ impl CrfEngine {
     }
 
     /// Parse a serialized CRF (port of `Crf::Read` / `CrfState::Read`).
+    /// Parses the `size` independent `CrfState` blocks in parallel across `util::workers()`.
     pub fn parse(text: &str) -> CrfEngine {
+        let bytes = text.as_bytes();
+        let mut pos = 0usize;
         let mut lines = Lines { it: text.lines() };
         lines.starts_with("CRF");
         let size = read_int(lines.next_line(), "SIZE");
         let wlen = read_int(lines.next_line(), "LENG");
         assert!(size > 0 && wlen > 0 && wlen % 2 == 1, "CRF parse error: bad SIZE/LENG");
         let (size, wlen) = (size as usize, wlen as usize);
-        let mut bias = Vec::with_capacity(size);
-        let mut ctx = vec![0f64; wlen * NAA * size];
-        let mut pc = Vec::with_capacity(size * NAA);
-        for k in 0..size {
-            lines.starts_with("CrfState");
-            let mut line = lines.next_line();
+
+        // Find exact byte start of each of the `size` CrfState blocks.
+        let mut starts = Vec::with_capacity(size + 1);
+        while pos < bytes.len() {
+            let line_start = pos;
+            let mut line_end = pos;
+            while line_end < bytes.len() && bytes[line_end] != b'\n' {
+                line_end += 1;
+            }
+            if line_end - line_start >= 8 && &bytes[line_start..line_start + 8] == b"CrfState" {
+                starts.push(line_start);
+            }
+            pos = if line_end < bytes.len() { line_end + 1 } else { line_end };
+        }
+        assert_eq!(starts.len(), size, "CRF parse error: expected {size} CrfState blocks, found {}", starts.len());
+        starts.push(bytes.len());
+
+        let parse_state = |k: usize, slice: &str| -> (f64, Vec<f64>, [f64; NAA]) {
+            let mut st_lines = Lines { it: slice.lines() };
+            st_lines.starts_with("CrfState");
+            let mut line = st_lines.next_line();
             if line.contains("NAME") {
-                line = lines.next_line();
+                line = st_lines.next_line();
             }
             let at = line.find("BIAS").expect("CRF parse error: missing BIAS");
             let b: f64 = line[at + 4..]
                 .trim()
                 .parse()
                 .unwrap_or_else(|_| panic!("CRF parse error: bad BIAS line '{line}'"));
-            bias.push(b);
-            let len = read_int(lines.next_line(), "LENG") as usize;
+            let len = read_int(st_lines.next_line(), "LENG") as usize;
             assert_eq!(len, wlen, "CRF parse error: state {k} has LENG {len} != {wlen}");
-            let nalph = read_int(lines.next_line(), "ALPH");
+            let nalph = read_int(st_lines.next_line(), "ALPH");
             assert_eq!(nalph as usize, NAA, "CRF parse error: alphabet size {nalph}");
-            lines.next_line(); // alphabet description line
+            st_lines.next_line(); // alphabet description line
+            let mut local_ctx = vec![0f64; wlen * NAA];
             let mut pc_weights = [0f64; NAA];
             let mut last_i: Option<usize> = None;
             loop {
-                let l = lines.next_line().as_bytes();
+                let l = st_lines.next_line().as_bytes();
                 if l.first() == Some(&b'/') || l.get(1) == Some(&b'/') {
                     break;
                 }
@@ -325,7 +343,7 @@ impl CrfEngine {
                     assert!(i >= 0 && (i as usize) < len, "CRF parse error: column index {i}");
                     let i = i as usize;
                     for a in 0..NAA {
-                        ctx[(i * NAA + a) * size + k] = strastoi(l, &mut p) as f64 / K_SCALE;
+                        local_ctx[i * NAA + a] = strastoi(l, &mut p) as f64 / K_SCALE;
                     }
                     last_i = Some(i);
                 } else {
@@ -335,7 +353,52 @@ impl CrfEngine {
                 }
             }
             assert_eq!(last_i, Some(len - 1), "CRF parse error: state {k} column count");
-            pc.extend_from_slice(&update_pseudocounts(&pc_weights));
+            (b, local_ctx, update_pseudocounts(&pc_weights))
+        };
+
+        let mut bias = vec![0f64; size];
+        let mut ctx = vec![0f64; wlen * NAA * size];
+        let mut pc = vec![0f64; size * NAA];
+        let nw = crate::util::workers().min(size).max(1);
+        if nw <= 1 || size < 64 {
+            for k in 0..size {
+                let (b, lctx, lpc) = parse_state(k, &text[starts[k]..starts[k + 1]]);
+                bias[k] = b;
+                for ia in 0..wlen * NAA {
+                    ctx[ia * size + k] = lctx[ia];
+                }
+                pc[k * NAA..(k + 1) * NAA].copy_from_slice(&lpc);
+            }
+        } else {
+            let chunk = size.div_ceil(nw);
+            let ctx_ptr = ctx.as_mut_ptr() as usize;
+            let bias_ptr = bias.as_mut_ptr() as usize;
+            let pc_ptr = pc.as_mut_ptr() as usize;
+            let starts_ref = &starts;
+            std::thread::scope(|sc| {
+                for t in 0..nw {
+                    let lo = t * chunk;
+                    let hi = ((t + 1) * chunk).min(size);
+                    if lo >= hi {
+                        continue;
+                    }
+                    sc.spawn(move || {
+                        let cptr = ctx_ptr as *mut f64;
+                        let bptr = bias_ptr as *mut f64;
+                        let pptr = pc_ptr as *mut f64;
+                        for k in lo..hi {
+                            let (b, lctx, lpc) = parse_state(k, &text[starts_ref[k]..starts_ref[k + 1]]);
+                            unsafe {
+                                *bptr.add(k) = b;
+                                for (ia, &v) in lctx.iter().enumerate() {
+                                    *cptr.add(ia * size + k) = v;
+                                }
+                                std::ptr::copy_nonoverlapping(lpc.as_ptr(), pptr.add(k * NAA), NAA);
+                            }
+                        }
+                    });
+                }
+            });
         }
         CrfEngine {
             size,
@@ -444,13 +507,21 @@ impl CrfEngine {
                     let max = maxs[b];
                     let mut sum = 0.0f64;
                     for &s in scores {
-                        sum += (s - max).exp();
+                        let d = s - max;
+                        // In IEEE-754 f64, exp(x) underflows to +0.0 exactly for x <= -745.1332...
+                        if d > -746.0 {
+                            sum += d.exp();
+                        }
                     }
                     let tmp = max + sum.ln();
                     let pc = &mut chunk[offset + b];
                     *pc = [0.0; NAA];
                     for (k, &s) in scores.iter().enumerate() {
-                        let e = (s - tmp).exp();
+                        let d = s - tmp;
+                        if d <= -746.0 {
+                            continue;
+                        }
+                        let e = d.exp();
                         if e == 0.0 {
                             continue;
                         }
@@ -467,13 +538,10 @@ impl CrfEngine {
         });
     }
 
-    /// port of `Pseudocounts::AddTo(const CountProfile&, Admix&)`: CRF pseudocounts, admixture
-    /// (or target-Neff search when `pc.target_neff >= 1`) and final normalisation.
-    /// `counts[i][a]` are absolute counts, `neff[i]` the column Neff.
-    pub fn add_to(&self, counts: &[[f64; NAA]], neff: &[f64], pc: &PcParams, scores: &mut Vec<f64>) -> Vec<[f64; NAA]> {
+    /// Finish admixture and final normalization from a precomputed `add_to_profile` output `p`.
+    pub fn finish_admix(&self, counts: &[[f64; NAA]], neff: &[f64], mut p: Vec<[f64; NAA]>, pc: &PcParams) -> Vec<[f64; NAA]> {
         assert_eq!(counts.len(), neff.len());
-        let mut p = vec![[0f64; NAA]; counts.len()];
-        self.add_to_profile(counts, &mut p, scores);
+        assert_eq!(counts.len(), p.len());
         let mut admix = Admix::from_params(pc);
         if pc.target_neff >= 1.0 {
             admix_to_target_neff(counts, neff, &mut p, &mut admix, pc.target_neff);
@@ -493,6 +561,16 @@ impl CrfEngine {
             }
         }
         p
+    }
+
+    /// port of `Pseudocounts::AddTo(const CountProfile&, Admix&)`: CRF pseudocounts, admixture
+    /// (or target-Neff search when `pc.target_neff >= 1`) and final normalisation.
+    /// `counts[i][a]` are absolute counts, `neff[i]` the column Neff.
+    pub fn add_to(&self, counts: &[[f64; NAA]], neff: &[f64], pc: &PcParams, scores: &mut Vec<f64>) -> Vec<[f64; NAA]> {
+        assert_eq!(counts.len(), neff.len());
+        let mut p = vec![[0f64; NAA]; counts.len()];
+        self.add_to_profile(counts, &mut p, scores);
+        self.finish_admix(counts, neff, p, pc)
     }
 }
 

@@ -138,6 +138,10 @@ struct Col {
 pub struct PosteriorWorkspace {
     cells: Vec<u8>,
     p_mm: Vec<f32>,
+    prob: Vec<f32>,
+    t_soa: Vec<f32>,
+    jlo: Vec<usize>,
+    jhi: Vec<usize>,
     scale: Vec<f64>,
     prev: Vec<Col>,
     curr: Vec<Col>,
@@ -150,8 +154,16 @@ impl PosteriorWorkspace {
         let n = (lq + 1) * (lt + 1);
         self.cells.clear();
         self.cells.resize(n, 0);
-        self.p_mm.clear();
-        self.p_mm.resize(n, 0.0);
+        if self.p_mm.len() < n {
+            self.p_mm.resize(n, 0.0);
+        }
+        if self.prob.len() < n {
+            self.prob.resize(n, 0.0);
+        }
+        self.jlo.clear();
+        self.jlo.resize(lq + 2, 1);
+        self.jhi.clear();
+        self.jhi.resize(lq + 2, 0);
         self.scale.clear();
         self.scale.resize(lq + 2, 0.0);
         for v in [&mut self.prev, &mut self.curr] {
@@ -165,18 +177,132 @@ impl PosteriorWorkspace {
     }
 }
 
+/// Transpose `t_p[0..=lt]` into 8-wide SoA blocks `[(blk * 20 + a) * 8 + lane]` so AVX2 can
+/// compute exact left-to-right `a = 0..20` `scalar_prod20` across 8 adjacent `j` columns at once.
+fn build_t_soa(t_p: &[[f32; NAA]], lt: usize, t_soa: &mut Vec<f32>) {
+    let nblk = (lt + 1).div_ceil(8);
+    t_soa.clear();
+    t_soa.resize(nblk * NAA * 8, 0.0);
+    for blk in 0..nblk {
+        let j0 = blk * 8;
+        let lim = (lt + 1 - j0).min(8);
+        let base = blk * NAA * 8;
+        for lane in 0..lim {
+            let tp = &t_p[j0 + lane];
+            for a in 0..NAA {
+                t_soa[base + a * 8 + lane] = tp[a];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn prob_row_avx2(qp: &[f32; NAA], t_soa: &[f32], jlo: usize, jhi: usize, dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let b0 = jlo / 8;
+    let b1 = jhi / 8;
+    let qptr = qp.as_ptr();
+    let sptr = t_soa.as_ptr();
+    let dptr = dst.as_mut_ptr();
+    for blk in b0..=b1 {
+        let bp = sptr.add(blk * NAA * 8);
+        let mut s = _mm256_mul_ps(_mm256_set1_ps(*qptr), _mm256_loadu_ps(bp));
+        let mut a = 1usize;
+        while a < NAA {
+            s = _mm256_add_ps(s, _mm256_mul_ps(_mm256_set1_ps(*qptr.add(a)), _mm256_loadu_ps(bp.add(a * 8))));
+            a += 1;
+        }
+        let j0 = blk * 8;
+        let mut tmp = [0f32; 8];
+        _mm256_storeu_ps(tmp.as_mut_ptr(), s);
+        let lo = jlo.max(j0);
+        let hi = jhi.min(j0 + 7);
+        for j in lo..=hi {
+            *dptr.add(j) = tmp[j - j0];
+        }
+    }
+}
+
+/// Compute exact active column spans `[jlo[i]..=jhi[i]]` and precompute `prob[i*w + j]` once
+/// for every cell read by `forward` or `backward` (exact bit-identical `scalar_prod20`).
+fn precompute_spans_and_prob(
+    q_p: &[[f32; NAA]],
+    t_p: &[[f32; NAA]],
+    lq: usize,
+    lt: usize,
+    ws: &mut PosteriorWorkspace,
+) {
+    let w = lt + 1;
+    for i in 1..=lq {
+        let row = &ws.cells[i * w..i * w + w];
+        let mut lo = w;
+        let mut hi = 0usize;
+        for j in 1..=lt {
+            if row[j] & CELL_OFF == 0 {
+                if lo == w {
+                    lo = j;
+                }
+                hi = j;
+            }
+        }
+        ws.jlo[i] = lo;
+        ws.jhi[i] = hi;
+    }
+    ws.jlo[0] = w;
+    ws.jhi[0] = 0;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    if use_avx2 {
+        build_t_soa(t_p, lt, &mut ws.t_soa);
+    }
+
+    for i in 1..=lq {
+        let mut lo = ws.jlo[i];
+        let mut hi = ws.jhi[i];
+        // Backward at (i-1, j-1) reads prob[(i, j)] whenever (i-1, j-1) is active.
+        if i > 1 && ws.jlo[i - 1] <= ws.jhi[i - 1] {
+            let plo = (ws.jlo[i - 1] + 1).min(lt);
+            let phi = (ws.jhi[i - 1] + 1).min(lt);
+            if plo <= phi {
+                lo = lo.min(plo);
+                hi = hi.max(phi);
+            }
+        }
+        if lo > hi {
+            continue;
+        }
+        let dst = &mut ws.prob[i * w..i * w + w];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                prob_row_avx2(&q_p[i], &ws.t_soa, lo, hi, dst);
+            }
+            continue;
+        }
+        for j in lo..=hi {
+            dst[j] = prob_fwd(&q_p[i], &t_p[j]);
+        }
+    }
+}
+
 /// Port of `PosteriorDecoder::forwardAlgorithm` (local, non-self). Writes forward values to
 /// `p_mm`, scale factors to `scale` (len lq+2) and returns `Pforward`.
 #[allow(clippy::too_many_arguments)]
 fn forward(
-    q_p: &[[f32; NAA]],
     q_tr: &[[f32; NTRANS]],
-    t_p: &[[f32; NAA]],
     t_tr: &[[f32; NTRANS]],
     lq: usize,
     lt: usize,
     shift: f32,
     cells: &[u8],
+    prob: &[f32],
+    jlo: &[usize],
+    jhi: &[usize],
     p_mm: &mut [f32],
     scale: &mut [f64],
     prev: &mut Vec<Col>,
@@ -186,6 +312,7 @@ fn forward(
     let off = |i: usize, j: usize| cells[i * w + j] & CELL_OFF != 0;
     let mut pmin = 1.0f64;
     let cs = cshift(shift);
+    let ssf = ss_factor();
     let mut scale_prod = 1.0f64;
 
     curr[0] = Col::default();
@@ -196,7 +323,7 @@ fn forward(
             let l = curr[j - 1];
             let tp = &t_tr[j - 1];
             curr[j] = Col {
-                mm: prob_fwd(&q_p[1], &t_p[j]) as f64 * cs,
+                mm: prob[w + j] as f64 * cs,
                 mi: 0.0,
                 dg: 0.0,
                 im: l.mm * q_tr[1][M2I] as f64 * tp[M2M] as f64 + l.im * q_tr[1][I2I] as f64 * tp[M2M] as f64,
@@ -222,50 +349,70 @@ fn forward(
         let qp = &q_tr[i - 1];
         let qc = &q_tr[i];
         let si = scale[i];
+        let prow = &prob[i * w..i * w + w];
+        let row_pmm = &mut p_mm[i * w..i * w + w];
+        row_pmm[0] = 0.0;
         if off(i, jmin) {
             curr[jmin] = Col::default();
+            row_pmm[jmin] = 0.0;
         } else {
             let p = prev[jmin];
             let tc = &t_tr[jmin];
+            let mm1 = scale_prod * ssf * prow[jmin] as f64 * cs;
             curr[jmin] = Col {
-                mm: scale_prod * ss_factor() * prob_fwd(&q_p[i], &t_p[jmin]) as f64 * cs,
+                mm: mm1,
                 im: 0.0,
                 gd: 0.0,
                 mi: si * (p.mm * qp[M2M] as f64 * tc[M2I] as f64 + p.mi * qp[M2M] as f64 * tc[I2I] as f64),
                 dg: si * (p.mm * qp[M2D] as f64 + p.dg * qp[D2D] as f64),
             };
+            row_pmm[jmin] = mm1 as f32;
         }
         let mut pmax_i = 0.0f64;
         for c in curr[jmin + 1..=lt].iter_mut() {
             *c = Col::default();
         }
-        for j in jmin + 1..=lt {
-            if off(i, j) {
-                continue;
-            }
-            let d = prev[j - 1];
-            let u = prev[j];
-            let l = curr[j - 1];
-            let tp = &t_tr[j - 1];
-            let tc = &t_tr[j];
-            let mm = prob_fwd(&q_p[i], &t_p[j]) as f64 * cs * ss_factor() * si
-                * (pmin
-                    + d.mm * qp[M2M] as f64 * tp[M2M] as f64
-                    + d.gd * qp[M2M] as f64 * tp[D2M] as f64
-                    + d.im * qp[I2M] as f64 * tp[M2M] as f64
-                    + d.dg * qp[D2M] as f64 * tp[M2M] as f64
-                    + d.mi * qp[M2M] as f64 * tp[I2M] as f64);
-            curr[j] = Col {
-                mm,
-                gd: l.mm * tp[M2D] as f64 + l.gd * tp[D2D] as f64,
-                im: l.mm * qc[M2I] as f64 * tp[M2M] as f64 + l.im * qc[I2I] as f64 * tp[M2M] as f64,
-                dg: si * (u.mm * qp[M2D] as f64 + u.dg * qp[D2D] as f64),
-                mi: si * (u.mm * qp[M2M] as f64 * tc[M2I] as f64 + u.mi * qp[M2M] as f64 * tc[I2I] as f64),
-            };
-            pmax_i = pmax_i.max(mm);
+        let lo = jlo[i].max(jmin + 1);
+        let hi = jhi[i];
+        for v in row_pmm[jmin + 1..lo.min(lt + 1)].iter_mut() {
+            *v = 0.0;
         }
-        for j in 0..=lt {
-            p_mm[i * w + j] = curr[j].mm as f32;
+        if lo <= hi {
+            let c_row = &cells[i * w..i * w + w];
+            for j in lo..=hi {
+                if c_row[j] & CELL_OFF != 0 {
+                    row_pmm[j] = 0.0;
+                    continue;
+                }
+                let d = prev[j - 1];
+                let u = prev[j];
+                let l = curr[j - 1];
+                let tp = &t_tr[j - 1];
+                let tc = &t_tr[j];
+                let mm = prow[j] as f64 * cs * ssf * si
+                    * (pmin
+                        + d.mm * qp[M2M] as f64 * tp[M2M] as f64
+                        + d.gd * qp[M2M] as f64 * tp[D2M] as f64
+                        + d.im * qp[I2M] as f64 * tp[M2M] as f64
+                        + d.dg * qp[D2M] as f64 * tp[M2M] as f64
+                        + d.mi * qp[M2M] as f64 * tp[I2M] as f64);
+                curr[j] = Col {
+                    mm,
+                    gd: l.mm * tp[M2D] as f64 + l.gd * tp[D2D] as f64,
+                    im: l.mm * qc[M2I] as f64 * tp[M2M] as f64 + l.im * qc[I2I] as f64 * tp[M2M] as f64,
+                    dg: si * (u.mm * qp[M2D] as f64 + u.dg * qp[D2D] as f64),
+                    mi: si * (u.mm * qp[M2M] as f64 * tc[M2I] as f64 + u.mi * qp[M2M] as f64 * tc[I2I] as f64),
+                };
+                row_pmm[j] = mm as f32;
+                pmax_i = pmax_i.max(mm);
+            }
+            for v in row_pmm[hi + 1..=lt].iter_mut() {
+                *v = 0.0;
+            }
+        } else {
+            for v in row_pmm[jmin + 1..=lt].iter_mut() {
+                *v = 0.0;
+            }
         }
         std::mem::swap(prev, curr);
         pmin *= si;
@@ -277,8 +424,13 @@ fn forward(
 
     let mut pforward = 1.0f64;
     for i in 1..=lq {
-        for j in 1..=lt {
-            pforward += p_mm[i * w + j] as f64;
+        let lo = jlo[i];
+        let hi = jhi[i];
+        if lo <= hi {
+            let row_pmm = &p_mm[i * w..i * w + w];
+            for &v in &row_pmm[lo..=hi] {
+                pforward += v as f64;
+            }
         }
         pforward *= scale[i + 1];
     }
@@ -289,14 +441,15 @@ fn forward(
 /// `p_mm` into posterior probabilities of the MM state.
 #[allow(clippy::too_many_arguments)]
 fn backward(
-    q_p: &[[f32; NAA]],
     q_tr: &[[f32; NTRANS]],
-    t_p: &[[f32; NAA]],
     t_tr: &[[f32; NTRANS]],
     lq: usize,
     lt: usize,
     shift: f32,
     cells: &[u8],
+    prob: &[f32],
+    jlo: &[usize],
+    jhi: &[usize],
     p_mm: &mut [f32],
     scale: &[f64],
     pforward: f64,
@@ -306,6 +459,7 @@ fn backward(
     let w = lt + 1;
     let off = |i: usize, j: usize| cells[i * w + j] & CELL_OFF != 0;
     let cs = cshift(shift);
+    let ssf = ss_factor();
     let mut scale_prod = scale[lq + 1];
     for j in (1..=lt).rev() {
         if off(lq, j) {
@@ -346,29 +500,36 @@ fn backward(
             *c = Col::default();
         }
         let qi = &q_tr[i];
-        for j in (jmin..lt).rev() {
-            if off(i, j) {
-                continue;
-            }
-            let tj = &t_tr[j];
-            let pmatch = prev[j + 1].mm * prob_fwd(&q_p[i + 1], &t_p[j + 1]) as f64 * ss_factor() * cs * s1;
-            let r = curr[j + 1];
-            let u = prev[j];
-            curr[j] = Col {
-                mm: pmin
+        let lo = jlo[i].max(jmin);
+        let hi = jhi[i].min(lt.saturating_sub(1));
+        if lo <= hi {
+            let c_row = &cells[i * w..i * w + w];
+            let p_next = &prob[(i + 1) * w..(i + 1) * w + w];
+            let row_pmm = &mut p_mm[i * w..i * w + w];
+            for j in (lo..=hi).rev() {
+                if c_row[j] & CELL_OFF != 0 {
+                    row_pmm[j] = 0.0;
+                    continue;
+                }
+                let tj = &t_tr[j];
+                let pmatch = prev[j + 1].mm * p_next[j + 1] as f64 * ssf * cs * s1;
+                let r = curr[j + 1];
+                let u = prev[j];
+                let mm = pmin
                     + pmatch * qi[M2M] as f64 * tj[M2M] as f64
                     + r.gd * tj[M2D] as f64
                     + r.im * qi[M2I] as f64 * tj[M2M] as f64
                     + u.dg * qi[M2D] as f64 * s1
-                    + u.mi * qi[M2M] as f64 * tj[M2I] as f64 * s1,
-                gd: pmatch * qi[M2M] as f64 * tj[D2M] as f64 + r.gd * tj[D2D] as f64,
-                im: pmatch * qi[I2M] as f64 * tj[M2M] as f64 + r.im * qi[I2I] as f64 * tj[M2M] as f64,
-                dg: pmatch * qi[D2M] as f64 * tj[M2M] as f64 + u.dg * qi[D2D] as f64 * s1,
-                mi: pmatch * qi[M2M] as f64 * tj[I2M] as f64 + u.mi * qi[M2M] as f64 * tj[I2I] as f64 * s1,
-            };
-        }
-        for j in jmin..lt {
-            p_mm[i * w + j] *= (curr[j].mm / pforward) as f32;
+                    + u.mi * qi[M2M] as f64 * tj[M2I] as f64 * s1;
+                curr[j] = Col {
+                    mm,
+                    gd: pmatch * qi[M2M] as f64 * tj[D2M] as f64 + r.gd * tj[D2D] as f64,
+                    im: pmatch * qi[I2M] as f64 * tj[M2M] as f64 + r.im * qi[I2I] as f64 * tj[M2M] as f64,
+                    dg: pmatch * qi[D2M] as f64 * tj[M2M] as f64 + u.dg * qi[D2D] as f64 * s1,
+                    mi: pmatch * qi[M2M] as f64 * tj[I2M] as f64 + u.mi * qi[M2M] as f64 * tj[I2I] as f64 * s1,
+                };
+                row_pmm[j] *= (mm / pforward) as f32;
+            }
         }
         std::mem::swap(prev, curr);
     }
@@ -505,12 +666,14 @@ pub fn realign(par: &Parameters, q: &Hmm, t: &mut Hmm, hit: &mut Hit, excluded: 
     for (ai, aj) in excluded {
         exclude_mac_alignment(&mut ws.cells, w, lq as i32, hit.l, ai, aj);
     }
+    precompute_spans_and_prob(&q.p, &t.p, lq, lt, ws);
     let pforward = forward(
-        &q.p, &q.tr, &t.p, &t.tr, lq, lt, par.shift, &ws.cells, &mut ws.p_mm, &mut ws.scale, &mut ws.prev, &mut ws.curr,
+        &q.tr, &t.tr, lq, lt, par.shift, &ws.cells, &ws.prob, &ws.jlo, &ws.jhi, &mut ws.p_mm, &mut ws.scale,
+        &mut ws.prev, &mut ws.curr,
     );
     backward(
-        &q.p, &q.tr, &t.p, &t.tr, lq, lt, par.shift, &ws.cells, &mut ws.p_mm, &ws.scale, pforward, &mut ws.prev,
-        &mut ws.curr,
+        &q.tr, &t.tr, lq, lt, par.shift, &ws.cells, &ws.prob, &ws.jlo, &ws.jhi, &mut ws.p_mm, &ws.scale, pforward,
+        &mut ws.prev, &mut ws.curr,
     );
     let (i2, j2) = mac(&ws.p_mm, &mut ws.cells, lq, lt, par.mact as f32, &mut ws.s_prev, &mut ws.s_curr);
     let path = backtrace_mac(&mut ws.cells, lq, lt, i2, j2);

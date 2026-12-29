@@ -505,14 +505,22 @@ impl<'a> Search<'a> {
                     std::sync::Mutex::new(g.iter().map(|&k| std::mem::take(&mut self.hitlist.hits[k])).collect())
                 })
                 .collect();
+            let mut order: Vec<usize> = (0..ng).collect();
+            order.sort_unstable_by(|&a, &b| {
+                let la = self.hitlist.hits[groups[a].0[0]].l;
+                let lb = self.hitlist.hits[groups[b].0[0]].l;
+                lb.cmp(&la).then_with(|| a.cmp(&b))
+            });
+            let order_ref = &order;
             let next = std::sync::atomic::AtomicUsize::new(0);
             let work = || {
                 let mut ws = posterior::PosteriorWorkspace::default();
                 loop {
-                    let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if gi >= ng {
+                    let oi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if oi >= ng {
                         break;
                     }
+                    let gi = order_ref[oi];
                     let mut hits = std::mem::take(&mut *group_slots[gi].lock().unwrap());
                     let mut g_pb = groups[gi].1;
                     let id = hits[0].entry;
@@ -671,7 +679,21 @@ impl<'a> Search<'a> {
             self.q_tmp = self.q.clone();
             let t0 = Instant::now();
             let pb = self.pb;
-            pseudo::prepare_query_hmm(&self.par, pseudo::FORMAT_HHM, &mut self.q, self.engine_hhm, &self.m, &pb);
+            let pref_qp = if self.par.prefilter {
+                let qp = pseudo::prepare_query_and_prefilter_hmm(
+                    &self.par,
+                    &mut self.q,
+                    &self.q_tmp,
+                    self.engine_hhm,
+                    self.engine_prefilter,
+                    &self.m,
+                    &pb,
+                );
+                Some(qp)
+            } else {
+                pseudo::prepare_query_hmm(&self.par, pseudo::FORMAT_HHM, &mut self.q, self.engine_hhm, &self.m, &pb);
+                None
+            };
             self.timing.add("prepare query (CRF pseudocounts)", t0);
             let q_rescore = self.q.clone();
 
@@ -679,8 +701,7 @@ impl<'a> Search<'a> {
                 let t0 = Instant::now();
                 new_ids.clear();
                 old_ids.clear();
-                let qp = pseudo::prefilter_profile(&self.par, &self.q_tmp, self.engine_prefilter, &self.m, &pb);
-                self.q_tmp = qp;
+                self.q_tmp = pref_qp.unwrap();
                 for d in 0..self.dbs.len() {
                     let prev = &self.previous_hits;
                     let is_prev = |k: &str| prev.contains(k);
