@@ -12,6 +12,7 @@ mod local;
 mod genaffine;
 mod profile;
 pub mod simd_dp;
+pub mod dphelp;
 mod multimtx;
 mod fft_align;
 mod constraints;
@@ -110,5 +111,5 @@ pub(crate) fn dp_cancelled() -> bool {
 /// Run independent work on the current rayon pool when it has more than
 /// one thread and no forensic trace is active.
 pub fn parallel_enabled() -> bool {
-    rayon::current_num_threads() > 1 && !forensic_trace_active()
+    rayon::current_num_threads() > 1 && !forensic_trace_active() && !dphelp::in_help_pool()
 }

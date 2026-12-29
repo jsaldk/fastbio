@@ -458,6 +458,48 @@ impl Profile {
                 opening_count.extend(part.opening);
                 closing_count.extend(part.closing);
             }
+        } else if length * sequences.len() >= PAR_CELLS
+            && length >= 2 * MIN_CHUNK
+            && crate::dphelp::idle_helpers() > 0
+        {
+            let hthreads = crate::dphelp::pool_threads();
+            let chunk = MIN_CHUNK.max(length.div_ceil(4 * hthreads));
+            let nchunks = length.div_ceil(chunk);
+            struct SyncSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
+            unsafe impl<T: Send> Sync for SyncSlots<T> {}
+            impl<T> SyncSlots<T> {
+                #[inline]
+                unsafe fn set(&self, idx: usize, val: T) {
+                    unsafe { *self.0[idx].get() = Some(val); }
+                }
+            }
+            let slots = SyncSlots((0..nchunks).map(|_| std::cell::UnsafeCell::new(None)).collect());
+            crate::dphelp::dphelp_for(
+                nchunks,
+                1,
+                (length * sequences.len()) as f64,
+                PAR_CELLS as f64,
+                |lo, hi| {
+                    for c in lo..hi {
+                        let a = c * chunk;
+                        let b = (a + chunk).min(length);
+                        let mut acc = ColumnAccum::zeroed(b - a, nalphabets);
+                        accumulate_columns(sequences, weights, amino_map, nalphabets, length, a, b, &mut acc);
+                        unsafe { slots.set(c, acc); }
+                    }
+                },
+            );
+            freqs = Vec::with_capacity(length);
+            gap_freq = Vec::with_capacity(length);
+            opening_count = Vec::with_capacity(length);
+            closing_count = Vec::with_capacity(length);
+            for cell in slots.0 {
+                let part = cell.into_inner().expect("column chunk accumulated");
+                freqs.extend(part.freqs);
+                gap_freq.extend(part.gap_freq);
+                opening_count.extend(part.opening);
+                closing_count.extend(part.closing);
+            }
         } else {
             let mut acc = ColumnAccum::zeroed(length, nalphabets);
             accumulate_columns(sequences, weights, amino_map, nalphabets, length, 0, length, &mut acc);
@@ -841,6 +883,30 @@ fn align_with_anchors_inner(
     let segments: Vec<Option<Alignment>> = if count > 2 && crate::parallel_enabled() {
         use rayon::prelude::*;
         (0..count - 1).into_par_iter().map(align_segment).collect()
+    } else if count > 2 && crate::dphelp::idle_helpers() > 0 {
+        let nseg = count - 1;
+        struct SyncSegs(Vec<std::cell::UnsafeCell<Option<Alignment>>>);
+        unsafe impl Sync for SyncSegs {}
+        impl SyncSegs {
+            #[inline]
+            unsafe fn set(&self, idx: usize, val: Option<Alignment>) {
+                unsafe { *self.0[idx].get() = val; }
+            }
+        }
+        let slots = SyncSegs((0..nseg).map(|_| std::cell::UnsafeCell::new(None)).collect());
+        crate::dphelp::dphelp_for(
+            nseg,
+            1,
+            (prof1.length.saturating_mul(prof2.length)) as f64,
+            16_384.0,
+            |lo, hi| {
+                for i in lo..hi {
+                    let res = align_segment(i);
+                    unsafe { slots.set(i, res); }
+                }
+            },
+        );
+        slots.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect()
     } else {
         (0..count - 1).map(align_segment).collect()
     };
@@ -1847,7 +1913,44 @@ pub fn profile_align_imp_view(
         && initverticalw.iter().all(|x| x.is_finite())
         && currentw.iter().all(|x| x.is_finite());
 
+    let mut tiled_ijp: Option<crate::simd_dp::TiledIjp> = None;
+    #[cfg(target_arch = "x86_64")]
+    if dp_all_finite
+        && use_mrowblk
+        && multi.is_none()
+        && impmtx.is_none()
+        && !keep_full_h
+        && !simd_check
+        && lasti >= 3
+        && crate::simd_dp::should_try_tiled(lasti - 1, m)
+        && prof1.freqs[..n]
+            .iter()
+            .all(|row| row[..nalpha].iter().all(|x| x.is_finite()))
+    {
+        let nrows = lasti - 1;
+        tiled_ijp = unsafe {
+            if strict_part_tiebreak {
+                crate::simd_dp::adp_tiled_avx2::<true>(
+                    n, m, nrows, nalpha, matrix, &prof1.freqs, &prof1.nongap_freq,
+                    boundary.tail1, &dense_cpmx2, currentw, previousw, mj, mpj, &mut ijp,
+                    &ogcp1, &fgcp1, ogcp2, fgcp2, ngf2, &initverticalw, &mut lastverticalw,
+                )
+            } else {
+                crate::simd_dp::adp_tiled_avx2::<false>(
+                    n, m, nrows, nalpha, matrix, &prof1.freqs, &prof1.nongap_freq,
+                    boundary.tail1, &dense_cpmx2, currentw, previousw, mj, mpj, &mut ijp,
+                    &ogcp1, &fgcp1, ogcp2, fgcp2, ngf2, &initverticalw, &mut lastverticalw,
+                )
+            }
+        };
+        if tiled_ijp.is_some() {
+            let last_row = if (nrows & 1) == 0 { &currentw[..=m] } else { &previousw[..=m] };
+            h[h_base..=h_base + m].copy_from_slice(last_row);
+        }
+    }
+
     let mut dp_cancel_hit = false;
+    if tiled_ijp.is_none() {
     for i in 1..lasti {
         if (i & 31) == 0 && crate::dp_cancelled() {
             dp_cancel_hit = true;
@@ -2084,6 +2187,7 @@ pub fn profile_align_imp_view(
             prevwarpj.copy_from_slice(&warpj);
         }
     }
+    } // if tiled_ijp.is_none()
 
     let mut ops: Vec<AlignOp> = Vec::new();
     let mut best_score = 0.0f64;
@@ -2167,18 +2271,28 @@ pub fn profile_align_imp_view(
         if impmtx.is_some() {
             // Atracking_localhom port: forward scan, `>=`, includes corner.
             let mut wm = lastverticalw[0];
+            let mut corner_val = if let Some(t) = tiled_ijp {
+                t.get(n, m, &ijp)
+            } else {
+                ijp[n * stride + m]
+            };
             for i in 0..n {
                 if lastverticalw[i] >= wm {
                     wm = lastverticalw[i];
-                    ijp[n * stride + m] = (n - i) as i32;
+                    corner_val = (n - i) as i32;
                 }
             }
             for j in 0..m {
                 let h_last_j = h[last_row_start + j];
                 if h_last_j >= wm {
                     wm = h_last_j;
-                    ijp[n * stride + m] = -((m - j) as i32);
+                    corner_val = -((m - j) as i32);
                 }
+            }
+            if let Some(t) = tiled_ijp {
+                t.set(n, m, &mut ijp, corner_val);
+            } else {
+                ijp[n * stride + m] = corner_val;
             }
             if keep_full_h { h[n * stride + m] = wm; }
             best_wm = Some(wm);
@@ -2186,23 +2300,33 @@ pub fn profile_align_imp_view(
             // Atracking port: reverse scan, strict `>`, excludes corner,
             // then corner fallback.
             let mut wm = last_row_corner - 1.0;
+            let mut corner_val = if let Some(t) = tiled_ijp {
+                t.get(n, m, &ijp)
+            } else {
+                ijp[n * stride + m]
+            };
             for j in (0..m - 1).rev() {
                 let g = h[last_row_start + j];
                 if g > wm {
                     wm = g;
-                    ijp[n * stride + m] = -((m - j) as i32);
+                    corner_val = -((m - j) as i32);
                 }
             }
             for i in (0..n - 1).rev() {
                 let g = lastverticalw[i];
                 if g > wm {
                     wm = g;
-                    ijp[n * stride + m] = (n - i) as i32;
+                    corner_val = (n - i) as i32;
                 }
             }
             if last_row_corner > wm {
                 wm = last_row_corner;
-                ijp[n * stride + m] = 0;
+                corner_val = 0;
+            }
+            if let Some(t) = tiled_ijp {
+                t.set(n, m, &mut ijp, corner_val);
+            } else {
+                ijp[n * stride + m] = corner_val;
             }
             if keep_full_h { h[n * stride + m] = wm; }
             best_wm = Some(wm);
@@ -2218,7 +2342,11 @@ pub fn profile_align_imp_view(
     let mut k = 0;
     while k <= klim {
         let (ifi, jfi): (i32, i32);
-        let v = ijp[iin as usize * stride + jin as usize];
+        let v = if let Some(t) = tiled_ijp {
+            t.get(iin as usize, jin as usize, &ijp)
+        } else {
+            ijp[iin as usize * stride + jin as usize]
+        };
         if v >= warpbase {
             // Warp transition (`Salignmm.c:479-482`). Jump to anchor
             // (warpis[idx], warpjs[idx]).

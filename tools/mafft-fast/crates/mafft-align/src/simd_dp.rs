@@ -420,6 +420,878 @@ pub unsafe fn adp_row_avx2<const STRICT: bool>(
     *mpi = mpi_v;
 }
 
+/// Block-vectorized AVX2 match row scoring over column sub-range `j0..jm`.
+/// Bit-identical to [`mrowblk_avx2`] restricted to `out[j0..jm]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn mrowblk_avx2_range(
+    c2: &DenseCpmx2,
+    scarr: &[f64],
+    rowmask: u32,
+    j0: usize,
+    jm: usize,
+    out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let m_pad = c2.m_pad;
+    let data = c2.data.as_ptr();
+    let bm = c2.bm.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let mut j = j0;
+
+    unsafe {
+        // Scalar prefix up to a 4-column block boundary
+        while j < jm && (j & 3) != 0 {
+            let mut mask = rowmask & *bm.add(j >> 2);
+            let mut a = 0.0f64;
+            while mask != 0 {
+                let u = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                a += *scarr.get_unchecked(u) * *data.add(u * m_pad + j);
+            }
+            *out_ptr.add(j) = a;
+            j += 1;
+        }
+        let z = _mm256_setzero_pd();
+        while j + 16 <= jm {
+            let b = j >> 2;
+            let mut mask = rowmask
+                & (*bm.add(b) | *bm.add(b + 1) | *bm.add(b + 2) | *bm.add(b + 3));
+            let (mut a, mut b_acc, mut e, mut f) = (z, z, z, z);
+            while mask != 0 {
+                let u = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let s = _mm256_set1_pd(*scarr.get_unchecked(u));
+                let cp = data.add(u * m_pad + j);
+                a = _mm256_add_pd(a, _mm256_mul_pd(s, _mm256_loadu_pd(cp)));
+                b_acc = _mm256_add_pd(b_acc, _mm256_mul_pd(s, _mm256_loadu_pd(cp.add(4))));
+                e = _mm256_add_pd(e, _mm256_mul_pd(s, _mm256_loadu_pd(cp.add(8))));
+                f = _mm256_add_pd(f, _mm256_mul_pd(s, _mm256_loadu_pd(cp.add(12))));
+            }
+            _mm256_storeu_pd(out_ptr.add(j), a);
+            _mm256_storeu_pd(out_ptr.add(j + 4), b_acc);
+            _mm256_storeu_pd(out_ptr.add(j + 8), e);
+            _mm256_storeu_pd(out_ptr.add(j + 12), f);
+            j += 16;
+        }
+        while j + 8 <= jm {
+            let b = j >> 2;
+            let mut mask = rowmask & (*bm.add(b) | *bm.add(b + 1));
+            let (mut a, mut b_acc) = (z, z);
+            while mask != 0 {
+                let u = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let s = _mm256_set1_pd(*scarr.get_unchecked(u));
+                let cp = data.add(u * m_pad + j);
+                a = _mm256_add_pd(a, _mm256_mul_pd(s, _mm256_loadu_pd(cp)));
+                b_acc = _mm256_add_pd(b_acc, _mm256_mul_pd(s, _mm256_loadu_pd(cp.add(4))));
+            }
+            _mm256_storeu_pd(out_ptr.add(j), a);
+            _mm256_storeu_pd(out_ptr.add(j + 4), b_acc);
+            j += 8;
+        }
+        while j + 4 <= jm {
+            let mut mask = rowmask & *bm.add(j >> 2);
+            let mut a = z;
+            while mask != 0 {
+                let u = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let s = _mm256_set1_pd(*scarr.get_unchecked(u));
+                let cp = data.add(u * m_pad + j);
+                a = _mm256_add_pd(a, _mm256_mul_pd(s, _mm256_loadu_pd(cp)));
+            }
+            _mm256_storeu_pd(out_ptr.add(j), a);
+            j += 4;
+        }
+        while j < jm {
+            let mut mask = rowmask & *bm.add(j >> 2);
+            let mut a = 0.0f64;
+            while mask != 0 {
+                let u = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                a += *scarr.get_unchecked(u) * *data.add(u * m_pad + j);
+            }
+            *out_ptr.add(j) = a;
+            j += 1;
+        }
+    }
+}
+
+/// Vectorized 4-lane AVX2 DP inner loop over column sub-range `ja..jb`
+/// (`1 <= ja <= jb <= m + 1`), writing traceback codes to `ijp_band_row`
+/// (indexed by `j - j_base`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn adp_row_avx2_range<const STRICT: bool>(
+    ja: usize,
+    jb: usize,
+    j_base: usize,
+    i: usize,
+    ijp_band_row: *mut i32,
+    cur_p: *mut f64,
+    prev_p: *const f64,
+    og2_p: *const f64,
+    fg2_p: *const f64,
+    mj_p: *mut f64,
+    mpj_p: *mut i32,
+    ngf2_p: *const f64,
+    gf1_i: f64,
+    gf1_im1: f64,
+    fgcp1_im1: f64,
+    ogcp1_i: f64,
+    mi: &mut f64,
+    mpi: &mut i32,
+) {
+    use std::arch::x86_64::*;
+
+    let mut mi_v = *mi;
+    let mut mpi_v = *mpi;
+    let mut j = ja;
+
+    unsafe {
+        if j + 4 <= jb {
+            let vzero = _mm256_setzero_pd();
+            let vone = _mm256_set1_pd(1.0);
+            let vfour = _mm256_set1_pd(4.0);
+            let vfg1 = _mm256_set1_pd(fgcp1_im1);
+            let vog1 = _mm256_set1_pd(ogcp1_i);
+            let vgf1 = _mm256_set1_pd(gf1_i);
+            let vgf1p = _mm256_set1_pd(gf1_im1);
+            let vi = _mm256_set1_pd(i as f64);
+            let vim1 = _mm256_set1_pd((i - 1) as f64);
+
+            let mut cv = _mm256_set1_pd(mi_v);
+            let mut cx = _mm256_set1_pd(mpi_v as f64);
+            let jf = j as f64;
+            let mut jv = _mm256_setr_pd(jf, jf + 1.0, jf + 2.0, jf + 3.0);
+
+            macro_rules! cmp_upd {
+                ($a:expr, $b:expr) => {
+                    if STRICT {
+                        _mm256_cmp_pd::<_CMP_GT_OQ>($a, $b)
+                    } else {
+                        _mm256_cmp_pd::<_CMP_GE_OQ>($a, $b)
+                    }
+                };
+            }
+
+            while j + 4 <= jb {
+                let mj = _mm256_loadu_pd(mj_p.add(j));
+                let pw = _mm256_loadu_pd(prev_p.add(j - 1));
+                let mpj = _mm256_cvtepi32_pd(_mm_loadu_si128(mpj_p.add(j) as *const __m128i));
+                let base = _mm256_loadu_pd(cur_p.add(j));
+                let gf2_j = _mm256_loadu_pd(ngf2_p.add(j));
+                let gf2_jm1 = _mm256_loadu_pd(ngf2_p.add(j - 1));
+
+                let g3 = _mm256_add_pd(_mm256_mul_pd(vfg1, gf2_j), mj);
+                let g4 = _mm256_add_pd(_mm256_mul_pd(vog1, gf2_jm1), pw);
+                let t_mj = cmp_upd!(g4, mj);
+                let mj_new = _mm256_add_pd(_mm256_blendv_pd(mj, g4, t_mj), vzero);
+                let mpj_new = _mm256_blendv_pd(mpj, vim1, t_mj);
+                _mm256_storeu_pd(mj_p.add(j), mj_new);
+                _mm_storeu_si128(mpj_p.add(j) as *mut __m128i, _mm256_cvttpd_epi32(mpj_new));
+
+                let g2 = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(og2_p.add(j)), vgf1p), pw);
+                let g2c = _mm256_add_pd(g2, vzero);
+                let ix = _mm256_sub_pd(jv, vone);
+
+                let av1 = _mm256_permute4x64_pd::<0x90>(g2c);
+                let ax1 = _mm256_permute4x64_pd::<0x90>(ix);
+                let t1 = cmp_upd!(g2c, av1);
+                let sv1 = _mm256_blendv_pd(av1, g2c, t1);
+                let sx1 = _mm256_blendv_pd(ax1, ix, t1);
+
+                let av2 = _mm256_permute4x64_pd::<0x44>(sv1);
+                let ax2 = _mm256_permute4x64_pd::<0x44>(sx1);
+                let t2 = cmp_upd!(sv1, av2);
+                let sv = _mm256_blendv_pd(av2, sv1, t2);
+                let sx = _mm256_blendv_pd(ax2, sx1, t2);
+
+                let pv = _mm256_blend_pd::<0b0001>(_mm256_permute4x64_pd::<0x90>(sv), cv);
+                let px = _mm256_blend_pd::<0b0001>(_mm256_permute4x64_pd::<0x90>(sx), cx);
+                let te = cmp_upd!(pv, cv);
+                let ev = _mm256_blendv_pd(cv, pv, te);
+                let ex = _mm256_blendv_pd(cx, px, te);
+
+                let bv = _mm256_permute4x64_pd::<0xFF>(sv);
+                let bx = _mm256_permute4x64_pd::<0xFF>(sx);
+                let tc = cmp_upd!(bv, cv);
+                cv = _mm256_add_pd(_mm256_blendv_pd(cv, bv, tc), vzero);
+                cx = _mm256_blendv_pd(cx, bx, tc);
+
+                let gg = _mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(fg2_p.add(j - 1)), vgf1), ev);
+                let tg = _mm256_cmp_pd::<_CMP_GT_OQ>(gg, pw);
+                let wv = _mm256_blendv_pd(pw, gg, tg);
+                let ijvv = _mm256_blendv_pd(vzero, _mm256_sub_pd(ex, jv), tg);
+                let t3 = _mm256_cmp_pd::<_CMP_GT_OQ>(g3, wv);
+                let wv = _mm256_blendv_pd(wv, g3, t3);
+                let ijvv = _mm256_blendv_pd(ijvv, _mm256_sub_pd(vi, mpj), t3);
+
+                _mm256_storeu_pd(cur_p.add(j), _mm256_add_pd(base, wv));
+                _mm_storeu_si128(ijp_band_row.add(j - j_base) as *mut __m128i, _mm256_cvttpd_epi32(ijvv));
+
+                jv = _mm256_add_pd(jv, vfour);
+                j += 4;
+            }
+            mi_v = _mm256_cvtsd_f64(cv);
+            mpi_v = _mm256_cvtsd_f64(cx) as i32;
+        }
+
+        while j < jb {
+            let pw = *prev_p.add(j - 1);
+            adp_cell_scalar::<STRICT>(
+                i, j, j_base, pw, ijp_band_row, cur_p, og2_p, fg2_p, mj_p, mpj_p, ngf2_p,
+                gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi_v, &mut mpi_v,
+            );
+            j += 1;
+        }
+    }
+
+    *mi = mi_v;
+    *mpi = mpi_v;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn adp_cell_scalar<const STRICT: bool>(
+    i: usize,
+    j: usize,
+    j_base: usize,
+    pw: f64,
+    ijp_band_row: *mut i32,
+    cur_p: *mut f64,
+    og2_p: *const f64,
+    fg2_p: *const f64,
+    mj_p: *mut f64,
+    mpj_p: *mut i32,
+    ngf2_p: *const f64,
+    gf1_i: f64,
+    gf1_im1: f64,
+    fgcp1_im1: f64,
+    ogcp1_i: f64,
+    mi_v: &mut f64,
+    mpi_v: &mut i32,
+) {
+    unsafe {
+        let gf2_j = *ngf2_p.add(j);
+        let gf2_jm1 = *ngf2_p.add(j - 1);
+        let mut wm = pw;
+        let mut trace = 0i32;
+
+        let g_jskip = *fg2_p.add(j - 1) * gf1_i + *mi_v;
+        if g_jskip > wm {
+            wm = g_jskip;
+            trace = -(j as i32 - *mpi_v);
+        }
+
+        let g = *og2_p.add(j) * gf1_im1 + pw;
+        if if STRICT { g > *mi_v } else { g >= *mi_v } {
+            *mi_v = g;
+            *mpi_v = (j - 1) as i32;
+        }
+        *mi_v += 0.0;
+
+        let mj_j = *mj_p.add(j);
+        let g_iskip = fgcp1_im1 * gf2_j + mj_j;
+        if g_iskip > wm {
+            wm = g_iskip;
+            trace = i as i32 - *mpj_p.add(j);
+        }
+
+        let g4 = ogcp1_i * gf2_jm1 + pw;
+        if if STRICT { g4 > mj_j } else { g4 >= mj_j } {
+            *mj_p.add(j) = g4 + 0.0;
+            *mpj_p.add(j) = (i - 1) as i32;
+        } else {
+            *mj_p.add(j) = mj_j + 0.0;
+        }
+
+        *ijp_band_row.add(j - j_base) = trace;
+        *cur_p.add(j) += wm;
+    }
+}
+
+pub const ADPB_MAXB: usize = 32;
+
+/// Band-major traceback descriptor for a tiled DP, storing band `b`'s columns
+/// `j_bounds[b]..j_bounds[b + 1]` contiguously in the caller's pooled `ijp`
+/// buffer so concurrent bands never share cache lines or DRAM write streams.
+#[derive(Clone, Copy)]
+pub struct TiledIjp {
+    pub nb: usize,
+    pub j_bounds: [usize; ADPB_MAXB + 1],
+    pub band_off: [usize; ADPB_MAXB],
+    pub band_w: [usize; ADPB_MAXB],
+}
+
+impl TiledIjp {
+    #[inline]
+    fn find_band(&self, j: usize) -> usize {
+        let mut b = 0usize;
+        while b + 1 < self.nb && j >= self.j_bounds[b + 1] {
+            b += 1;
+        }
+        b
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize, j: usize, ijp: &[i32]) -> i32 {
+        if i == 0 {
+            return -(j as i32 + 1);
+        }
+        if j == 0 {
+            return i as i32 + 1;
+        }
+        let b = self.find_band(j);
+        let idx = self.band_off[b] + i * self.band_w[b] + (j - self.j_bounds[b]);
+        unsafe { *ijp.get_unchecked(idx) }
+    }
+
+    #[inline]
+    pub fn set(&self, i: usize, j: usize, ijp: &mut [i32], val: i32) {
+        let b = self.find_band(j);
+        let idx = self.band_off[b] + i * self.band_w[b] + (j - self.j_bounds[b]);
+        ijp[idx] = val;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileMode {
+    Off,
+    Auto,
+    Force,
+}
+
+#[inline]
+fn tile_mode() -> TileMode {
+    static MODE: OnceLock<TileMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("FASTBIO_MAFFT_TILE").as_deref() {
+        Ok("0") | Ok("false") | Ok("off") => TileMode::Off,
+        Ok("force") | Ok("always") => TileMode::Force,
+        _ => TileMode::Auto,
+    })
+}
+
+/// Fast pre-check before allocating or scanning `prof1` finiteness for tiled DP.
+#[inline]
+pub fn should_try_tiled(nrows: usize, m: usize) -> bool {
+    match tile_mode() {
+        TileMode::Off => false,
+        TileMode::Force => nrows >= 2 && m >= 64,
+        TileMode::Auto => {
+            if nrows < 2 || m < 96 {
+                return false;
+            }
+            let cells = nrows.saturating_mul(m);
+            let idle = crate::dphelp::idle_helpers();
+            if idle > 0 {
+                cells >= 2_000_000
+            } else {
+                cells >= 4_000_000 && crate::dphelp::is_critical()
+            }
+        }
+    }
+}
+
+/// Wavefront-tiled AVX2 profile DP (`Adp_tiled` from `yih0nk/fast-mafft` v10)
+/// cooperating with idle or critical-path workers in [`crate::dphelp::DpHelpPool`].
+///
+/// Computes rows `1..=nrows` (`nrows = lasti - 1`) bitwise identically to the
+/// serial AVX2/scalar recurrence:
+/// - `wb0` initially holds row `0` (`currentw[0..=m]`), and on return row
+///   `nrows` resides in `wb0` if `(nrows & 1) == 0` else `wb1`.
+/// - `mj[1..=m]`, `mpj[1..=m]`, and `lastverticalw[1..=nrows]` are updated in
+///   place.
+/// - Traceback codes are written in band-major layout into `ijp` and described
+///   by the returned [`TiledIjp`].
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn adp_tiled_avx2<const STRICT: bool>(
+    n: usize,
+    m: usize,
+    nrows: usize,
+    nalpha: usize,
+    matrix: &[Vec<f64>],
+    prof1_freqs: &[Vec<f64>],
+    prof1_ngf: &[f64],
+    boundary_tail1: f64,
+    dense_cpmx2: &DenseCpmx2,
+    wb0: &mut [f64],
+    wb1: &mut [f64],
+    mj: &mut [f64],
+    mpj: &mut [i32],
+    ijp: &mut Vec<i32>,
+    ogcp1: &[f64],
+    fgcp1: &[f64],
+    ogcp2: &[f64],
+    fgcp2: &[f64],
+    ngf2: &[f64],
+    initverticalw: &[f64],
+    lastverticalw: &mut [f64],
+) -> Option<TiledIjp> {
+    unsafe {
+        adp_tiled_avx2_with_mincells::<STRICT>(
+            n, m, nrows, nalpha, matrix, prof1_freqs, prof1_ngf, boundary_tail1, dense_cpmx2,
+            wb0, wb1, mj, mpj, ijp, ogcp1, fgcp1, ogcp2, fgcp2, ngf2, initverticalw,
+            lastverticalw, 2_000_000,
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
+    n: usize,
+    m: usize,
+    nrows: usize,
+    nalpha: usize,
+    matrix: &[Vec<f64>],
+    prof1_freqs: &[Vec<f64>],
+    prof1_ngf: &[f64],
+    boundary_tail1: f64,
+    dense_cpmx2: &DenseCpmx2,
+    wb0: &mut [f64],
+    wb1: &mut [f64],
+    mj: &mut [f64],
+    mpj: &mut [i32],
+    ijp: &mut Vec<i32>,
+    ogcp1: &[f64],
+    fgcp1: &[f64],
+    ogcp2: &[f64],
+    fgcp2: &[f64],
+    ngf2: &[f64],
+    initverticalw: &[f64],
+    lastverticalw: &mut [f64],
+    min_cells: usize,
+) -> Option<TiledIjp> {
+    use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
+
+    if nrows < 2 {
+        return None;
+    }
+    let mode = tile_mode();
+    if mode == TileMode::Off {
+        return None;
+    }
+    let force = mode == TileMode::Force;
+    let idle = crate::dphelp::idle_helpers();
+    let cells = nrows.saturating_mul(m);
+    if !force && cells < min_cells {
+        return None;
+    }
+    let crit = !force && idle < 7 && cells >= (min_cells * 2) && crate::dphelp::is_critical();
+    if !force && idle == 0 && !crit {
+        return None;
+    }
+
+    let minw = if force {
+        32usize
+    } else if idle >= 12 {
+        48usize
+    } else if idle >= 4 || crit {
+        96usize
+    } else {
+        192usize
+    };
+    if m < 2 * minw {
+        return None;
+    }
+    let maxb = ADPB_MAXB.min(m / minw);
+    let mut nb = if force {
+        maxb.min(crate::dphelp::pool_threads().max(4))
+    } else {
+        maxb.min(1 + idle.max(1))
+    };
+    if crit {
+        nb = nb.max(maxb.min(8));
+    }
+    if nb < 2 {
+        return None;
+    }
+
+    // Partition columns 1..=m into nb bands with 16-column-aligned inner cuts
+    // (128-byte = 2 cache lines between adjacent bands' f64 rows, zero false sharing).
+    let mut j_bounds = [0usize; ADPB_MAXB + 1];
+    for b in 0..=nb {
+        j_bounds[b] = 1 + (m * b) / nb;
+    }
+    for b in 1..nb {
+        let mut jb = (j_bounds[b] + 8) & !15;
+        if jb <= j_bounds[b - 1] {
+            jb = j_bounds[b - 1] + 16;
+        }
+        j_bounds[b] = jb;
+    }
+    if (1..nb).any(|b| j_bounds[b] >= j_bounds[b + 1]) {
+        for b in 0..=nb {
+            j_bounds[b] = 1 + (m * b) / nb;
+        }
+    }
+
+    // Carve band-major traceback regions from the pooled `ijp` Vec (rows 0..=nrows+1).
+    let mut band_off = [0usize; ADPB_MAXB];
+    let mut band_w = [0usize; ADPB_MAXB];
+    let mut off = 0usize;
+    for b in 0..nb {
+        let w = j_bounds[b + 1] - j_bounds[b];
+        band_w[b] = w;
+        band_off[b] = off;
+        off += (nrows + 2) * w;
+        off = (off + 15) & !15;
+    }
+    if ijp.len() < off {
+        ijp.resize(off, 0);
+    }
+
+    let tiled_ijp = TiledIjp { nb, j_bounds, band_off, band_w };
+
+    #[repr(align(64))]
+    struct BandState {
+        done: AtomicUsize,
+        busy: AtomicU8,
+    }
+    let bands: Vec<BandState> = (0..nb)
+        .map(|_| BandState { done: AtomicUsize::new(0), busy: AtomicU8::new(0) })
+        .collect();
+
+    // Pre-allocated cross-band boundary handoff arrays indexed by b*(nrows+1) + i
+    let nr1 = nrows + 1;
+    let mut bw = vec![0.0f64; nb * nr1];
+    let mut bmi = vec![0.0f64; nb * nr1];
+    let mut bmpi = vec![0i32; nb * nr1];
+    for b in 1..nb {
+        bw[b * nr1] = wb0[j_bounds[b] - 1];
+    }
+
+    // Chunked parallel per-row scarr + rmask setup (chunk = 64 rows)
+    const SCH: usize = 64;
+    let nchunks = nrows.div_ceil(SCH);
+    let mut scarr_all = vec![0.0f64; nr1 * nalpha];
+    let mut rmask_all = vec![0u32; nr1];
+    let chunk_ready: Vec<AtomicU8> = (0..nchunks).map(|_| AtomicU8::new(0)).collect();
+    let setup_next = AtomicUsize::new(0);
+
+    #[inline]
+    fn adpb_wait(spins: &mut u32) {
+        *spins += 1;
+        let s = *spins;
+        if s <= 256 {
+            for _ in 0..4 {
+                std::hint::spin_loop();
+            }
+        } else if s <= 1024 {
+            std::thread::yield_now();
+        } else {
+            let ns = if s <= 1200 { 50_000 } else { 200_000 };
+            std::thread::sleep(std::time::Duration::from_nanos(ns));
+        }
+    }
+
+    struct TiledCtx<'a> {
+        n: usize,
+        m: usize,
+        nrows: usize,
+        nalpha: usize,
+        nb: usize,
+        r_wave: usize,
+        batch: usize,
+        claimcap: usize,
+        j_bounds: [usize; ADPB_MAXB + 1],
+        band_off: [usize; ADPB_MAXB],
+        band_w: [usize; ADPB_MAXB],
+        matrix: &'a [Vec<f64>],
+        prof1_freqs: &'a [Vec<f64>],
+        prof1_ngf: &'a [f64],
+        boundary_tail1: f64,
+        dense_cpmx2: &'a DenseCpmx2,
+        wb0_p: *mut f64,
+        wb1_p: *mut f64,
+        mj_p: *mut f64,
+        mpj_p: *mut i32,
+        ijp_p: *mut i32,
+        ogcp1_p: *const f64,
+        fgcp1_p: *const f64,
+        ogcp2_p: *const f64,
+        fgcp2_p: *const f64,
+        ngf2_p: *const f64,
+        initverticalw_p: *const f64,
+        lastverticalw_p: *mut f64,
+        bw_p: *mut f64,
+        bmi_p: *mut f64,
+        bmpi_p: *mut i32,
+        scarr_p: *mut f64,
+        rmask_p: *mut u32,
+        chunk_ready: &'a [AtomicU8],
+        setup_next: &'a AtomicUsize,
+        bands: &'a [BandState],
+        _dummy: AtomicI32,
+    }
+    unsafe impl Sync for TiledCtx<'_> {}
+
+    fn pick_band(ctx: &TiledCtx<'_>) -> isize {
+        let mut best: isize = -1;
+        let mut bestkey = usize::MAX;
+        let mut alldone = true;
+        for b in 0..ctx.nb {
+            let d = ctx.bands[b].done.load(Ordering::Acquire);
+            if d >= ctx.nrows {
+                continue;
+            }
+            alldone = false;
+            if ctx.bands[b].busy.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            let avail = if b > 0 {
+                ctx.bands[b - 1].done.load(Ordering::Acquire)
+            } else {
+                ctx.nrows
+            };
+            if avail <= d || (avail - d < ctx.batch && avail < ctx.nrows) {
+                continue;
+            }
+            let key = d / ctx.r_wave + b;
+            if best < 0 || key < bestkey {
+                best = b as isize;
+                bestkey = key;
+            }
+        }
+        if alldone { -2 } else { best }
+    }
+
+    fn all_owned(ctx: &TiledCtx<'_>) -> bool {
+        for b in 0..ctx.nb {
+            if ctx.bands[b].done.load(Ordering::Acquire) < ctx.nrows
+                && ctx.bands[b].busy.load(Ordering::Relaxed) == 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn run_band_row<const STRICT: bool>(ctx: &TiledCtx<'_>, b: usize, i: usize) {
+        unsafe {
+            if b == 0 {
+                let c = (i - 1) / SCH;
+                let mut sp = 0u32;
+                while ctx.chunk_ready[c].load(Ordering::Acquire) == 0 {
+                    adpb_wait(&mut sp);
+                }
+            }
+            let j0 = ctx.j_bounds[b];
+            let j1 = ctx.j_bounds[b + 1];
+            let jm = j1.min(ctx.m);
+            let prew = if ((i - 1) & 1) == 0 { ctx.wb0_p } else { ctx.wb1_p };
+            let curw = if (i & 1) == 0 { ctx.wb0_p } else { ctx.wb1_p };
+            let ijp_row = ctx.ijp_p.add(ctx.band_off[b] + i * ctx.band_w[b]);
+            let rmask = *ctx.rmask_p.add(i);
+            let scarr_row = std::slice::from_raw_parts(ctx.scarr_p.add(i * ctx.nalpha), ctx.nalpha);
+
+            if jm > j0 {
+                let cur_slice = std::slice::from_raw_parts_mut(curw, ctx.m + 1);
+                mrowblk_avx2_range(ctx.dense_cpmx2, scarr_row, rmask, j0, jm, cur_slice);
+            }
+            if j1 > ctx.m {
+                *curw.add(ctx.m) = 0.0;
+            }
+
+            let gf1_im1 = *ctx.prof1_ngf.get_unchecked(i - 1);
+            let gf1_i = if i < ctx.n {
+                *ctx.prof1_ngf.get_unchecked(i)
+            } else {
+                ctx.boundary_tail1
+            };
+            let fgcp1_im1 = *ctx.fgcp1_p.add(i - 1);
+            let ogcp1_i = *ctx.ogcp1_p.add(i);
+
+            let nr1 = ctx.nrows + 1;
+            let (mut mi, mut mpi, ja);
+            if b == 0 {
+                *prew = *ctx.initverticalw_p.add(i - 1);
+                *curw = *ctx.initverticalw_p.add(i);
+                mi = *ctx.ogcp2_p.add(1) * gf1_im1 + *prew;
+                mpi = 0;
+                ja = 1;
+            } else {
+                mi = *ctx.bmi_p.add(b * nr1 + i);
+                mpi = *ctx.bmpi_p.add(b * nr1 + i);
+                let pw = *ctx.bw_p.add(b * nr1 + (i - 1));
+                adp_cell_scalar::<STRICT>(
+                    i, j0, j0, pw, ijp_row, curw, ctx.ogcp2_p, ctx.fgcp2_p,
+                    ctx.mj_p, ctx.mpj_p, ctx.ngf2_p,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi, &mut mpi,
+                );
+                ja = j0 + 1;
+            }
+            if ja < j1 {
+                adp_row_avx2_range::<STRICT>(
+                    ja, j1, j0, i, ijp_row, curw, prew,
+                    ctx.ogcp2_p, ctx.fgcp2_p, ctx.mj_p, ctx.mpj_p, ctx.ngf2_p,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, &mut mi, &mut mpi,
+                );
+            }
+            if b + 1 < ctx.nb {
+                let nxt = (b + 1) * nr1 + i;
+                *ctx.bw_p.add(nxt) = *curw.add(j1 - 1);
+                *ctx.bmi_p.add(nxt) = mi;
+                *ctx.bmpi_p.add(nxt) = mpi;
+            }
+            if j0 <= ctx.m - 1 && ctx.m - 1 < j1 {
+                *ctx.lastverticalw_p.add(i) = *curw.add(ctx.m - 1);
+            }
+        }
+    }
+
+    fn worker_fn<const STRICT: bool>(raw: *const (), hid: usize) {
+        let ctx = unsafe { &*(raw as *const TiledCtx<'_>) };
+        let helper = hid != 0;
+
+        // Parallel chunked row scarr setup
+        loop {
+            let k = ctx.setup_next.fetch_add(SCH, Ordering::Relaxed);
+            if k >= ctx.nrows {
+                break;
+            }
+            let hi = (k + SCH).min(ctx.nrows);
+            for i in (k + 1)..=hi {
+                let scarr_row = unsafe {
+                    std::slice::from_raw_parts_mut(ctx.scarr_p.add(i * ctx.nalpha), ctx.nalpha)
+                };
+                if i < ctx.n {
+                    let (rmask, _) = compute_scarr_and_mask(
+                        &ctx.prof1_freqs[i], ctx.matrix, ctx.nalpha, scarr_row,
+                    );
+                    unsafe { *ctx.rmask_p.add(i) = rmask; }
+                } else {
+                    unsafe { *ctx.rmask_p.add(i) = 0; }
+                }
+            }
+            ctx.chunk_ready[k / SCH].store(1, Ordering::Release);
+        }
+
+        let mut spins = 0u32;
+        let mut cur: Option<usize> = None;
+        loop {
+            let b = match cur {
+                Some(b) => b,
+                None => {
+                    let best = pick_band(ctx);
+                    if best == -2 {
+                        break;
+                    }
+                    if best < 0 {
+                        if helper && all_owned(ctx) {
+                            break;
+                        }
+                        adpb_wait(&mut spins);
+                        continue;
+                    }
+                    let bu = best as usize;
+                    if ctx.bands[bu]
+                        .busy
+                        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    spins = 0;
+                    cur = Some(bu);
+                    bu
+                }
+            };
+
+            let d = ctx.bands[b].done.load(Ordering::Acquire);
+            if d >= ctx.nrows {
+                ctx.bands[b].busy.store(0, Ordering::Release);
+                cur = None;
+                continue;
+            }
+            let avail = if b > 0 {
+                ctx.bands[b - 1].done.load(Ordering::Acquire)
+            } else {
+                ctx.nrows
+            };
+            if avail > d && (avail - d >= ctx.batch || avail >= ctx.nrows) {
+                let end = avail.min(d + ctx.claimcap);
+                for i in (d + 1)..=end {
+                    unsafe { run_band_row::<STRICT>(ctx, b, i); }
+                    ctx.bands[b].done.store(i, Ordering::Release);
+                }
+                spins = 0;
+                if end < d + ctx.claimcap {
+                    continue;
+                }
+                ctx.bands[b].busy.store(0, Ordering::Release);
+                cur = None;
+                continue;
+            }
+            if (spins & 15) == 0 {
+                let best = pick_band(ctx);
+                if best >= 0 {
+                    let bu = best as usize;
+                    if ctx.bands[bu]
+                        .busy
+                        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        ctx.bands[b].busy.store(0, Ordering::Release);
+                        cur = Some(bu);
+                        spins = 0;
+                        continue;
+                    }
+                }
+            }
+            adpb_wait(&mut spins);
+        }
+    }
+
+    let r_wave = (24576 / (m / nb).max(1)).max(8);
+    let ctx = TiledCtx {
+        n,
+        m,
+        nrows,
+        nalpha,
+        nb,
+        r_wave,
+        batch: 8,
+        claimcap: 256,
+        j_bounds,
+        band_off,
+        band_w,
+        matrix,
+        prof1_freqs,
+        prof1_ngf,
+        boundary_tail1,
+        dense_cpmx2,
+        wb0_p: wb0.as_mut_ptr(),
+        wb1_p: wb1.as_mut_ptr(),
+        mj_p: mj.as_mut_ptr(),
+        mpj_p: mpj.as_mut_ptr(),
+        ijp_p: ijp.as_mut_ptr(),
+        ogcp1_p: ogcp1.as_ptr(),
+        fgcp1_p: fgcp1.as_ptr(),
+        ogcp2_p: ogcp2.as_ptr(),
+        fgcp2_p: fgcp2.as_ptr(),
+        ngf2_p: ngf2.as_ptr(),
+        initverticalw_p: initverticalw.as_ptr(),
+        lastverticalw_p: lastverticalw.as_mut_ptr(),
+        bw_p: bw.as_mut_ptr(),
+        bmi_p: bmi.as_mut_ptr(),
+        bmpi_p: bmpi.as_mut_ptr(),
+        scarr_p: scarr_all.as_mut_ptr(),
+        rmask_p: rmask_all.as_mut_ptr(),
+        chunk_ready: &chunk_ready,
+        setup_next: &setup_next,
+        bands: &bands,
+        _dummy: AtomicI32::new(0),
+    };
+
+    crate::dphelp::run_on_current_pool(&ctx, worker_fn::<STRICT>, nb - 1, crit);
+    Some(tiled_ijp)
+}
+
 /// Vectorized 4-lane AVX2 inner `j` loop for pairwise `G__align11` (`global.rs`,
 /// `gdpvec_body.h`) when `!try_warp && f_ext == 0.0`.
 #[cfg(target_arch = "x86_64")]
@@ -721,6 +1593,176 @@ mod tests {
                         assert_eq!(mj_a[j].to_bits(), mj_b[j].to_bits(), "mj m={m} j={j} strict={strict}");
                         assert_eq!(mpj_a[j], mpj_b[j], "mpj m={m} j={j} strict={strict}");
                         assert_eq!(ijp_a[j], ijp_b[j], "ijp m={m} j={j} strict={strict}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adp_tiled_avx2_matches_serial_bitwise_across_4_threads() {
+        #[cfg(target_arch = "x86_64")]
+        if !simd_dp_enabled() {
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        return;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let nalpha = 20usize;
+            let n = 140usize;
+            let m = 423usize; // non-multiple of 16 to exercise all band widths and tails
+            let mut seed = 0x1234_5678u32;
+            let mut next_u32 = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed
+            };
+            let mut matrix = vec![vec![0.0f64; nalpha]; nalpha];
+            for a in 0..nalpha {
+                for b in 0..nalpha {
+                    matrix[a][b] = ((next_u32() % 11) as i32 - 5) as f64 * 10.0;
+                }
+            }
+            let mut freqs1 = vec![vec![0.0f64; nalpha]; n];
+            let mut freqs2 = vec![vec![0.0f64; nalpha]; m];
+            for row in &mut freqs1 {
+                for _ in 0..3 {
+                    row[(next_u32() as usize) % nalpha] += 0.25;
+                }
+            }
+            for col in &mut freqs2 {
+                for _ in 0..3 {
+                    col[(next_u32() as usize) % nalpha] += 0.25;
+                }
+            }
+            let mut dense = DenseCpmx2::new();
+            dense.build(&freqs2, m, nalpha);
+
+            let og1: Vec<f64> = (0..=n).map(|i| if i < n { -((next_u32() % 3) as f64) * 5.0 } else { 0.0 }).collect();
+            let fg1: Vec<f64> = (0..=n).map(|i| if i < n { -((next_u32() % 3) as f64) * 5.0 } else { 0.0 }).collect();
+            let og2: Vec<f64> = (0..=m).map(|j| if j < m { -((next_u32() % 3) as f64) * 5.0 } else { 0.0 }).collect();
+            let fg2: Vec<f64> = (0..=m).map(|j| if j < m { -((next_u32() % 3) as f64) * 5.0 } else { 0.0 }).collect();
+            let ngf1: Vec<f64> = (0..n).map(|_| ((next_u32() % 4) as f64 + 1.0) * 0.25).collect();
+            let ngf2: Vec<f64> = (0..=m).map(|_| ((next_u32() % 4) as f64 + 1.0) * 0.25).collect();
+            let initv: Vec<f64> = (0..=n).map(|_| ((next_u32() % 5) as i32 - 2) as f64 * 10.0).collect();
+            let row0: Vec<f64> = (0..=m).map(|_| ((next_u32() % 5) as i32 - 2) as f64 * 10.0).collect();
+            let mj0: Vec<f64> = (0..=m).map(|j| if j > 0 { og1[1] * ngf2[j - 1] + row0[j - 1] } else { 0.0 }).collect();
+
+            for &tail_gap in &[false, true] {
+                let lasti = if tail_gap { n + 1 } else { n };
+                let nrows = lasti - 1;
+                for &strict in &[false, true] {
+                    // Serial reference using adp_row_avx2
+                    let stride = m + 1;
+                    let mut s_cur = row0.clone();
+                    let mut s_prev = vec![0.0f64; m + 1];
+                    let mut s_mj = mj0.clone();
+                    let mut s_mpj = vec![0i32; m + 1];
+                    let mut s_ijp = vec![0i32; (n + 1) * stride];
+                    let mut s_lastv = vec![0.0f64; n + 1];
+                    s_lastv[0] = s_cur[m - 1];
+                    let mut scarr = vec![0.0f64; nalpha];
+                    for i in 1..lasti {
+                        std::mem::swap(&mut s_prev, &mut s_cur);
+                        s_prev[0] = initv[i - 1];
+                        if i < n {
+                            let (rmask, _) = compute_scarr_and_mask(&freqs1[i], &matrix, nalpha, &mut scarr);
+                            unsafe { mrowblk_avx2(&dense, &scarr, rmask, &mut s_cur[..m]); }
+                        } else {
+                            s_cur[..m].fill(0.0);
+                        }
+                        s_cur[m] = 0.0;
+                        s_cur[0] = initv[i];
+                        let gf1_im1 = ngf1[i - 1];
+                        let gf1_i = if i < n { ngf1[i] } else { 1.0 };
+                        let mut mi = og2[1] * gf1_im1 + s_prev[0];
+                        let mut mpi = 0i32;
+                        let row_ijp = &mut s_ijp[i * stride..(i + 1) * stride];
+                        unsafe {
+                            if strict {
+                                adp_row_avx2::<true>(
+                                    m, i, row_ijp, &mut s_cur, &s_prev, &og2, &fg2,
+                                    &mut s_mj, &mut s_mpj, &ngf2, gf1_i, gf1_im1,
+                                    fg1[i - 1], og1[i], &mut mi, &mut mpi,
+                                );
+                            } else {
+                                adp_row_avx2::<false>(
+                                    m, i, row_ijp, &mut s_cur, &s_prev, &og2, &fg2,
+                                    &mut s_mj, &mut s_mpj, &ngf2, gf1_i, gf1_im1,
+                                    fg1[i - 1], og1[i], &mut mi, &mut mpi,
+                                );
+                            }
+                        }
+                        s_lastv[i] = s_cur[m - 1];
+                    }
+
+                    // Tiled run on a real 4-thread DpHelpPool with 3 idle helpers!
+                    let pool = crate::dphelp::DpHelpPool::new(1, 4);
+                    pool.push_ready_initial(0, 100.0);
+                    let mut t_wb0 = row0.clone();
+                    let mut t_wb1 = vec![0.0f64; m + 1];
+                    let mut t_mj = mj0.clone();
+                    let mut t_mpj = vec![0i32; m + 1];
+                    let mut t_ijp = vec![0i32; (n + 1) * stride];
+                    let mut t_lastv = vec![0.0f64; n + 1];
+                    t_lastv[0] = t_wb0[m - 1];
+                    let mut tiled_res: Option<TiledIjp> = None;
+
+                    std::thread::scope(|s| {
+                        // Claim step 0 BEFORE spawning helpers so helpers see an empty ready queue and idle!
+                        let _g = crate::dphelp::PoolGuard::install(&pool);
+                        assert!(matches!(pool.next_step(), crate::dphelp::WorkerAction::Step(0)));
+                        for _ in 0..3 {
+                            s.spawn(|| {
+                                let _hg = crate::dphelp::PoolGuard::install(&pool);
+                                while let crate::dphelp::WorkerAction::Step(_) = pool.next_step() {
+                                    unreachable!();
+                                }
+                            });
+                        }
+                        while pool.idle_approx() < 2 {
+                            std::thread::yield_now();
+                        }
+                        tiled_res = unsafe {
+                            if strict {
+                                adp_tiled_avx2_with_mincells::<true>(
+                                    n, m, nrows, nalpha, &matrix, &freqs1, &ngf1, 1.0, &dense,
+                                    &mut t_wb0, &mut t_wb1, &mut t_mj, &mut t_mpj, &mut t_ijp,
+                                    &og1, &fg1, &og2, &fg2, &ngf2, &initv, &mut t_lastv, 0,
+                                )
+                            } else {
+                                adp_tiled_avx2_with_mincells::<false>(
+                                    n, m, nrows, nalpha, &matrix, &freqs1, &ngf1, 1.0, &dense,
+                                    &mut t_wb0, &mut t_wb1, &mut t_mj, &mut t_mpj, &mut t_ijp,
+                                    &og1, &fg1, &og2, &fg2, &ngf2, &initv, &mut t_lastv, 0,
+                                )
+                            }
+                        };
+                        pool.complete_step(None);
+                    });
+
+                    let tiled = tiled_res.expect("tiled DP must activate with 3 idle helpers");
+                    assert!(tiled.nb >= 2);
+                    let t_last_row = if (nrows & 1) == 0 { &t_wb0 } else { &t_wb1 };
+                    for j in 0..=m {
+                        assert_eq!(t_last_row[j].to_bits(), s_cur[j].to_bits(), "last_row j={j} tail={tail_gap} strict={strict}");
+                    }
+                    for j in 1..=m {
+                        assert_eq!(t_mj[j].to_bits(), s_mj[j].to_bits(), "mj j={j} tail={tail_gap} strict={strict}");
+                        assert_eq!(t_mpj[j], s_mpj[j], "mpj j={j} tail={tail_gap} strict={strict}");
+                    }
+                    for i in 0..lasti {
+                        assert_eq!(t_lastv[i].to_bits(), s_lastv[i].to_bits(), "lastv i={i} tail={tail_gap} strict={strict}");
+                    }
+                    for i in 1..lasti {
+                        for j in 1..=m {
+                            assert_eq!(
+                                tiled.get(i, j, &t_ijp),
+                                s_ijp[i * stride + j],
+                                "ijp ({i},{j}) tail={tail_gap} strict={strict}"
+                            );
+                        }
                     }
                 }
             }
