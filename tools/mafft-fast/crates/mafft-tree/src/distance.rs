@@ -514,6 +514,7 @@ fn naive_pair_score(
 }
 
 mod bits;
+pub mod msadist;
 pub mod postings;
 pub mod sextet;
 

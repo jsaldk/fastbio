@@ -2149,6 +2149,15 @@ pub(crate) fn compute_distance_matrix_scoring(
     amino_map: &[u8; 256],
     penalty_dist: i32,
 ) -> DistanceMatrix {
+    // Fast exact MSA distance matrix (DNA 2-bit bit-planes + IUPAC exceptions,
+    // Protein column CSR + AVX2 vpshufb dense columns + 4-lane AVX2 g4 gap runs
+    // + activity-mask all-gap word skip). Disable via FASTBIO_MAFFT_MSADIST=ref.
+    if let Some(dm) = mafft_tree::msa_distance_matrix_fast(
+        sequences, matrix, amino_map, penalty_dist,
+    ) {
+        return dm;
+    }
+
     let nseq = sequences.len();
     // Self-scores and residue columns once per row, then an
     // O(residues) merge per pair; bit-identical to the per-pair

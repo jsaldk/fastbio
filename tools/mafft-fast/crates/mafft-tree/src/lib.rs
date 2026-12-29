@@ -19,6 +19,9 @@ pub mod newick;
 pub mod treein;
 pub mod memsavetree;
 
+pub use distance::msadist::{
+    msa_distance_matrix_fast, msa_distance_matrix_fast_with_mode, MsaDistMode,
+};
 pub use distance::postings::ProteinPostings;
 pub use distance::sextet::{sextet_distance_matrix, sextet_distance_matrix_with_mode, SextetMode};
 pub use distance::{
