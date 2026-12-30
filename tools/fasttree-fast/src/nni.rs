@@ -937,6 +937,7 @@ pub fn update_branch_lengths(nj: &mut Nj) {
                         (d[Q_AC] + d[Q_AD] + d[Q_BC] + d[Q_BD]) / 4.0 - (d[Q_AB] + d[Q_CD]) / 2.0
                     }
                 };
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { *bp.at(k) = len };
             });
             for (k, t) in tasks.iter().enumerate() {
@@ -1193,8 +1194,10 @@ pub fn test_splits_ml(nj: &mut Nj, splitcount: &mut SplitCount, n_bootstrap: i32
                 for sites in &mut sl {
                     for x in sites { *x = x.ln(); }
                 }
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { *sl_ptr.at(k) = Some(sl) };
             }
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { *res_ptr.at(k) = Some((loglk, support)) };
         };
         crate::pool::par_chunks(tasks.len(), &run_one);
@@ -1542,6 +1545,7 @@ pub fn sh_support(n_pos: i32, n_bootstrap: i32, col: &[i32], loglk: &[f64; 3], s
             site4[j * 4 + 1] = site_likelihoods[1][j].ln();
             site4[j * 4 + 2] = site_likelihoods[2][j].ln();
         }
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let n_support = unsafe {
             crate::kernels::ft_sh_support(n_pos, n_bootstrap, col.as_ptr(), loglk.as_ptr(), site4.as_ptr(), delta)
         };

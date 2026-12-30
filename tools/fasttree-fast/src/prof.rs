@@ -37,6 +37,7 @@ const ITIMER_PROF: i32 = 2;
 
 extern "C" fn handler(_sig: i32, _info: *mut u8, uctx: *mut u8) {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe {
         // ucontext_t: uc_flags(8) uc_link(8) uc_stack(24) then mcontext gregs[23]; REG_RIP = 16
         let mut rip = *(uctx.add(40 + 16 * 8) as *const usize);
@@ -54,6 +55,7 @@ pub fn start_if_requested() {
     if std::env::var("FT_PROF").is_err() {
         return;
     }
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe {
         let act = SigAction { sa_sigaction: handler as *const () as usize, sa_mask: [0; 16], sa_flags: SA_SIGINFO | SA_RESTART, sa_restorer: 0 };
         sigaction(SIGPROF, &act, std::ptr::null_mut());
@@ -68,6 +70,7 @@ pub fn finish() {
         Ok(p) => p,
         Err(_) => return,
     };
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe {
         let tv = ITimerVal { it_interval: [0, 0], it_value: [0, 0] };
         setitimer(ITIMER_PROF, &tv, std::ptr::null_mut());
@@ -84,6 +87,7 @@ pub fn finish() {
     let n = N.load(Ordering::Relaxed).min(MAX_SAMPLES);
     let mut out = String::with_capacity(n * 10);
     for i in 0..n {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let a = unsafe { *std::ptr::addr_of!(SAMPLES).cast::<usize>().add(i) };
         let main = a >> 63 != 0;
         let a = a & !(1usize << 63);

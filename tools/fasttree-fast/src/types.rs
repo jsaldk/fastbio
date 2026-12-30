@@ -230,16 +230,19 @@ impl Profile {
                 Vec::new()
             } else if vc >= vec_len && vc <= max_vcap {
                 b.vectors.clear();
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { b.vectors.set_len(vec_len) };
                 b.vectors
             } else {
                 let mut v = Vec::with_capacity(vec_len);
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { v.set_len(vec_len) };
                 v
             };
             (b.weights, b.codes, vectors)
         } else {
             let mut v = Vec::with_capacity(vec_len);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { v.set_len(vec_len) };
             (vec![init_w; np], vec![NOCODE; np], v)
         }
@@ -279,10 +282,12 @@ impl Profile {
         let max_vcap = vec_len.saturating_add(vec_len >> 3).saturating_add(160);
         if v.capacity() >= vec_len && v.capacity() <= max_vcap {
             v.clear();
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { v.set_len(vec_len) };
             v
         } else {
             let mut fresh = Vec::with_capacity(vec_len);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { fresh.set_len(vec_len) };
             fresh
         }

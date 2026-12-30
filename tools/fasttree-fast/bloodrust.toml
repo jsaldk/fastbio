@@ -1,0 +1,26 @@
+# BloodRust budgets and verification gates for fasttree-fast.
+# Default `[profile.release]` remains unchanged; BloodRust uses opt-in `--profile bloodrust`.
+version = 1
+
+[budgets]
+max_compile_secs = 240
+max_binary_bytes = 8_388_608
+max_median_ms = 15000
+require_oracle_pass = true
+require_safety_comments = true
+
+[build]
+command = "RUSTFLAGS='-C target-cpu=native -C target-feature=-fma' cargo build --profile bloodrust --locked"
+
+[artifacts]
+binary = "target/bloodrust/fasttree-fast"
+
+[bench]
+command = "./target/bloodrust/fasttree-fast -quiet -nosupport INPUT.fa"
+runs = 5
+
+[oracle]
+command = "cargo test --locked --quiet"
+
+[gate]
+miri = false

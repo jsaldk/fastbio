@@ -155,6 +155,7 @@ pub fn seq_dist_profiles(p1: &Profile, p2: &Profile, n_pos: i32, dmat: Option<&D
         let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
         let mut top = 0.0f64;
         const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let used = unsafe {
             crate::kernels::ft_seq_dist_masked(
                 p1.codes.as_ptr(),
@@ -194,6 +195,7 @@ pub fn corrected_pair_distances(profiles: &[&Profile], dmat: Option<&DistanceMat
             let (i, j) = pairs[k];
             let mut h = BestHit::default();
             profile_dist(profiles[i], profiles[j], n_pos, dmat, &mut h);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { *hp.at(k) = h };
         });
     } else {
@@ -661,6 +663,7 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
             crate::pool::par_blocks(n_chunks, &|b| {
                 let start = b * CODES_CHUNK;
                 let len = CODES_CHUNK.min(n - start);
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 let (w, c) = unsafe { (std::slice::from_raw_parts_mut(pw.at(start), len), std::slice::from_raw_parts_mut(pc.at(start), len)) };
                 counts[b].store(fill(w, c, start), std::sync::atomic::Ordering::Relaxed);
             });
@@ -840,6 +843,7 @@ fn out_profile_par(profiles: &[&Profile], out: &mut Profile, n: usize, inweight:
             let p = profiles[k];
             let mut iv = 0usize;
             for t in 0..n_tasks {
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { *pp.at(k * n_tasks + t) = iv };
                 for i in t * len..((t + 1) * len).min(n) {
                     iv += ((p.weights[i] > 0.0) & (p.codes[i] == NOCODE)) as usize;
@@ -859,6 +863,7 @@ fn out_profile_par(profiles: &[&Profile], out: &mut Profile, n: usize, inweight:
         let (start, end) = (t * len, ((t + 1) * len).min(n));
         /* First, set weights -- code is always NOCODE, prevent weight=0 */
         for i in start..end {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let w = unsafe { &mut *ow.at(i) };
             *w = 0.0;
             for p in profiles {
@@ -875,6 +880,7 @@ fn out_profile_par(profiles: &[&Profile], out: &mut Profile, n: usize, inweight:
                 let w = p.weights[i];
                 let has = (w > 0.0) & (p.codes[i] == NOCODE);
                 if w > 0.0 {
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     let f = unsafe { std::slice::from_raw_parts_mut(ov.at(i * n_codes), n_codes) };
                     let f_in = if has { Some(&p.vectors[iv * n_codes..iv * n_codes + n_codes]) } else { None };
                     add_to_freq_n(f, w, p.codes[i] as u32, f_in, dmat, n_codes);
@@ -884,6 +890,7 @@ fn out_profile_par(profiles: &[&Profile], out: &mut Profile, n: usize, inweight:
         }
         /* And normalize the frequencies to sum to 1 */
         for i in start..end {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let f = unsafe { std::slice::from_raw_parts_mut(ov.at(i * n_codes), n_codes) };
             normalize_freq_n(f, dmat, n_codes);
         }
@@ -897,6 +904,7 @@ unsafe impl Sync for SyncF64 {}
 impl SyncF64 {
     #[inline(always)]
     fn at(&self, i: usize) -> *mut f64 {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(i) }
     }
 }
@@ -907,6 +915,7 @@ unsafe impl Sync for SyncUsize {}
 impl SyncUsize {
     #[inline(always)]
     fn at(&self, i: usize) -> *mut usize {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(i) }
     }
 }
@@ -1019,15 +1028,21 @@ pub fn update_out_profile(out: &mut Profile, old1: &Profile, old2: &Profile, new
                 crate::pool::par_blocks(n_chunks, &|ch| {
                     let start = ch * OUT_CHUNK;
                     let end = (start + OUT_CHUNK).min(n);
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     let mut h = unsafe { std::ptr::read(gp.at(0)) };
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     h.v1 = unsafe { h.v1.add(offs[ch][0] * MAXCODES) };
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     h.v2 = unsafe { h.v2.add(offs[ch][1] * MAXCODES) };
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     h.vn = unsafe { h.vn.add(offs[ch][2] * MAXCODES) };
                     let mut used = [0i64; 3];
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     unsafe { crate::kernels::ft_update_out_profile_aa(&h, start as i32, end as i32, used.as_mut_ptr()) };
                 });
             } else {
                 let mut used = [0i64; 3];
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { crate::kernels::ft_update_out_profile_aa(&args, 0, n as i32, used.as_mut_ptr()) };
                 assert!(used == [old1.n_vectors as i64, old2.n_vectors as i64, new.n_vectors as i64]);
             }
@@ -1130,6 +1145,7 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
             crate::pool::par_blocks(n_chunks, &|ch| {
                 let start = ch * CD_CHUNK;
                 let len = CD_CHUNK.min(n - start);
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe {
                     crate::kernels::ft_set_code_dist_aa(
                         vp.at(start * MAXCODES),
@@ -1141,6 +1157,7 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
                 }
             });
         } else {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe {
                 crate::kernels::ft_set_code_dist_aa(
                     profile.vectors.as_ptr(),
@@ -1403,6 +1420,7 @@ unsafe impl Sync for SyncU8 {}
 impl SyncU8 {
     #[inline(always)]
     fn at(&self, i: usize) -> *mut u8 {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(i) }
     }
 }

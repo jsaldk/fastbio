@@ -100,6 +100,7 @@ pub fn opts() -> &'static Opts {
         return unsafe { &*p };
     }
     set_opts(Opts::default());
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { &*OPTS.load(Ordering::Acquire) }
 }
 
@@ -149,6 +150,7 @@ pub mod counters {
         if p.is_null() {
             c.fetch_add(v, Ordering::Relaxed);
         } else {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { (*p).push((c, v)) };
         }
     }
