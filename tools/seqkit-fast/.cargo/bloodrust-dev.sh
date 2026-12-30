@@ -9,7 +9,7 @@ case "$MODE" in
     RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=lld" cargo build "$@"
     ;;
   bloodrust)
-    RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native -C target-feature=-fma" \
+    RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native -C target-feature=-fma,-bmi2" \
       cargo build --profile bloodrust "$@"
     ;;
   *)

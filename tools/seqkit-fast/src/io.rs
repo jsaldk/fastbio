@@ -1,10 +1,9 @@
-use crate::fastgz::open_fastgz_file;
+use crate::fastgz::{open_fastgz_file, trace_reader, FastGzStreamReader};
 use flate2::bufread::MultiGzDecoder as BufMultiGzDecoder;
-use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 const IO_BUF_SIZE: usize = 1024 * 1024;
 const GZ_IN_BUF_SIZE: usize = 512 * 1024;
@@ -45,6 +44,68 @@ pub fn open_input(path: &str) -> Result<Box<dyn Read + Send>, String> {
     open_input_with_threads(path, 1)
 }
 
+fn read_magic_prefix<R: Read>(r: &mut R, path: &str) -> Result<([u8; 2], usize), String> {
+    let mut magic = [0u8; 2];
+    let mut filled = 0;
+    while filled < 2 {
+        match r.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {}: {}", path, e)),
+        }
+    }
+    Ok((magic, filled))
+}
+
+fn wrap_stream_reader<R: Read + Send + 'static>(
+    inner: R,
+    magic: [u8; 2],
+    filled: usize,
+    use_flate2_legacy: bool,
+) -> Box<dyn Read + Send> {
+    let pref = PrefixReader {
+        prefix: magic,
+        pos: 0,
+        len: filled,
+        inner,
+    };
+    let br = BufReader::with_capacity(GZ_IN_BUF_SIZE, pref);
+    let is_gz = filled == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+    if is_gz {
+        if use_flate2_legacy {
+            trace_reader("legacy_flate2");
+            Box::new(BufMultiGzDecoder::new(br))
+        } else {
+            trace_reader("stream_fastgz");
+            Box::new(FastGzStreamReader::new(br))
+        }
+    } else {
+        Box::new(br)
+    }
+}
+
+pub(crate) fn open_regular_file_reader(
+    file: File,
+    is_gz: bool,
+    threads: usize,
+) -> Result<Box<dyn Read + Send>, String> {
+    let use_flate2_legacy = std::env::var("SEQKIT_GZ_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("flate2"))
+        .unwrap_or(false);
+    if is_gz {
+        if use_flate2_legacy {
+            trace_reader("legacy_flate2");
+            let br = BufReader::with_capacity(GZ_IN_BUF_SIZE, file);
+            Ok(Box::new(BufMultiGzDecoder::new(br)))
+        } else {
+            open_fastgz_file(file, threads.max(1))
+        }
+    } else {
+        Ok(Box::new(BufReader::with_capacity(GZ_IN_BUF_SIZE, file)))
+    }
+}
+
 pub fn open_input_with_threads(path: &str, threads: usize) -> Result<Box<dyn Read + Send>, String> {
     let use_flate2_legacy = std::env::var("SEQKIT_GZ_BACKEND")
         .map(|v| v.eq_ignore_ascii_case("flate2"))
@@ -52,55 +113,19 @@ pub fn open_input_with_threads(path: &str, threads: usize) -> Result<Box<dyn Rea
 
     if path != "-" {
         let mut f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-        let mut magic = [0u8; 2];
-        let mut filled = 0;
-        while filled < 2 {
-            match f.read(&mut magic[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("read {}: {}", path, e)),
-            }
-        }
+        let (magic, filled) = read_magic_prefix(&mut f, path)?;
         let is_gz = filled == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
-        if is_gz && !use_flate2_legacy {
-            drop(f);
-            let f2 = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-            return open_fastgz_file(f2, threads.max(1));
+        let is_seekable_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false)
+            && f.seek(SeekFrom::Start(0)).is_ok();
+        if is_seekable_regular {
+            return open_regular_file_reader(f, is_gz, threads.max(1));
         }
-        drop(f);
-        let f2 = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-        let br = BufReader::with_capacity(GZ_IN_BUF_SIZE, f2);
-        if is_gz {
-            return Ok(Box::new(BufMultiGzDecoder::new(br)));
-        }
-        return Ok(Box::new(br));
+        return Ok(wrap_stream_reader(f, magic, filled, use_flate2_legacy));
     }
 
-    let mut raw: Box<dyn Read + Send> = Box::new(io::stdin());
-    let mut magic = [0u8; 2];
-    let mut filled = 0;
-    while filled < 2 {
-        match raw.read(&mut magic[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read {}: {}", path, e)),
-        }
-    }
-
-    let pref = PrefixReader {
-        prefix: magic,
-        pos: 0,
-        len: filled,
-        inner: raw,
-    };
-
-    if filled == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-        Ok(Box::new(MultiGzDecoder::new(pref)))
-    } else {
-        Ok(Box::new(pref))
-    }
+    let mut raw = io::stdin();
+    let (magic, filled) = read_magic_prefix(&mut raw, path)?;
+    Ok(wrap_stream_reader(raw, magic, filled, use_flate2_legacy))
 }
 
 /// Compress a slice into one standalone RFC 1952 gzip member (safe for parallel concatenation).

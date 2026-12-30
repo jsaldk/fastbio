@@ -136,7 +136,24 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
+fn reset_sigpipe() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: Restoring SIGPIPE to SIG_DFL matches stock Go seqkit and standard Unix CLI
+    // semantics so downstream pipe closure (`| head`) exits cleanly with signal 13 (141)
+    // and no spurious stderr error.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    reset_sigpipe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,

@@ -10,7 +10,7 @@ require_oracle_pass = true
 require_safety_comments = true
 
 [build]
-command = "RUSTFLAGS='-C target-cpu=native -C target-feature=-fma' cargo build --profile bloodrust"
+command = "RUSTFLAGS='-C target-cpu=native -C target-feature=-fma,-bmi2' cargo build --profile bloodrust"
 
 [artifacts]
 binary = "target/bloodrust/seqkit-fast"

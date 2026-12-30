@@ -36,7 +36,9 @@ priv fn format_commas_u64(n: u64) -> std.bytes.Bytes {
 }
 
 priv fn format_avg_1dp(sum_len: u64, num_seqs: u64) -> std.bytes.Bytes {
-    // Matches Rust `{:.1}` (round-half-to-even) followed by commas + trim trailing ".0".
+    // Exact rational round-half-to-even to 1 decimal place + commas + trim trailing ".0".
+    // Note: binary IEEE-754 f64 {:.1} in Rust/Go can differ by 0.1 on exact .x5 rational ties
+    // (e.g. 3/20 = 0.149999999999999994... in f64); comparator only, not used by seqkit-fast.
     let out = std.bytes.Bytes.with_capacity(28)
     if num_seqs == 0 {
         out.push_byte('0')

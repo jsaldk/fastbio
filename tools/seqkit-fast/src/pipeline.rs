@@ -120,13 +120,14 @@ where
         return Ok(());
     }
 
-    let cap = (threads + 2).max(4);
+    let cap = threads.clamp(4, 6);
+    let free_cap = cap + 2;
     let cancel = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let (tx_work, rx_work) = bounded::<RawChunk>(cap);
-    let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(cap + threads + 2);
+    let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(free_cap);
     let (tx_out, rx_out) = bounded::<(u64, Vec<u8>)>(cap);
-    let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(cap + threads + 2);
+    let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(free_cap);
 
     std::thread::scope(|s| {
         // Reader thread owns tx_work; dropping tx_work on return/error unconditionally closes it.
@@ -209,7 +210,7 @@ where
             let err_w = &first_err;
             let proc_ref = &process_chunk;
             s.spawn(move || {
-                let mut scratch_out = Vec::with_capacity(1024 * 1024);
+                let mut scratch_out = Vec::with_capacity(256 * 1024);
                 while let Ok(chunk) = rx_w.recv() {
                     if cancel_w.load(Ordering::Relaxed) {
                         if let Some(v) = chunk.data.into_owned_vec() {

@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, write_record};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input_with_threads, OutputWriter};
 use crate::seq_util::IdParser;
 use crate::simd::{revcomp_inplace, to_lower_inplace};
 use rustc_hash::FxHashSet;
@@ -94,7 +94,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut common_keys: FxHashSet<u128> = FxHashSet::default();
     let mut tmp = Vec::new();
     {
-        let reader = open_input(&files[1])?;
+        let reader = open_input_with_threads(&files[1], parsed.global.threads)?;
         for_each_record(reader, |rec| {
             let k = record_key(
                 by_seq, by_name, ignore_case, only_pos, &id_parser, rec.name, rec.seq, &mut tmp,
@@ -109,7 +109,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             break;
         }
         let mut next_set: FxHashSet<u128> = FxHashSet::default();
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, parsed.global.threads)?;
         for_each_record(reader, |rec| {
             let k = record_key(
                 by_seq, by_name, ignore_case, only_pos, &id_parser, rec.name, rec.seq, &mut tmp,
@@ -127,7 +127,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut out_buf = Vec::with_capacity(256 * 1024);
 
     if !common_keys.is_empty() {
-        let reader = open_input(&files[0])?;
+        let reader = open_input_with_threads(&files[0], parsed.global.threads)?;
         for_each_record(reader, |rec| {
             let k = record_key(
                 by_seq, by_name, ignore_case, only_pos, &id_parser, rec.name, rec.seq, &mut tmp,

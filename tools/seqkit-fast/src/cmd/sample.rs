@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, for_each_record_in_chunk, open_mmap_chunks, write_record, ChunkData, FastxChunkReader, RawChunk, Record, DEFAULT_CHUNK_BYTES};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input_with_threads, OutputWriter};
 
 pub fn help_text() -> &'static str {
     "Sample FASTA/FASTQ records by proportion or count.\n\n\
@@ -105,7 +105,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
                 continue;
             }
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, parsed.global.threads)?;
             let mut cr = FastxChunkReader::new(reader);
             let mut raw_buf = Vec::with_capacity(1024 * 1024);
             while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
@@ -141,7 +141,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         let mut total = 0usize;
         for path in &files {
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, parsed.global.threads)?;
             for_each_record(reader, |_| {
                 total += 1;
                 Ok(())
@@ -165,7 +165,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if next_pick >= chosen.len() {
                 break;
             }
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, parsed.global.threads)?;
             for_each_record(reader, |rec| {
                 if next_pick < chosen.len() && pos == chosen[next_pick] {
                     write_record(&mut out_buf, rec.name, rec.seq, rec.qual, line_width);
@@ -184,7 +184,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut reservoir: Vec<(usize, Record)> = Vec::with_capacity(k);
         let mut seen = 0usize;
         for path in &files {
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, parsed.global.threads)?;
             for_each_record(reader, |rec| {
                 if seen < k {
                     reservoir.push((
