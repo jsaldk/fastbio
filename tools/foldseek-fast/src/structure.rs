@@ -6,8 +6,28 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 extern "C" {
-    fn fs_threedi_fma(len: i32, ca: *const f64, n: *const f64, c: *const f64, cb: *mut f64, states: *mut u8);
-    fn fs_threedi_nofma(len: i32, ca: *const f64, n: *const f64, c: *const f64, cb: *mut f64, states: *mut u8);
+    fn fs_threedi_fma(len: i32, ca: *const f64, n: *const f64, c: *const f64, cb: *mut f64, states: *mut u8) -> i32;
+    fn fs_threedi_nofma(len: i32, ca: *const f64, n: *const f64, c: *const f64, cb: *mut f64, states: *mut u8) -> i32;
+    #[cfg(test)]
+    fn fs_threedi_with_alloc_fma(
+        len: i32,
+        ca: *const f64,
+        n: *const f64,
+        c: *const f64,
+        cb: *mut f64,
+        states: *mut u8,
+        alloc_fn: extern "C" fn(usize) -> *mut std::ffi::c_void,
+    ) -> i32;
+    #[cfg(test)]
+    fn fs_threedi_with_alloc_nofma(
+        len: i32,
+        ca: *const f64,
+        n: *const f64,
+        c: *const f64,
+        cb: *mut f64,
+        states: *mut u8,
+        alloc_fn: extern "C" fn(usize) -> *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -550,37 +570,53 @@ fn remove_extension(s: &str) -> &str {
     }
 }
 
-pub fn encode_3di(ca: &[[f64; 3]], n: &[[f64; 3]], c: &[[f64; 3]], cb_in: &[[f64; 3]]) -> Vec<u8> {
+pub fn try_encode_3di(ca: &[[f64; 3]], n: &[[f64; 3]], c: &[[f64; 3]], cb_in: &[[f64; 3]]) -> Result<Vec<u8>, String> {
     let len = ca.len();
+    if n.len() != len || c.len() != len || cb_in.len() != len {
+        return Err(format!(
+            "3Di coordinate slice length mismatch: ca={len} n={} c={} cb={}",
+            n.len(),
+            c.len(),
+            cb_in.len()
+        ));
+    }
+    let len_i32 = i32::try_from(len).map_err(|_| format!("3Di chain length {len} exceeds i32::MAX"))?;
     let mut states = vec![2u8; len];
     if len == 0 {
-        return states;
+        return Ok(states);
     }
     let mut cb = cb_in.to_vec();
     let use_fma = crate::util::has_fma();
     // SAFETY: contiguous `[f64; 3]` slices have identical layout to packed `double[3*len]`.
-    unsafe {
+    let rc = unsafe {
         if use_fma {
             fs_threedi_fma(
-                len as i32,
+                len_i32,
                 ca.as_ptr() as *const f64,
                 n.as_ptr() as *const f64,
                 c.as_ptr() as *const f64,
                 cb.as_mut_ptr() as *mut f64,
                 states.as_mut_ptr(),
-            );
+            )
         } else {
             fs_threedi_nofma(
-                len as i32,
+                len_i32,
                 ca.as_ptr() as *const f64,
                 n.as_ptr() as *const f64,
                 c.as_ptr() as *const f64,
                 cb.as_mut_ptr() as *mut f64,
                 states.as_mut_ptr(),
-            );
+            )
         }
+    };
+    if rc != 0 {
+        return Err(format!("3Di encoder failed for chain length {len} (rc={rc})"));
     }
-    states
+    Ok(states)
+}
+
+pub fn encode_3di(ca: &[[f64; 3]], n: &[[f64; 3]], c: &[[f64; 3]], cb_in: &[[f64; 3]]) -> Vec<u8> {
+    try_encode_3di(ca, n, c, cb_in).expect("3Di encoding failed")
 }
 
 pub fn parse_structure_bytes(fname: &str, raw_in: &[u8], opts: ParseOpts) -> Result<Vec<EncodedChain>, String> {
@@ -643,7 +679,8 @@ pub fn parse_structure_bytes(fname: &str, raw_in: &[u8], opts: ParseOpts) -> Res
             if aa.len() <= 3 || aa.iter().all(|&a| a == b'X' || a == b'x') {
                 continue;
             }
-            let states = encode_3di(&ca64, &n64, &c64, &cb64);
+            let states = try_encode_3di(&ca64, &n64, &c64, &cb64)
+                .map_err(|e| format!("{fname} chain {}: {e}", ch.name))?;
             let mut ss = Vec::with_capacity(states.len());
             for (i, &st) in states.iter().enumerate() {
                 let mut ch_3di = NUM2AA[st as usize];
@@ -737,4 +774,186 @@ pub fn collect_input_files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    extern "C" fn null_alloc(_size: usize) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+
+    type BackboneCoords = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>);
+
+    fn make_helix_coords(len: usize) -> BackboneCoords {
+        let mut ca = Vec::with_capacity(len);
+        let mut n = Vec::with_capacity(len);
+        let mut c = Vec::with_capacity(len);
+        let mut cb = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = i as f64 * 1.7453292519943295; // ~100 deg per residue
+            let z = i as f64 * 1.5;
+            let r = 2.3 + 0.15 * ((i as f64 * 0.07).sin());
+            let cai = [r * t.cos(), r * t.sin(), z];
+            let ni = [cai[0] - 0.8 * t.sin(), cai[1] + 0.8 * t.cos(), z - 0.6];
+            let ci = [cai[0] + 0.7 * t.sin(), cai[1] - 0.7 * t.cos(), z + 0.7];
+            ca.push(cai);
+            n.push(ni);
+            c.push(ci);
+            // Exercise both explicit CB and NaN-approximated CB
+            if i % 4 == 0 {
+                cb.push([f64::NAN, f64::NAN, f64::NAN]);
+            } else {
+                cb.push([cai[0] + 1.2 * t.cos(), cai[1] + 1.2 * t.sin(), z + 0.1]);
+            }
+        }
+        (ca, n, c, cb)
+    }
+
+    #[test]
+    fn threedi_stack_and_heap_boundaries_and_fma_variants() {
+        for len in [0usize, 1, 2, 3, 16, 511, 512, 513, 1023, 1024, 1025] {
+            let (ca, n, c, cb) = make_helix_coords(len);
+            let st_auto = try_encode_3di(&ca, &n, &c, &cb).expect("try_encode_3di failed");
+            assert_eq!(st_auto.len(), len);
+            if len >= 2 {
+                assert_eq!(st_auto[0], 2, "N-terminus must default to state 2");
+                assert_eq!(st_auto[len - 1], 2, "C-terminus must default to state 2");
+            }
+            for &s in &st_auto {
+                assert!(s < 20, "state out of 3Di alphabet: {s}");
+            }
+
+            let mut cb_nofma = cb.clone();
+            let mut st_nofma = vec![255u8; len];
+            let rc_nofma = unsafe {
+                fs_threedi_nofma(
+                    len as i32,
+                    ca.as_ptr() as *const f64,
+                    n.as_ptr() as *const f64,
+                    c.as_ptr() as *const f64,
+                    cb_nofma.as_mut_ptr() as *mut f64,
+                    st_nofma.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc_nofma, 0, "nofma failed at len={len}");
+            if len > 0 {
+                assert!(st_nofma.iter().all(|&s| s < 20));
+            }
+            if crate::util::has_fma() {
+                let mut cb_fma = cb.clone();
+                let mut st_fma = vec![255u8; len];
+                let rc_fma = unsafe {
+                    fs_threedi_fma(
+                        len as i32,
+                        ca.as_ptr() as *const f64,
+                        n.as_ptr() as *const f64,
+                        c.as_ptr() as *const f64,
+                        cb_fma.as_mut_ptr() as *mut f64,
+                        st_fma.as_mut_ptr(),
+                    )
+                };
+                assert_eq!(rc_fma, 0, "fma failed at len={len}");
+                assert_eq!(st_fma, st_auto, "dispatch must match fma on FMA host");
+                let diffs = st_fma.iter().zip(&st_nofma).filter(|(a, b)| a != b).count();
+                assert!(diffs <= 2, "unexpected FMA vs non-FMA divergence at len={len}: {diffs}");
+            } else {
+                assert_eq!(st_nofma, st_auto);
+            }
+        }
+    }
+
+    #[test]
+    fn threedi_missing_coordinates_and_degenerate_geometry() {
+        let len = 32;
+        let (mut ca, mut n, mut c, cb) = make_helix_coords(len);
+        // Missing CA/N/C coordinates at interior positions
+        ca[5] = [f64::NAN; 3];
+        n[12] = [f64::NAN; 3];
+        c[20] = [f64::NAN; 3];
+        let st = try_encode_3di(&ca, &n, &c, &cb).expect("missing coords should encode cleanly");
+        assert_eq!(st.len(), len);
+        for &idx in &[4usize, 5, 6, 11, 12, 13, 19, 20, 21] {
+            assert_eq!(st[idx], 2, "residue {idx} adjacent to missing atom must be masked to 'D'");
+        }
+        assert!(st.iter().all(|&s| s < 20));
+
+        // Coincident / collinear degenerate geometry (zero-length CA differences -> NaN norms)
+        let deg_ca = vec![[1.0, 2.0, 3.0]; 16];
+        let deg_n = vec![[1.0, 2.0, 3.0]; 16];
+        let deg_c = vec![[1.0, 2.0, 3.0]; 16];
+        let deg_cb = vec![[f64::NAN; 3]; 16];
+        let st_deg = try_encode_3di(&deg_ca, &deg_n, &deg_c, &deg_cb).expect("degenerate geometry must not fail");
+        assert_eq!(st_deg.len(), 16);
+        assert!(st_deg.iter().all(|&s| s < 20));
+    }
+
+    #[test]
+    fn threedi_oom_and_invalid_inputs_return_error() {
+        // Stack path (len == 512) succeeds even with failing heap allocator
+        let (ca512, n512, c512, cb512) = make_helix_coords(512);
+        let mut cb_tmp = cb512.clone();
+        let mut st_tmp = vec![99u8; 512];
+        let rc_stack = unsafe {
+            fs_threedi_with_alloc_nofma(
+                512,
+                ca512.as_ptr() as *const f64,
+                n512.as_ptr() as *const f64,
+                c512.as_ptr() as *const f64,
+                cb_tmp.as_mut_ptr() as *mut f64,
+                st_tmp.as_mut_ptr(),
+                null_alloc,
+            )
+        };
+        assert_eq!(rc_stack, 0, "len=512 must use stack scratch and succeed without heap");
+
+        // Heap path (len == 513 and 1025) must return -1 on malloc failure (both FMA and non-FMA)
+        for &heap_len in &[513usize, 1025] {
+            let (ca, n, c, cb) = make_helix_coords(heap_len);
+            let mut cb_oom = cb.clone();
+            let mut st_oom = vec![99u8; heap_len];
+            let rc_nofma = unsafe {
+                fs_threedi_with_alloc_nofma(
+                    heap_len as i32,
+                    ca.as_ptr() as *const f64,
+                    n.as_ptr() as *const f64,
+                    c.as_ptr() as *const f64,
+                    cb_oom.as_mut_ptr() as *mut f64,
+                    st_oom.as_mut_ptr(),
+                    null_alloc,
+                )
+            };
+            assert_eq!(rc_nofma, -1, "nofma must return -1 on heap OOM at len={heap_len}");
+            assert!(st_oom.iter().all(|&s| s == 99), "OOM must not silently overwrite states with defaults");
+
+            if crate::util::has_fma() {
+                let mut cb_oom2 = cb.clone();
+                let mut st_oom2 = vec![99u8; heap_len];
+                let rc_fma = unsafe {
+                    fs_threedi_with_alloc_fma(
+                        heap_len as i32,
+                        ca.as_ptr() as *const f64,
+                        n.as_ptr() as *const f64,
+                        c.as_ptr() as *const f64,
+                        cb_oom2.as_mut_ptr() as *mut f64,
+                        st_oom2.as_mut_ptr(),
+                        null_alloc,
+                    )
+                };
+                assert_eq!(rc_fma, -1, "fma must return -1 on heap OOM at len={heap_len}");
+            }
+        }
+
+        // Negative length and mismatched slice lengths return explicit errors
+        let (ca, n, c, cb) = make_helix_coords(16);
+        let mut cb_oom = cb.clone();
+        let mut st_oom = vec![99u8; 16];
+        let rc_neg = unsafe {
+            fs_threedi_nofma(-5, ca.as_ptr() as *const f64, n.as_ptr() as *const f64, c.as_ptr() as *const f64, cb_oom.as_mut_ptr() as *mut f64, st_oom.as_mut_ptr())
+        };
+        assert_eq!(rc_neg, -1);
+        assert!(try_encode_3di(&ca[..10], &n[..9], &c[..10], &cb[..10]).is_err());
+    }
 }

@@ -222,20 +222,72 @@ fn cli_end_to_end_determinism_and_fail_closed() {
     assert_eq!(b1, b4, "1t vs 4t output must be byte-identical");
     assert!(String::from_utf8_lossy(&b1).starts_with("query\ttarget\t"));
 
-    // 3. search + convertalis
-    let aln_db = dir.join("aln");
-    let conv_m8 = dir.join("conv.m8");
-    assert!(Command::new(&bin)
-        .args(["search", db_path.to_str().unwrap(), db_path.to_str().unwrap(), aln_db.to_str().unwrap(), dir.join("tmps").to_str().unwrap(), "-a", "--threads", "2", "-v", "0"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new(&bin)
-        .args(["convertalis", db_path.to_str().unwrap(), db_path.to_str().unwrap(), aln_db.to_str().unwrap(), conv_m8.to_str().unwrap(), "-v", "0"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(!std::fs::read_to_string(&conv_m8).unwrap().is_empty());
+    // 3. search -a + convertalis must match easy-search byte-for-byte including --format-output raw
+    for atype in ["2", "0"] {
+        let aln_db = dir.join(format!("aln_t{atype}"));
+        let easy_raw = dir.join(format!("easy_raw_t{atype}.m8"));
+        let conv_raw = dir.join(format!("conv_raw_t{atype}.m8"));
+        let raw_cols = "query,target,raw,bits,qstart,qend,tstart,tend,cigar";
+        assert!(Command::new(&bin)
+            .args([
+                "easy-search",
+                db_path.to_str().unwrap(),
+                db_path.to_str().unwrap(),
+                easy_raw.to_str().unwrap(),
+                dir.join(format!("tmpe_t{atype}")).to_str().unwrap(),
+                "--alignment-type",
+                atype,
+                "--format-output",
+                raw_cols,
+                "--threads",
+                "2",
+                "-v",
+                "0",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(&bin)
+            .args([
+                "search",
+                db_path.to_str().unwrap(),
+                db_path.to_str().unwrap(),
+                aln_db.to_str().unwrap(),
+                dir.join(format!("tmps_t{atype}")).to_str().unwrap(),
+                "--alignment-type",
+                atype,
+                "-a",
+                "--threads",
+                "2",
+                "-v",
+                "0",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(&bin)
+            .args([
+                "convertalis",
+                db_path.to_str().unwrap(),
+                db_path.to_str().unwrap(),
+                aln_db.to_str().unwrap(),
+                conv_raw.to_str().unwrap(),
+                "--format-output",
+                raw_cols,
+                "-v",
+                "0",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let easy_txt = std::fs::read_to_string(&easy_raw).unwrap();
+        let conv_txt = std::fs::read_to_string(&conv_raw).unwrap();
+        assert!(!easy_txt.is_empty());
+        assert_eq!(
+            conv_txt, easy_txt,
+            "convertalis --format-output raw must match easy-search for --alignment-type {atype}"
+        );
+    }
 
     // 4. easy-cluster outputs
     let clu_pfx = dir.join("clu");

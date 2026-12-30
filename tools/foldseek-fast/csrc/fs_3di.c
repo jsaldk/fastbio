@@ -86,14 +86,25 @@ static inline void dense(const float *in, int nin, const float *wgt, const float
     for (int j = 0; j < nout; j++) out[j] = tmp[j];
 }
 
-void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const double *c_, double *cb_, uint8_t *states) {
-    if (len <= 0) return;
+int TDI_FN(fs_threedi_with_alloc)(
+    int len,
+    const double *ca_,
+    const double *n_,
+    const double *c_,
+    double *cb_,
+    uint8_t *states,
+    void *(*alloc_fn)(size_t)
+) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!ca_ || !n_ || !c_ || !cb_ || !states || !alloc_fn) return -1;
     const d3 *ca = (const d3 *)ca_, *n = (const d3 *)n_, *c = (const d3 *)c_;
     d3 *cb = (d3 *)cb_;
 
-    /* Stack-backed scratch for common chain lengths (<= 1024) eliminates 7 malloc/free per chain;
-     * precomputing unit CA differences once (adapted from foldseek-golf 23a15c17) cuts 4x sqrt/norm. */
-    enum { STACK_CAP = 1024 };
+    /* Stack-backed scratch for common chain lengths (<= 512, ~65 KiB < 128 KiB musl thread stack)
+     * eliminates 7 malloc/free per chain; precomputing unit CA differences once (adapted from
+     * foldseek-golf 23a15c17) cuts 4x sqrt/norm. */
+    enum { STACK_CAP = 512 };
     int s_partner[STACK_CAP];
     uint8_t s_mask[STACK_CAP], s_mcopy[STACK_CAP];
     double s_vcx[STACK_CAP], s_vcy[STACK_CAP], s_vcz[STACK_CAP];
@@ -107,8 +118,9 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
     double (*feat)[10] = s_feat;
     void *heap_buf = NULL;
 
-    if (len >= STACK_CAP) {
-        size_t sz = (size_t)(len + 1);
+    if (len > STACK_CAP) {
+        size_t sz = (size_t)len;
+        if (sz > (SIZE_MAX - 64) / (16 * sizeof(double) + sizeof(int) + 2)) return -1;
         size_t off_mask  = ((sz * sizeof(int) + 7) & ~(size_t)7);
         size_t off_mcopy = off_mask + ((sz + 7) & ~(size_t)7);
         size_t off_vcx   = off_mcopy + ((sz + 7) & ~(size_t)7);
@@ -117,8 +129,8 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
         size_t off_uvec  = off_vcz + sz * sizeof(double);
         size_t off_feat  = off_uvec + sz * sizeof(d3);
         size_t total     = off_feat + sz * 10 * sizeof(double);
-        heap_buf = malloc(total);
-        if (!heap_buf) return;
+        heap_buf = alloc_fn(total);
+        if (!heap_buf) return -1;
         uint8_t *base = (uint8_t *)heap_buf;
         partner = (int *)base;
         mask    = base + off_mask;
@@ -218,4 +230,9 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
     }
 
     if (heap_buf) free(heap_buf);
+    return 0;
+}
+
+int TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const double *c_, double *cb_, uint8_t *states) {
+    return TDI_FN(fs_threedi_with_alloc)(len, ca_, n_, c_, cb_, states, malloc);
 }
