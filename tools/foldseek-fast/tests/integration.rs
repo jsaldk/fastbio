@@ -222,20 +222,192 @@ fn cli_end_to_end_determinism_and_fail_closed() {
     assert_eq!(b1, b4, "1t vs 4t output must be byte-identical");
     assert!(String::from_utf8_lossy(&b1).starts_with("query\ttarget\t"));
 
-    // 3. search + convertalis
-    let aln_db = dir.join("aln");
-    let conv_m8 = dir.join("conv.m8");
+    // 3. search + convertalis must preserve exact forward raw scores across alignment_type,
+    // --comp-bias-corr 0/1, and with/without -a, and fail closed when sidecar is missing.
+    let q100_chain = EncodedChain {
+        name: "af_A0A023GPK8_21_130_2.60.40.10".to_string(),
+        header: "af_A0A023GPK8_21_130_2.60.40.10".to_string(),
+        aa: b"GDDSLDTREGVDLVLKCRFTEHYDSTDFTFYWARWTCCPTLFENVAIGDVQLNSNYRLDFRPSRGIYDLQIKNTSYNRDNGRFECRIKAKGTGADVHQEFYNLTVLTAPH".to_vec(),
+        ss: b"DAAEDEAAQQDKDKDWQFDDDQDDPVFKKKWKWWDDPDNVDIDTQAIQCDGPDPQWHWPRDSVHRTTMIIGGRDDQVPFQGKMKIFMATPPVRDTPDMHIYRYHHDDDDD".to_vec(),
+        ca: (0..110).map(|i| [i as f32 * 3.8, 0.0, 0.0]).collect(),
+    };
+    let q100_db = dir.join("q100_self");
+    let aa2num = foldseek_fast::matrix::build_aa2num();
+    let mut q100_sdb = foldseek_fast::fsdb::StructDb::empty();
+    q100_sdb.sources.push("q100_self".to_string());
+    q100_sdb.push_chain(0, q100_chain, 0, &aa2num);
+    write_foldseek_db(q100_db.to_str().unwrap(), &q100_sdb, 2, true).unwrap();
+    let raw_cols = "query,target,raw,bits,qstart,qend,tstart,tend";
+    for (tag, extra_args, expected_raw) in [
+        ("t0_no_a", vec!["--alignment-type", "0"], Some("742")),
+        ("t2_no_a", vec!["--alignment-type", "2"], Some("2390")),
+        ("t2_a_cb1", vec!["--alignment-type", "2", "-a"], Some("2390")),
+        ("t2_a_cb0", vec!["--alignment-type", "2", "-a", "--comp-bias-corr", "0"], Some("2411")),
+    ] {
+        let aln_db = dir.join(format!("aln_{tag}"));
+        let easy_raw = dir.join(format!("easy_{tag}.m8"));
+        let conv_raw = dir.join(format!("conv_{tag}.m8"));
+        let mut easy_cmd = Command::new(&bin);
+        easy_cmd.args([
+            "easy-search",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            easy_raw.to_str().unwrap(),
+            dir.join(format!("tmpe_{tag}")).to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "--threads",
+            "1",
+            "-v",
+            "0",
+        ]);
+        for &arg in &extra_args {
+            if arg != "-a" {
+                easy_cmd.arg(arg);
+            }
+        }
+        assert!(easy_cmd.status().unwrap().success());
+
+        let mut search_cmd = Command::new(&bin);
+        search_cmd.args([
+            "search",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            aln_db.to_str().unwrap(),
+            dir.join(format!("tmps_{tag}")).to_str().unwrap(),
+            "--threads",
+            "1",
+            "-v",
+            "0",
+        ]);
+        search_cmd.args(&extra_args);
+        assert!(search_cmd.status().unwrap().success());
+
+        assert!(Command::new(&bin)
+            .args([
+                "convertalis",
+                q100_db.to_str().unwrap(),
+                q100_db.to_str().unwrap(),
+                aln_db.to_str().unwrap(),
+                conv_raw.to_str().unwrap(),
+                "--format-output",
+                raw_cols,
+                "-v",
+                "0",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let easy_txt = std::fs::read_to_string(&easy_raw).unwrap();
+        let conv_txt = std::fs::read_to_string(&conv_raw).unwrap();
+        assert!(!easy_txt.is_empty());
+        assert_eq!(
+            conv_txt, easy_txt,
+            "convertalis --format-output raw must match easy-search for {tag}"
+        );
+        if let Some(exp) = expected_raw {
+            let got_raw = conv_txt.lines().next().unwrap().split('\t').nth(2).unwrap();
+            assert_eq!(got_raw, exp, "unexpected raw score for {tag}: {conv_txt}");
+        }
+    }
+
+    // External/sidecarless alnDB: convertalis without `raw` succeeds, with `raw` fails closed.
+    let no_sidecar_aln = dir.join("aln_t2_no_a");
+    std::fs::remove_file(format!("{}.fsfast_raw", no_sidecar_aln.to_str().unwrap())).unwrap();
+    let conv_ok = dir.join("conv_noraw.m8");
     assert!(Command::new(&bin)
-        .args(["search", db_path.to_str().unwrap(), db_path.to_str().unwrap(), aln_db.to_str().unwrap(), dir.join("tmps").to_str().unwrap(), "-a", "--threads", "2", "-v", "0"])
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            no_sidecar_aln.to_str().unwrap(),
+            conv_ok.to_str().unwrap(),
+            "--format-output",
+            "query,target,bits",
+            "-v",
+            "0",
+        ])
         .status()
         .unwrap()
         .success());
-    assert!(Command::new(&bin)
-        .args(["convertalis", db_path.to_str().unwrap(), db_path.to_str().unwrap(), aln_db.to_str().unwrap(), conv_m8.to_str().unwrap(), "-v", "0"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(!std::fs::read_to_string(&conv_m8).unwrap().is_empty());
+    let conv_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            no_sidecar_aln.to_str().unwrap(),
+            dir.join("conv_fail_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conv_fail.status.success(), "convertalis --format-output raw without sidecar must fail closed");
+    assert!(!conv_fail.stderr.is_empty());
+
+    // Sidecar integrity checks: (a) 1-bit flip in raw_score (e.g. 2390->2391) must fail closed;
+    // (b) equal-length replacement alnDB with same bits must fail closed via content hash.
+    let valid_aln = dir.join("aln_t2_a_cb1");
+    let valid_sc_path = format!("{}.fsfast_raw", valid_aln.to_str().unwrap());
+    let orig_sc = std::fs::read(&valid_sc_path).unwrap();
+    // (a) Flip LSB of raw_score field (byte offset 48 + 12 = 60)
+    let corrupt_aln = dir.join("q100_aln_corrupt_sc");
+    for ext in ["", ".index", ".dbtype"] {
+        std::fs::copy(
+            format!("{}{}", valid_aln.to_str().unwrap(), ext),
+            format!("{}{}", corrupt_aln.to_str().unwrap(), ext),
+        )
+        .unwrap();
+    }
+    let mut bad_sc = orig_sc.clone();
+    bad_sc[60] ^= 0x01;
+    std::fs::write(format!("{}.fsfast_raw", corrupt_aln.to_str().unwrap()), &bad_sc).unwrap();
+    let corrupt_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            corrupt_aln.to_str().unwrap(),
+            dir.join("conv_corrupt_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!corrupt_fail.status.success(), "single-bit corrupted raw sidecar must fail closed");
+
+    // (b) Equal-length modified alnDB paired with stale sidecar must fail closed
+    let stale_aln = dir.join("q100_aln_stale_db");
+    for ext in ["", ".index", ".dbtype", ".fsfast_raw"] {
+        std::fs::copy(
+            format!("{}{}", valid_aln.to_str().unwrap(), ext),
+            format!("{}{}", stale_aln.to_str().unwrap(), ext),
+        )
+        .unwrap();
+    }
+    let mut mod_aln = std::fs::read(&stale_aln).unwrap();
+    let pos = mod_aln.iter().position(|&b| b == b'.').unwrap();
+    mod_aln[pos + 1] = if mod_aln[pos + 1] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&stale_aln, &mod_aln).unwrap();
+    let stale_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            stale_aln.to_str().unwrap(),
+            dir.join("conv_stale_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!stale_fail.status.success(), "equal-length modified alnDB with stale sidecar must fail closed");
 
     // 4. easy-cluster outputs
     let clu_pfx = dir.join("clu");
