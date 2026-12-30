@@ -478,12 +478,45 @@ impl UnitigGraph {
             if full.is_empty() {
                 continue;
             }
-            let (first_i, first_f) = full[0];
-            let first_kmer = if first_f {
-                idx.keys[first_i as usize]
-            } else {
-                revcomp_u64(idx.keys[first_i as usize], k)
+            // Canonicalize isolated cycle rotation and strand orientation independently of
+            // shard vs global key ordering so CPU sharded and GPU/-noHash match identically.
+            let orient_cyc = |(ki, kf): (u32, bool)| -> u64 {
+                if kf {
+                    idx.keys[ki as usize]
+                } else {
+                    revcomp_u64(idx.keys[ki as usize], k)
+                }
             };
+            let clen = full.len();
+            let mut best_km = u64::MAX;
+            let mut best_idx = 0usize;
+            let mut best_rev = false;
+            for (ci, &item) in full.iter().enumerate() {
+                let km = orient_cyc(item);
+                if km < best_km {
+                    best_km = km;
+                    best_idx = ci;
+                    best_rev = false;
+                }
+                let rckm = revcomp_u64(km, k);
+                if rckm < best_km {
+                    best_km = rckm;
+                    best_idx = ci;
+                    best_rev = true;
+                }
+            }
+            if best_rev {
+                full.reverse();
+                for (ki, kf) in &mut full {
+                    *kf = !*kf;
+                    node_fwd[*ki as usize] = *kf;
+                }
+                full.rotate_left(clen - 1 - best_idx);
+            } else if best_idx != 0 {
+                full.rotate_left(best_idx);
+            }
+            let (first_i, first_f) = full[0];
+            let first_kmer = orient_cyc((first_i, first_f));
             let mut seq = decode_kmer_codes(first_kmer, k);
             let mut cov_sum = idx.counts[first_i as usize] as u64;
             for &(ki, kf) in &full[1..] {

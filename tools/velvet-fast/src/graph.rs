@@ -320,6 +320,12 @@ pub fn build_flat_kmer_shards_cpu(
         let mut shards: Vec<FlatShard> = (0..NUM_SHARDS)
             .map(|_| FlatShard::with_capacity(est_per_shard))
             .collect();
+        let mut key_bufs: Vec<Vec<u64>> = (0..NUM_SHARDS)
+            .map(|_| Vec::with_capacity(1024))
+            .collect();
+        let mut op_bufs: Vec<Vec<u8>> = (0..NUM_SHARDS)
+            .map(|_| Vec::with_capacity(1024))
+            .collect();
         for ridx in 0..n_reads {
             let seq = reads.read_codes(ridx);
             if seq.len() < ku {
@@ -353,16 +359,51 @@ pub fn build_flat_kmer_shards_cpu(
                 let si = (splitmix64(key) as usize) & (NUM_SHARDS - 1);
                 if valid_run > ku {
                     let c_idx = (if is_fwd { 4 } else { 0 }) + comp_base(prev_first);
-                    shards[si].apply(key, c_idx);
+                    key_bufs[si].push(key);
+                    op_bufs[si].push(c_idx);
+                    if key_bufs[si].len() >= 1024 {
+                        let sh = &mut shards[si];
+                        for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[si].clear();
+                        op_bufs[si].clear();
+                    }
                     let p_si = (splitmix64(prev_key) as usize) & (NUM_SHARDS - 1);
                     let p_idx = (if prev_fwd { 0 } else { 4 }) + b;
-                    shards[p_si].apply(prev_key, 0x80 | p_idx);
+                    key_bufs[p_si].push(prev_key);
+                    op_bufs[p_si].push(0x80 | p_idx);
+                    if key_bufs[p_si].len() >= 1024 {
+                        let sh = &mut shards[p_si];
+                        for (&k2, &o2) in key_bufs[p_si].iter().zip(op_bufs[p_si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[p_si].clear();
+                        op_bufs[p_si].clear();
+                    }
                 } else {
-                    shards[si].apply(key, 0xFF);
+                    key_bufs[si].push(key);
+                    op_bufs[si].push(0xFF);
+                    if key_bufs[si].len() >= 1024 {
+                        let sh = &mut shards[si];
+                        for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[si].clear();
+                        op_bufs[si].clear();
+                    }
                 }
                 prev_key = key;
                 prev_fwd = is_fwd;
                 prev_first = (fwd >> shift) as u8 & 3;
+            }
+        }
+        for si in 0..NUM_SHARDS {
+            if !key_bufs[si].is_empty() {
+                let sh = &mut shards[si];
+                for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                    sh.apply(k2, o2);
+                }
             }
         }
         return shards.into_iter().map(|s| s.drain_sorted()).collect();
