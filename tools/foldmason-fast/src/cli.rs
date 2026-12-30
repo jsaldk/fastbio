@@ -1,6 +1,8 @@
 //! Command-line parser and dispatch for foldmason-fast.
 
-use crate::fsdb::{load_structures, read_foldseek_db, write_foldseek_db};
+use crate::fsdb::{
+    load_structures, load_structures_opts, read_foldseek_db_opts, write_foldseek_db, DbLoadOpts,
+};
 use crate::msa::{run_structuremsa, write_msa_outputs, DeviceMode, MsaOpts};
 use crate::structure::ParseOpts;
 use crate::util::effective_threads;
@@ -249,7 +251,8 @@ fn cmd_easy_msa(args: &[String]) -> Result<(), String> {
     let _tmp_dir = &parsed.pos[parsed.pos.len() - 1];
 
     let t0 = Instant::now();
-    let db = load_structures(inputs, parse_opts, msa_opts.threads)?;
+    let load_opts = DbLoadOpts::for_msa(msa_opts.refine_iters > 0);
+    let db = load_structures_opts(inputs, parse_opts, load_opts, msa_opts.threads)?;
     let t_load = t0.elapsed();
     if db.n() == 0 {
         return Err("no valid protein structures found in inputs".to_string());
@@ -289,7 +292,8 @@ fn cmd_structuremsa(args: &[String]) -> Result<(), String> {
     let out_prefix = &parsed.pos[1];
 
     let t0 = Instant::now();
-    let db = read_foldseek_db(db_path)?;
+    let load_opts = DbLoadOpts::for_msa(msa_opts.refine_iters > 0);
+    let db = read_foldseek_db_opts(db_path, load_opts)?;
     let res = run_structuremsa(&db, &msa_opts)?;
     write_msa_outputs(out_prefix, &db, &res)?;
     if msa_opts.verbosity >= 3 {

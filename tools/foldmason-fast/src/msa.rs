@@ -7,15 +7,16 @@
 //!    weighting and position-specific gap-open scaling.
 //! 4. Optional iterative refinement (`--refine-iters`) maximizing average C-alpha MSA LDDT.
 
-use crate::ffi::{profile_score_row, sw_batch_scores};
+use crate::ffi::{profile_score_row, sw_batch_scores, sw_single_score};
 use crate::fsdb::StructDb;
 use crate::gpu::{self, gpu_compute_msa_lddt, gpu_sw_allpairs};
 use crate::matrix::{SubMatrix, ALPH, NUM2AA};
-use crate::util::par_map;
+use crate::util::{par_map, SendPtr};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const GAP: u8 = 255;
 const PAD: usize = 24;
@@ -523,24 +524,178 @@ fn compute_flat_comp_bias(
     threads: usize,
 ) -> Vec<i16> {
     let n = db.n();
-    let per_seq: Vec<Vec<i16>> = par_map(n, threads, 4, |_tid, i| {
-        let q_aa = db.aa(i);
-        let q_3di = db.ss(i);
-        let mut b3 = Vec::new();
-        let mut ba = Vec::new();
-        sub_3di_m.local_bias_correction(q_3di, &mut b3, 1.0);
-        sub_aa_m.local_bias_correction(q_aa, &mut ba, 1.0);
-        b3.iter()
-            .zip(ba.iter())
-            .map(|(&x, &y)| (x + y).round() as i16)
-            .collect()
-    });
-    let mut flat = vec![0i16; db.total_residues()];
-    for (i, cb) in per_seq.into_iter().enumerate() {
-        let o = db.off[i];
-        flat[o..o + cb.len()].copy_from_slice(&cb);
+    let total = db.total_residues();
+    let mut flat = vec![0i16; total];
+    if n == 0 || total == 0 {
+        return flat;
     }
+    let flat_ptr = SendPtr(flat.as_mut_ptr());
+    let workers = threads.max(1).min(n);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let next = &next;
+            let flat_ptr = &flat_ptr;
+            s.spawn(move || {
+                let mut b3 = Vec::new();
+                let mut ba = Vec::new();
+                loop {
+                    let start = next.fetch_add(4, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + 4).min(n);
+                    for i in start..end {
+                        let q_aa = db.aa(i);
+                        let q_3di = db.ss(i);
+                        let len = q_aa.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        sub_3di_m.local_bias_correction(q_3di, &mut b3, 1.0);
+                        sub_aa_m.local_bias_correction(q_aa, &mut ba, 1.0);
+                        let o = db.off[i];
+                        // SAFETY: [db.off[i], db.off[i] + len) ranges are disjoint across i.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(flat_ptr.0.add(o), len) };
+                        for ((d, &x), &y) in dst.iter_mut().zip(b3.iter()).zip(ba.iter()) {
+                            *d = (x + y).round() as i16;
+                        }
+                    }
+                }
+            });
+        }
+    });
     flat
+}
+
+struct SyncConstPtrs(Vec<*const u8>);
+unsafe impl Sync for SyncConstPtrs {}
+
+fn pairwise_distance_matrix_cpu(
+    db: &StructDb,
+    flat_bias: Option<&[i16]>,
+    sub_aa: &[i16; ALPH * ALPH],
+    sub_3di: &[i16; ALPH * ALPH],
+    gap_open: i32,
+    gap_extend: i32,
+    threads: usize,
+) -> UpperDistances {
+    let n = db.n();
+    if n == 0 {
+        return UpperDistances(Vec::new());
+    }
+    let workers = threads.max(1).min(n);
+
+    // Step 1: compute diagonal self-scores SW(i, i) directly without allocating an N*(N+1)/2 i32 matrix.
+    let mut self_scores = vec![1.0f64; n];
+    {
+        let self_ptr = SendPtr(self_scores.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                let self_ptr = &self_ptr;
+                s.spawn(move || {
+                    let mut h_buf = Vec::new();
+                    let mut e_buf = Vec::new();
+                    loop {
+                        let start = next.fetch_add(4, Ordering::Relaxed);
+                        if start >= n {
+                            break;
+                        }
+                        let end = (start + 4).min(n);
+                        for i in start..end {
+                            let q_aa = db.aa(i);
+                            let q_3di = db.ss(i);
+                            let q_bias = flat_bias.map(|fb| {
+                                let o = db.off[i];
+                                &fb[o..o + q_aa.len()]
+                            });
+                            let sc = sw_single_score(
+                                q_aa,
+                                q_3di,
+                                q_bias,
+                                q_aa,
+                                q_3di,
+                                sub_aa,
+                                sub_3di,
+                                gap_open,
+                                gap_extend,
+                                &mut h_buf,
+                                &mut e_buf,
+                            );
+                            // SAFETY: each index i is written by at most one worker.
+                            unsafe { *self_ptr.0.add(i) = sc.max(1) as f64 };
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    // Step 2: compute strict upper triangle (j > i) directly into UpperDistances rows.
+    let all_aa = SyncConstPtrs((0..n).map(|i| db.aa(i).as_ptr()).collect());
+    let all_3di = SyncConstPtrs((0..n).map(|i| db.ss(i).as_ptr()).collect());
+    let all_lens: Vec<i32> = (0..n).map(|i| db.aa(i).len() as i32).collect();
+
+    let mut dist: Vec<Vec<f64>> = (0..n).map(|_| Vec::new()).collect();
+    if n > 1 {
+        let dist_ptr = SendPtr(dist.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        let row_workers = threads.max(1).min(n - 1);
+        std::thread::scope(|s| {
+            for _ in 0..row_workers {
+                let next = &next;
+                let dist_ptr = &dist_ptr;
+                let all_aa = &all_aa;
+                let all_3di = &all_3di;
+                let all_lens = &all_lens;
+                let self_scores = &self_scores;
+                s.spawn(move || {
+                    let mut scores = Vec::with_capacity(n);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i + 1 >= n {
+                            break;
+                        }
+                        let t_cnt = n - 1 - i;
+                        scores.resize(t_cnt, 0);
+                        let q_aa = db.aa(i);
+                        let q_3di = db.ss(i);
+                        let q_bias = flat_bias.map(|fb| {
+                            let o = db.off[i];
+                            &fb[o..o + q_aa.len()]
+                        });
+                        sw_batch_scores(
+                            q_aa,
+                            q_3di,
+                            q_bias,
+                            &all_aa.0[i + 1..n],
+                            &all_3di.0[i + 1..n],
+                            &all_lens[i + 1..n],
+                            sub_aa,
+                            sub_3di,
+                            gap_open,
+                            gap_extend,
+                            &mut scores[..t_cnt],
+                        );
+                        let self_i = self_scores[i];
+                        let mut upper = Vec::with_capacity(t_cnt);
+                        for (off, &sc) in scores[..t_cnt].iter().enumerate() {
+                            let j = i + 1 + off;
+                            let raw = sc.max(0) as f64;
+                            let denom = self_i.min(self_scores[j]).max(1.0);
+                            let sim = (raw / denom).clamp(0.0, 1.0);
+                            upper.push(1.0 - sim);
+                        }
+                        // SAFETY: each row i is written by at most one worker.
+                        unsafe { *dist_ptr.0.add(i) = upper };
+                    }
+                });
+            }
+        });
+    }
+    UpperDistances(dist)
 }
 
 pub fn pairwise_sw_scores_cpu(
@@ -599,7 +754,6 @@ fn total_upper_dp_cells(db: &StructDb) -> u64 {
 }
 
 fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistances, String> {
-    let n = db.n();
     let sub_aa_m = SubMatrix::blosum62(opts.bitfactor_aa);
     let sub_3di_m = SubMatrix::mat3di(opts.bitfactor_3di);
     let sub_aa = sub_aa_m.flat_i16();
@@ -611,8 +765,8 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
         None
     };
 
-    let rows: Vec<Vec<i32>> = match opts.device {
-        DeviceMode::Cpu => pairwise_sw_scores_cpu(
+    match opts.device {
+        DeviceMode::Cpu => Ok(pairwise_distance_matrix_cpu(
             db,
             flat_bias.as_deref(),
             &sub_aa,
@@ -620,7 +774,7 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
             opts.sw_gap_open,
             opts.sw_gap_extend,
             opts.threads,
-        ),
+        )),
         DeviceMode::Gpu => {
             let (r, info) = gpu_sw_allpairs(
                 db,
@@ -636,7 +790,7 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
                     info.name, info.flavor, info.cc_major, info.cc_minor
                 );
             }
-            r
+            Ok(normalize_scores(r))
         }
         DeviceMode::Auto => {
             let cells = total_upper_dp_cells(db);
@@ -656,13 +810,13 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
                                 info.name, info.flavor, info.cc_major, info.cc_minor
                             );
                         }
-                        r
+                        Ok(normalize_scores(r))
                     }
                     Err(e) => {
                         if opts.verbosity >= 2 {
                             eprintln!("foldmason-fast: GPU SW fallback to CPU ({})", e);
                         }
-                        pairwise_sw_scores_cpu(
+                        Ok(pairwise_distance_matrix_cpu(
                             db,
                             flat_bias.as_deref(),
                             &sub_aa,
@@ -670,11 +824,11 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
                             opts.sw_gap_open,
                             opts.sw_gap_extend,
                             opts.threads,
-                        )
+                        ))
                     }
                 }
             } else {
-                pairwise_sw_scores_cpu(
+                Ok(pairwise_distance_matrix_cpu(
                     db,
                     flat_bias.as_deref(),
                     &sub_aa,
@@ -682,12 +836,10 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
                     opts.sw_gap_open,
                     opts.sw_gap_extend,
                     opts.threads,
-                )
+                ))
             }
         }
-    };
-
-    Ok(normalize_scores(rows))
+    }
 }
 
 // Row i stores d(i, i+1)..d(i, n-1). The diagonal is never read by
@@ -695,18 +847,12 @@ fn pairwise_distance_matrix(db: &StructDb, opts: &MsaOpts) -> Result<UpperDistan
 struct UpperDistances(Vec<Vec<f64>>);
 
 impl UpperDistances {
+    #[cfg(test)]
     #[inline]
     fn get(&self, a: usize, b: usize) -> f64 {
         debug_assert_ne!(a, b);
         let (i, j) = if a < b { (a, b) } else { (b, a) };
         self.0[i][j - i - 1]
-    }
-
-    #[inline]
-    fn set(&mut self, a: usize, b: usize, value: f64) {
-        debug_assert_ne!(a, b);
-        let (i, j) = if a < b { (a, b) } else { (b, a) };
-        self.0[i][j - i - 1] = value;
     }
 }
 
@@ -726,86 +872,124 @@ fn normalize_scores(rows: Vec<Vec<i32>>) -> UpperDistances {
     UpperDistances(dist)
 }
 
+#[inline]
+fn recompute_upgma_row(i: usize, row: &[f64], active_after: &[usize]) -> (f64, usize) {
+    let mut bd = f64::INFINITY;
+    let mut bj = 0usize;
+    let base = i + 1;
+    for &j in active_after {
+        let d = row[j - base];
+        if d < bd {
+            bd = d;
+            bj = j;
+        }
+    }
+    (bd, bj)
+}
+
 fn build_upgma_tree(mut dist: UpperDistances) -> GuideTree {
     let n = dist.0.len();
-    if n == 1 {
+    if n <= 1 {
         return GuideTree::Leaf(0);
     }
-    let mut active = vec![true; n];
+    let mut active_list: Vec<usize> = (0..n).collect();
     let mut sizes = vec![1usize; n];
     let mut nodes: Vec<Option<GuideTree>> = (0..n).map(|i| Some(GuideTree::Leaf(i))).collect();
 
     // Per-row cached minimum over active j > i, preserving exact (d asc, i asc, j asc) tie-breaking.
     let mut row_min_d = vec![f64::INFINITY; n];
     let mut row_min_j = vec![0usize; n];
-    let recompute_row = |i: usize, dist: &UpperDistances, active: &[bool]| -> (f64, usize) {
+    for i in 0..n {
         let mut bd = f64::INFINITY;
         let mut bj = 0usize;
         for (offset, &d) in dist.0[i].iter().enumerate() {
-            let j = i + 1 + offset;
-            if active[j] && d < bd {
+            if d < bd {
                 bd = d;
-                bj = j;
+                bj = i + 1 + offset;
             }
         }
-        (bd, bj)
-    };
-    for i in 0..n {
-        let (bd, bj) = recompute_row(i, &dist, &active);
         row_min_d[i] = bd;
         row_min_j[i] = bj;
     }
 
     for _step in 0..(n - 1) {
-        let mut best_i = 0usize;
-        let mut best_j = 1usize;
+        let mut best_pos_i = 0usize;
+        let mut best_i = active_list[0];
+        let mut best_j = active_list[1];
         let mut best_d = f64::INFINITY;
-        for i in 0..n {
-            if active[i] && row_min_d[i] < best_d {
-                best_d = row_min_d[i];
+        for (pos, &i) in active_list.iter().enumerate() {
+            let d = row_min_d[i];
+            if d < best_d {
+                best_d = d;
+                best_pos_i = pos;
                 best_i = i;
                 best_j = row_min_j[i];
             }
         }
+        let pos_j = best_pos_i
+            + 1
+            + active_list[best_pos_i + 1..]
+                .binary_search(&best_j)
+                .expect("best_j must remain active");
         let li = nodes[best_i].take().unwrap();
         let lj = nodes[best_j].take().unwrap();
         let si = sizes[best_i] as f64;
         let sj = sizes[best_j] as f64;
         let ssum = si + sj;
-        active[best_j] = false;
+        active_list.remove(pos_j);
 
-        for k in 0..n {
-            if !active[k] || k == best_i {
-                continue;
+        // Active k < best_i: update dist(k, best_i) and refresh row_min[k].
+        // When row_min_j[k] was best_i or best_j, every active m < best_i had old_d(k, m) > old_min_d
+        // (and for m > best_i, old_d(k, m) >= old_min_d), so dk <= old_min_d proves (dk, best_i) is
+        // the exact new minimum without rescanning row k.
+        for idx_k in 0..best_pos_i {
+            let k = active_list[idx_k];
+            let dk = (si * dist.0[k][best_i - k - 1] + sj * dist.0[k][best_j - k - 1]) / ssum;
+            dist.0[k][best_i - k - 1] = dk;
+            let rj = row_min_j[k];
+            if rj == best_i || rj == best_j {
+                if dk <= row_min_d[k] {
+                    row_min_d[k] = dk;
+                    row_min_j[k] = best_i;
+                } else {
+                    let (kd, kj) = recompute_upgma_row(k, &dist.0[k], &active_list[idx_k + 1..]);
+                    row_min_d[k] = kd;
+                    row_min_j[k] = kj;
+                }
+            } else if dk < row_min_d[k] || (dk == row_min_d[k] && best_i < rj) {
+                row_min_d[k] = dk;
+                row_min_j[k] = best_i;
             }
-            let dk = (si * dist.get(best_i, k) + sj * dist.get(best_j, k)) / ssum;
-            dist.set(best_i, k, dk);
         }
-        nodes[best_i] = Some(GuideTree::Node(Box::new(li), Box::new(lj)));
-        sizes[best_i] += sizes[best_j];
 
-        // Refresh row_min for best_i and any active row k < best_j that pointed to best_i/best_j
-        // or improved at column best_i.
-        let (bd, bj) = recompute_row(best_i, &dist, &active);
+        // Active k > best_i: update dist(best_i, k) while finding row_min[best_i] in one pass,
+        // and rescan any k in (best_i, best_j) whose cached argmin was best_j.
+        let mut bd = f64::INFINITY;
+        let mut bj = 0usize;
+        for idx_k in (best_pos_i + 1)..active_list.len() {
+            let k = active_list[idx_k];
+            let d_jk = if idx_k < pos_j {
+                dist.0[k][best_j - k - 1]
+            } else {
+                dist.0[best_j][k - best_j - 1]
+            };
+            let dk = (si * dist.0[best_i][k - best_i - 1] + sj * d_jk) / ssum;
+            dist.0[best_i][k - best_i - 1] = dk;
+            if dk < bd {
+                bd = dk;
+                bj = k;
+            }
+            if idx_k < pos_j && row_min_j[k] == best_j {
+                let (kd, kj) = recompute_upgma_row(k, &dist.0[k], &active_list[idx_k + 1..]);
+                row_min_d[k] = kd;
+                row_min_j[k] = kj;
+            }
+        }
         row_min_d[best_i] = bd;
         row_min_j[best_i] = bj;
 
-        for k in 0..best_j {
-            if !active[k] || k == best_i {
-                continue;
-            }
-            if row_min_j[k] == best_i || row_min_j[k] == best_j {
-                let (kd, kj) = recompute_row(k, &dist, &active);
-                row_min_d[k] = kd;
-                row_min_j[k] = kj;
-            } else if k < best_i {
-                let dk = dist.get(k, best_i);
-                if dk < row_min_d[k] || (dk == row_min_d[k] && best_i < row_min_j[k]) {
-                    row_min_d[k] = dk;
-                    row_min_j[k] = best_i;
-                }
-            }
-        }
+        nodes[best_i] = Some(GuideTree::Node(Box::new(li), Box::new(lj)));
+        sizes[best_i] += sizes[best_j];
     }
 
     if let Some(node) = nodes.into_iter().flatten().next() {
@@ -1476,24 +1660,55 @@ mod tests {
 
     #[test]
     fn upgma_fast_matches_naive_with_ties() {
-        let n = 40usize;
-        let names: Vec<String> = (0..n).map(|i| format!("n{}", i)).collect();
-        let mut rng = 0xfeed_face_cafe_beefu64;
-        let mut dist = vec![0.0f64; n * n];
-        for i in 0..n {
-            for j in (i + 1)..n {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                // Quantize into 16 buckets to force heavy tie-breaking.
-                let d = (rng % 16) as f64 * 0.05;
-                dist[i * n + j] = d;
-                dist[j * n + i] = d;
+        for &(n, buckets) in &[(4usize, 2u64), (17, 1), (32, 3), (40, 16), (64, 4), (96, 8)] {
+            let names: Vec<String> = (0..n).map(|i| format!("n{}", i)).collect();
+            for seed in 1..=6u64 {
+                let mut rng = 0xfeed_face_cafe_beefu64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut dist = vec![0.0f64; n * n];
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let d = if buckets == 1 {
+                            0.25
+                        } else {
+                            (rng % buckets) as f64 * (1.0 / buckets as f64)
+                        };
+                        dist[i * n + j] = d;
+                        dist[j * n + i] = d;
+                    }
+                }
+                let fast = build_upgma_tree(pack(n, &dist)).to_newick(&names);
+                let naive = naive_upgma(n, &dist).to_newick(&names);
+                assert_eq!(fast, naive, "n={n} buckets={buckets} seed={seed}");
             }
         }
-        let fast = build_upgma_tree(pack(n, &dist)).to_newick(&names);
-        let naive = naive_upgma(n, &dist).to_newick(&names);
-        assert_eq!(fast, naive);
+    }
+
+    #[test]
+    fn direct_upper_distance_matches_batch_normalization() {
+        let db = make_synthetic_db(&[1, 7, 16, 17, 31, 32, 33, 64, 95, 128]);
+        let sub_aa_m = SubMatrix::blosum62(1.1);
+        let sub_3di_m = SubMatrix::mat3di(2.1);
+        let sub_aa = sub_aa_m.flat_i16();
+        let sub_3di = sub_3di_m.flat_i16();
+        let flat_bias = compute_flat_comp_bias(&db, &sub_aa_m, &sub_3di_m, 4);
+
+        for use_bias in [false, true] {
+            let b = if use_bias { Some(flat_bias.as_slice()) } else { None };
+            let legacy = normalize_scores(pairwise_sw_scores_cpu(&db, b, &sub_aa, &sub_3di, 9, 8, 2));
+            let direct1 = pairwise_distance_matrix_cpu(&db, b, &sub_aa, &sub_3di, 9, 8, 1);
+            let direct4 = pairwise_distance_matrix_cpu(&db, b, &sub_aa, &sub_3di, 9, 8, 4);
+            assert_eq!(direct1.0.len(), legacy.0.len());
+            for i in 0..legacy.0.len() {
+                let l_bits: Vec<u64> = legacy.0[i].iter().map(|x| x.to_bits()).collect();
+                let d1_bits: Vec<u64> = direct1.0[i].iter().map(|x| x.to_bits()).collect();
+                let d4_bits: Vec<u64> = direct4.0[i].iter().map(|x| x.to_bits()).collect();
+                assert_eq!(d1_bits, l_bits, "1t mismatch row {i} use_bias={use_bias}");
+                assert_eq!(d4_bits, l_bits, "4t mismatch row {i} use_bias={use_bias}");
+            }
+        }
     }
 
     #[test]

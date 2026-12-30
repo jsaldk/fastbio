@@ -3,6 +3,22 @@
 use crate::util::{detect_isa, Isa};
 
 extern "C" {
+    fn fm_sw_scalar(
+        q_aa: *const u8,
+        q_3di: *const u8,
+        q_bias: *const i16,
+        q_len: i32,
+        t_aa: *const u8,
+        t_3di: *const u8,
+        t_len: i32,
+        sub_aa: *const i16,
+        sub_3di: *const i16,
+        gap_open: i32,
+        gap_extend: i32,
+        h_buf: *mut i32,
+        e_buf: *mut i32,
+    ) -> i32;
+
     fn fm_sw_batch_scalar(
         q_aa: *const u8,
         q_3di: *const u8,
@@ -80,6 +96,55 @@ extern "C" {
         bias: f32,
         out_row: *mut f32,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sw_single_score(
+    q_aa: &[u8],
+    q_3di: &[u8],
+    q_bias: Option<&[i16]>,
+    t_aa: &[u8],
+    t_3di: &[u8],
+    sub_aa: &[i16; 21 * 21],
+    sub_3di: &[i16; 21 * 21],
+    gap_open: i32,
+    gap_extend: i32,
+    h_buf: &mut Vec<i32>,
+    e_buf: &mut Vec<i32>,
+) -> i32 {
+    debug_assert_eq!(q_aa.len(), q_3di.len());
+    debug_assert_eq!(t_aa.len(), t_3di.len());
+    if q_aa.is_empty() || t_aa.is_empty() {
+        return 0;
+    }
+    let need = t_aa.len() + 1;
+    if h_buf.len() < need {
+        h_buf.resize(need, 0);
+    }
+    if e_buf.len() < need {
+        e_buf.resize(need, 0);
+    }
+    let bias_ptr = q_bias.map_or(std::ptr::null(), |b| {
+        debug_assert_eq!(b.len(), q_aa.len());
+        b.as_ptr()
+    });
+    unsafe {
+        fm_sw_scalar(
+            q_aa.as_ptr(),
+            q_3di.as_ptr(),
+            bias_ptr,
+            q_aa.len() as i32,
+            t_aa.as_ptr(),
+            t_3di.as_ptr(),
+            t_aa.len() as i32,
+            sub_aa.as_ptr(),
+            sub_3di.as_ptr(),
+            gap_open,
+            gap_extend,
+            h_buf.as_mut_ptr(),
+            e_buf.as_mut_ptr(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

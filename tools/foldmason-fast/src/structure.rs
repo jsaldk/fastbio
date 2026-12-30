@@ -584,6 +584,16 @@ pub fn encode_3di(ca: &[[f64; 3]], n: &[[f64; 3]], c: &[[f64; 3]], cb_in: &[[f64
 }
 
 pub fn parse_structure_bytes(fname: &str, raw_in: &[u8], opts: ParseOpts) -> Result<Vec<EncodedChain>, String> {
+    parse_structure_bytes_opts(fname, raw_in, opts, true, true)
+}
+
+pub(crate) fn parse_structure_bytes_opts(
+    fname: &str,
+    raw_in: &[u8],
+    opts: ParseOpts,
+    need_ca: bool,
+    need_header: bool,
+) -> Result<Vec<EncodedChain>, String> {
     let data: std::borrow::Cow<[u8]> = if raw_in.len() >= 2 && raw_in[0] == 0x1f && raw_in[1] == 0x8b {
         std::borrow::Cow::Owned(gunzip(raw_in).map_err(|e| format!("{fname}: {e}"))?)
     } else {
@@ -661,12 +671,18 @@ pub fn parse_structure_bytes(fname: &str, raw_in: &[u8], opts: ParseOpts) -> Res
                 name.push('_');
                 name.push_str(&ch.name);
             }
-            let header = if title.is_empty() {
+            let header = if !need_header {
+                String::new()
+            } else if title.is_empty() {
                 name.clone()
             } else {
                 format!("{name} {title}")
             };
-            let ca = ca64.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+            let ca = if need_ca {
+                ca64.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect()
+            } else {
+                Vec::new()
+            };
             out.push(EncodedChain { name, header, aa, ss, ca });
         }
     }
@@ -675,6 +691,15 @@ pub fn parse_structure_bytes(fname: &str, raw_in: &[u8], opts: ParseOpts) -> Res
 
 /// Read all structure chains from a file (PDB, mmCIF, .gz, .tar, .tar.gz).
 pub fn read_structure_file(path: &Path, opts: ParseOpts) -> Result<Vec<EncodedChain>, String> {
+    read_structure_file_opts(path, opts, true, true)
+}
+
+pub(crate) fn read_structure_file_opts(
+    path: &Path,
+    opts: ParseOpts,
+    need_ca: bool,
+    need_header: bool,
+) -> Result<Vec<EncodedChain>, String> {
     let fname = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let lower = fname.to_ascii_lowercase();
     let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -686,13 +711,13 @@ pub fn read_structure_file(path: &Path, opts: ParseOpts) -> Result<Vec<EncodedCh
         };
         let mut all = Vec::new();
         for (entry_name, entry_data) in read_tar_entries(&tar_bytes) {
-            if let Ok(chains) = parse_structure_bytes(&entry_name, entry_data, opts) {
+            if let Ok(chains) = parse_structure_bytes_opts(&entry_name, entry_data, opts, need_ca, need_header) {
                 all.extend(chains);
             }
         }
         return Ok(all);
     }
-    parse_structure_bytes(&fname, &raw, opts)
+    parse_structure_bytes_opts(&fname, &raw, opts, need_ca, need_header)
 }
 
 /// Collect structure files from paths (files, directories recursively, or `.tsv` lists), sorted deterministically.
