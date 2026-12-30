@@ -28,6 +28,15 @@ use rayon::prelude::*;
 use super::{self_score, DistanceMatrix};
 
 const MSADIST_EXC: u8 = 8;
+const MD_JBLK: usize = 4096;
+const MD_MAX_DENSE: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct SparseSpan {
+    start: u32,
+    end: u32,
+    ch: u8,
+}
 
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
@@ -54,6 +63,7 @@ pub struct MsaDistMode {
     pub no_lane: bool,
     pub no_skip: bool,
     pub force_skip: bool,
+    pub force_nt: bool,
     pub scalar: bool,
     pub check: bool,
 }
@@ -73,6 +83,7 @@ impl MsaDistMode {
                     "nolane" => m.no_lane = true,
                     "noskip" => m.no_skip = true,
                     "forceskip" => m.force_skip = true,
+                    "forcent" => m.force_nt = true,
                     "scalar" => m.scalar = true,
                     "check" => m.check = true,
                     _ => {}
@@ -425,54 +436,6 @@ fn finalize_dist(score: i64, ssi: f64, ssj: f64) -> f64 {
     d
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn stream_colpath_row_avx2(
-    row_ptr: *mut f64,
-    row_len: usize,
-    i: usize,
-    ssi: f64,
-    penal: i32,
-    acc: &mut [i32],
-    ne_buf: &[i32],
-    self_scores: &[f64],
-) {
-    use std::arch::x86_64::*;
-    unsafe {
-        let mut off = 0usize;
-        while off < row_len && ((row_ptr.add(off) as usize) & 31) != 0 {
-            let j = i + 1 + off;
-            let total = (*acc.get_unchecked(j) as i64)
-                + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
-            *acc.get_unchecked_mut(j) = 0;
-            *row_ptr.add(off) = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
-            off += 1;
-        }
-        let mut tmp = [0.0f64; 4];
-        while off + 4 <= row_len {
-            for k in 0..4 {
-                let j = i + 1 + off + k;
-                let total = (*acc.get_unchecked(j) as i64)
-                    + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
-                *acc.get_unchecked_mut(j) = 0;
-                tmp[k] = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
-            }
-            let v = _mm256_loadu_pd(tmp.as_ptr());
-            _mm256_stream_pd(row_ptr.add(off), v);
-            off += 4;
-        }
-        while off < row_len {
-            let j = i + 1 + off;
-            let total = (*acc.get_unchecked(j) as i64)
-                + (penal as i64) * (*ne_buf.get_unchecked(j) as i64);
-            *acc.get_unchecked_mut(j) = 0;
-            *row_ptr.add(off) = finalize_dist(total, ssi, *self_scores.get_unchecked(j));
-            off += 1;
-        }
-    }
-}
-
 #[inline(always)]
 fn runword(a: u64, b: u64, ca: &mut u64, cb: &mut u64) -> u64 {
     let (ta, o1) = a.overflowing_add(a & !b);
@@ -697,29 +660,31 @@ unsafe fn gaprow_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn densecol_avx2(code: *const u8, tab: *const u8, j0: usize, np32: usize, acc: *mut i32) {
+unsafe fn densecol_tile_avx2(
+    code: *const u8,
+    tab: *const u8,
+    j_lo: usize,
+    j_hi: usize,
+    acc: *mut i32,
+) {
     use std::arch::x86_64::*;
     unsafe {
         let t0l = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab as *const __m128i));
         let t1l = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab.add(16) as *const __m128i));
         let t0h = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab.add(32) as *const __m128i));
         let t1h = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab.add(48) as *const __m128i));
-        let m15 = _mm256_set1_epi8(15);
-        let m16 = _mm256_set1_epi8(16);
-        let mut j = j0 & !31;
-        while j < np32 {
-            let c = _mm256_loadu_si256(code.add(j) as *const __m256i);
-            let lo4 = _mm256_and_si256(c, m15);
-            let hi = _mm256_cmpeq_epi8(_mm256_and_si256(c, m16), m16);
-            let vl = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(t0l, lo4),
-                _mm256_shuffle_epi8(t1l, lo4),
-                hi,
+        let v80 = _mm256_set1_epi8(0x80u8 as i8);
+        let mut j = j_lo;
+        while j < j_hi {
+            let c0 = _mm256_loadu_si256(code.add(j) as *const __m256i);
+            let c1 = _mm256_xor_si256(c0, v80);
+            let vl = _mm256_or_si256(
+                _mm256_shuffle_epi8(t0l, c0),
+                _mm256_shuffle_epi8(t1l, c1),
             );
-            let vh = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(t0h, lo4),
-                _mm256_shuffle_epi8(t1h, lo4),
-                hi,
+            let vh = _mm256_or_si256(
+                _mm256_shuffle_epi8(t0h, c0),
+                _mm256_shuffle_epi8(t1h, c1),
             );
             let w0 = _mm256_unpacklo_epi8(vl, vh);
             let w1 = _mm256_unpackhi_epi8(vl, vh);
@@ -741,6 +706,214 @@ unsafe fn densecol_avx2(code: *const u8, tab: *const u8, j0: usize, np32: usize,
                 _mm256_add_epi32(_mm256_loadu_si256(a.add(3)), _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(w1))),
             );
             j += 32;
+        }
+    }
+}
+
+/// Fused AVX2 4-lane gap-run counter + exact unfused 4-wide `f64` distance
+/// conversion (zero FMA) + 100% 32-byte aligned non-temporal streaming stores
+/// (`_mm256_stream_pd`) + in-L1 `acc` zeroing for a single `j`-tile `[j_lo..j_hi)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gaprow_finalize_tile_avx2(
+    pi_ptr: *const u64,
+    g4_ptr: *const Align32U64,
+    w_words: usize,
+    ract_i: Option<&[u64]>,
+    gact: Option<&[u64]>,
+    nmw: usize,
+    i: usize,
+    j_lo: usize,
+    j_hi: usize,
+    ssi: f64,
+    penal: i32,
+    acc_ptr: *mut i32,
+    ss_pad_ptr: *const f64,
+    row_ptr: *mut f64,
+    use_nt: bool,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let j_start = j_lo.max(i + 1);
+        if j_start >= j_hi {
+            return;
+        }
+        let g_start = j_start >> 2;
+        let g_end = j_hi.div_ceil(4);
+
+        let lut4 = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+        );
+        let m4 = _mm256_set1_epi8(0x0f);
+        let z = _mm256_setzero_si256();
+        let z128 = _mm_setzero_si128();
+        let v_zero = _mm256_setzero_pd();
+        let v_one = _mm256_set1_pd(1.0);
+        let v_two = _mm256_set1_pd(2.0);
+        let v_ten = _mm256_set1_pd(10.0);
+        let v_penal = _mm256_set1_pd(penal as f64);
+        let v_ssi = _mm256_set1_pd(ssi);
+
+        let popb = |v: __m256i| -> __m256i {
+            _mm256_add_epi8(
+                _mm256_shuffle_epi8(lut4, _mm256_and_si256(v, m4)),
+                _mm256_shuffle_epi8(lut4, _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4)),
+            )
+        };
+
+        let mut dst_off = j_start - (i + 1);
+        let mut stg = [0.0f64; 8];
+        let mut rem = 0usize;
+        let mut aligned = ((row_ptr.add(dst_off) as usize) & 31) == 0;
+
+        let use_skip = ract_i.is_some() && gact.is_some();
+        let ai_ptr = ract_i.map_or(std::ptr::null(), |s| s.as_ptr());
+        let ga_ptr = gact.map_or(std::ptr::null(), |s| s.as_ptr());
+
+        for g in g_start..g_end {
+            let gj_base = g * w_words;
+            let mut ci = z;
+            let mut cj = z;
+            let mut sum = z;
+            if use_skip {
+                let ag_base = g * nmw;
+                let mut b8 = z;
+                let mut nb = 0usize;
+                for m in 0..nmw {
+                    let mut bits = *ai_ptr.add(m) | *ga_ptr.add(ag_base + m);
+                    while bits != 0 {
+                        let w = m * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let a = _mm256_set1_epi64x(*pi_ptr.add(w) as i64);
+                        let b = _mm256_load_si256(g4_ptr.add(gj_base + w) as *const __m256i);
+                        let xa = _mm256_andnot_si256(b, a);
+                        let xb = _mm256_andnot_si256(a, b);
+                        let sa = _mm256_add_epi64(_mm256_add_epi64(a, xa), ci);
+                        let sb = _mm256_add_epi64(_mm256_add_epi64(b, xb), cj);
+                        ci = _mm256_srli_epi64::<63>(_mm256_or_si256(xa, _mm256_andnot_si256(sa, a)));
+                        cj = _mm256_srli_epi64::<63>(_mm256_or_si256(xb, _mm256_andnot_si256(sb, b)));
+                        let e = _mm256_or_si256(_mm256_andnot_si256(a, sa), _mm256_andnot_si256(b, sb));
+                        b8 = _mm256_add_epi8(b8, popb(e));
+                        nb += 1;
+                        if nb == 31 {
+                            sum = _mm256_add_epi64(sum, _mm256_sad_epu8(b8, z));
+                            b8 = z;
+                            nb = 0;
+                        }
+                    }
+                }
+                sum = _mm256_add_epi64(sum, _mm256_sad_epu8(b8, z));
+            } else {
+                let mut w0 = 0usize;
+                while w0 < w_words {
+                    let mut b8 = z;
+                    let w1 = (w0 + 31).min(w_words);
+                    for w in w0..w1 {
+                        let a = _mm256_set1_epi64x(*pi_ptr.add(w) as i64);
+                        let b = _mm256_load_si256(g4_ptr.add(gj_base + w) as *const __m256i);
+                        let xa = _mm256_andnot_si256(b, a);
+                        let xb = _mm256_andnot_si256(a, b);
+                        let sa = _mm256_add_epi64(_mm256_add_epi64(a, xa), ci);
+                        let sb = _mm256_add_epi64(_mm256_add_epi64(b, xb), cj);
+                        ci = _mm256_srli_epi64::<63>(_mm256_or_si256(xa, _mm256_andnot_si256(sa, a)));
+                        cj = _mm256_srli_epi64::<63>(_mm256_or_si256(xb, _mm256_andnot_si256(sb, b)));
+                        let e = _mm256_or_si256(_mm256_andnot_si256(a, sa), _mm256_andnot_si256(b, sb));
+                        b8 = _mm256_add_epi8(b8, popb(e));
+                    }
+                    sum = _mm256_add_epi64(sum, _mm256_sad_epu8(b8, z));
+                    w0 = w1;
+                }
+            }
+
+            // Pack 4x u64 gap-run counts (<= L < 2^20) -> 4x i32 -> 4x f64.
+            let ne_i32 = _mm256_castsi256_si128(
+                _mm256_permute4x64_epi64::<0x08>(_mm256_shuffle_epi32::<0x08>(sum)),
+            );
+            let v_ne = _mm256_cvtepi32_pd(ne_i32);
+
+            let j_base = 4 * g;
+            let acc_j = acc_ptr.add(j_base) as *mut __m128i;
+            let v_acc = _mm256_cvtepi32_pd(_mm_loadu_si128(acc_j));
+            _mm_storeu_si128(acc_j, z128);
+
+            // Exact unfused IEEE-754 distance matching `finalize_dist` (zero FMA).
+            let v_score = _mm256_add_pd(v_acc, _mm256_mul_pd(v_ne, v_penal));
+            let v_ssj = _mm256_loadu_pd(ss_pad_ptr.add(j_base));
+            let v_bunbo = _mm256_min_pd(v_ssj, v_ssi);
+            let v_is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(v_bunbo, v_zero);
+            let mut v_d = _mm256_mul_pd(
+                _mm256_sub_pd(v_one, _mm256_div_pd(v_score, v_bunbo)),
+                v_two,
+            );
+            v_d = _mm256_min_pd(v_d, v_ten);
+            v_d = _mm256_max_pd(v_d, v_zero);
+            v_d = _mm256_blendv_pd(v_d, v_two, v_is_zero);
+
+            if j_base >= j_start && j_base + 4 <= j_hi {
+                if !use_nt {
+                    _mm256_storeu_pd(row_ptr.add(j_base - (i + 1)), v_d);
+                } else if aligned && rem == 0 {
+                    _mm256_stream_pd(row_ptr.add(dst_off), v_d);
+                    dst_off += 4;
+                } else if aligned {
+                    _mm256_storeu_pd(stg.as_mut_ptr().add(rem), v_d);
+                    _mm256_stream_pd(row_ptr.add(dst_off), _mm256_loadu_pd(stg.as_ptr()));
+                    dst_off += 4;
+                    for k in 0..rem {
+                        stg[k] = stg[4 + k];
+                    }
+                } else {
+                    let mut tmp = [0.0f64; 4];
+                    _mm256_storeu_pd(tmp.as_mut_ptr(), v_d);
+                    for &val in &tmp {
+                        if !aligned {
+                            *row_ptr.add(dst_off) = val;
+                            dst_off += 1;
+                            if ((row_ptr.add(dst_off) as usize) & 31) == 0 {
+                                aligned = true;
+                            }
+                        } else {
+                            stg[rem] = val;
+                            rem += 1;
+                        }
+                    }
+                }
+            } else {
+                let mut tmp = [0.0f64; 4];
+                _mm256_storeu_pd(tmp.as_mut_ptr(), v_d);
+                for (l, &val) in tmp.iter().enumerate() {
+                    let row = j_base + l;
+                    if row >= j_start && row < j_hi {
+                        if !use_nt {
+                            *row_ptr.add(row - (i + 1)) = val;
+                        } else if !aligned {
+                            *row_ptr.add(dst_off) = val;
+                            dst_off += 1;
+                            if ((row_ptr.add(dst_off) as usize) & 31) == 0 {
+                                aligned = true;
+                            }
+                        } else {
+                            stg[rem] = val;
+                            rem += 1;
+                            if rem == 4 {
+                                _mm256_stream_pd(row_ptr.add(dst_off), _mm256_loadu_pd(stg.as_ptr()));
+                                dst_off += 4;
+                                rem = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if use_nt {
+            for &val in &stg[..rem] {
+                *row_ptr.add(dst_off) = val;
+                dst_off += 1;
+            }
+            debug_assert_eq!(dst_off, j_hi - (i + 1));
         }
     }
 }
@@ -1266,19 +1439,13 @@ fn run_generic_or_col_path(
         && (max_abs_t as u128).saturating_mul(l as u128) < i32::MAX as u128;
 
     let col_data = if can_colpath {
-        build_column_csr(sequences, &masks, nseq, l, w_words)
+        let want_dense = kern == 2 && !mode.no_dense && nseq >= 64 && all_kinds.len() <= 31;
+        build_col_and_dense(sequences, &masks, nseq, l, w_words, want_dense, all_kinds, t_mat)
     } else {
         None
     };
 
-    if let Some((coff, centry, roff, rpos)) = col_data {
-        // Optional dense columns (AVX2 vpshufb, 32 rows/step).
-        let (ndense, dcol, np32, dcode, dtab) = if kern == 2 && !mode.no_dense && nseq >= 64 && all_kinds.len() <= 31 {
-            try_build_dense_cols(sequences, &coff, nseq, l, all_kinds, t_mat)
-        } else {
-            (0, Vec::new(), 0, Vec::new(), Vec::new())
-        };
-
+    if let Some((centry, roff, row_sp, ndense, dcol, np32, dcode, dtab)) = col_data {
         let build_g4 = kern == 2 && !mode.no_lane;
         let (g4, ract, gact, nmw) = build_g4_and_activity(nseq, w_words, None, Some(&masks), build_g4, mode);
 
@@ -1288,13 +1455,25 @@ fn run_generic_or_col_path(
         let next_row = AtomicUsize::new(0);
         let nrows = nseq - 1;
         let nthreads = rayon::current_num_threads().max(1);
-        let step = if nseq >= 1024 { 4usize } else { 1usize };
-        let acc_len = if ndense > 0 { np32 + 32 } else { nseq };
+        let step = if nseq >= 4096 { 8usize } else if nseq >= 1024 { 4usize } else { 1usize };
+        let np32_eff = if np32 > 0 { np32 } else { (nseq + 31) & !31 };
+        let acc_len = np32_eff + 32;
+        let mut ss_pad = vec![0.0f64; np32_eff];
+        ss_pad[..nseq].copy_from_slice(self_scores);
+        #[cfg(target_arch = "x86_64")]
+        let use_nt = kern >= 2 && (nseq >= 4096 || mode.force_nt) && g4.is_some();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_nt = false;
+        let jblk = if mode.force_nt { 32usize } else { MD_JBLK };
 
         let run_worker = || {
             let base_ptr = base.ptr();
             let mut acc = vec![0i32; acc_len];
-            let mut ne_buf = if g4.is_some() { vec![0i32; nseq] } else { Vec::new() };
+            let mut row_dense: Vec<(usize, usize)> = if ndense > 0 {
+                Vec::with_capacity(ndense.min(256))
+            } else {
+                Vec::new()
+            };
             loop {
                 let start = next_row.fetch_add(step, Ordering::Relaxed);
                 if start >= nrows {
@@ -1302,107 +1481,145 @@ fn run_generic_or_col_path(
                 }
                 let end = (start + step).min(nrows);
                 for i in start..end {
-                    // Residue sums into acc[i+1..nseq]
                     let si = &sequences[i];
                     let mi = &masks[i * 2 * w_words..(i + 1) * 2 * w_words];
-                    let rp = &rpos[roff[i]..roff[i + 1]];
-                    let mut k = 0usize;
-                    for w in 0..w_words {
-                        let mut r = mi[w_words + w];
-                        while r != 0 {
-                            let c = w * 64 + r.trailing_zeros() as usize;
-                            r &= r - 1;
-                            let ch = si[c] as usize;
-                            #[cfg(target_arch = "x86_64")]
-                            if ndense > 0 && dcol[c] >= 0 {
-                                let dc_idx = dcol[c] as usize;
-                                unsafe {
-                                    densecol_avx2(
-                                        dcode.as_ptr().add(dc_idx * np32),
-                                        dtab.as_ptr().add(ch * 64),
-                                        i + 1,
-                                        np32,
-                                        acc.as_mut_ptr(),
-                                    );
-                                }
-                                k += 1;
-                                continue;
+                    // 1. Sparse column CSR scatter into acc[i+1..nseq]
+                    for sp in &row_sp[roff[i]..roff[i + 1]] {
+                        if sp.start >= sp.end {
+                            continue;
+                        }
+                        let ch = sp.ch as usize;
+                        let tr = &t_mat[ch << 7..(ch << 7) + 128];
+                        for &entry in &centry[sp.start as usize..sp.end as usize] {
+                            let row = (entry >> 8) as usize;
+                            let b = (entry & 0xff) as usize;
+                            unsafe {
+                                *acc.get_unchecked_mut(row) += *tr.get_unchecked(b);
                             }
-                            let tr = &t_mat[ch << 7..(ch << 7) + 128];
-                            let p_start = rp[k] as usize + 1;
-                            k += 1;
-                            let p_end = coff[c + 1];
-                            for &entry in &centry[p_start..p_end] {
-                                let row = (entry >> 8) as usize;
-                                let b = (entry & 0xff) as usize;
-                                unsafe {
-                                    *acc.get_unchecked_mut(row) += *tr.get_unchecked(b);
-                                }
-                            }
-                        }
-                    }
-                    if ndense > 0 {
-                        for j in ((i + 1) & !31)..=i {
-                            acc[j] = 0;
-                        }
-                        for j in nseq..np32 {
-                            acc[j] = 0;
-                        }
-                    }
-
-                    // Gap runs into ne_buf (AVX2 4-lane) or per-pair popcnt/scalar.
-                    #[cfg(target_arch = "x86_64")]
-                    if let Some(ref g4_v) = g4 {
-                        unsafe {
-                            gaprow_avx2(g4_v, w_words, nseq, ract.as_deref(), gact.as_deref(), nmw, i, &mut ne_buf);
                         }
                     }
 
                     let ssi = self_scores[i];
                     let row_ptr = unsafe { base_ptr.add(offsets[i]) };
+
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(ref g4_v) = g4 {
+                        // 2. Collect active dense columns for row `i` once.
+                        if ndense > 0 {
+                            row_dense.clear();
+                            for w in 0..w_words {
+                                let mut r = mi[w_words + w];
+                                while r != 0 {
+                                    let c = w * 64 + r.trailing_zeros() as usize;
+                                    r &= r - 1;
+                                    let dc = dcol[c];
+                                    if dc >= 0 {
+                                        row_dense.push((dc as usize, si[c] as usize));
+                                    }
+                                }
+                            }
+                        }
+                        let ai_slice = ract.as_deref().map(|ra| &ra[i * nmw..(i + 1) * nmw]);
+                        // 3. L1-tiled dense accumulation + fused AVX2 gap-run + f64 distance + NT store + acc zeroing.
+                        let mut j_lo = (i + 1) & !31;
+                        while j_lo < nseq {
+                            let j_hi_pad = (j_lo + jblk).min(np32_eff);
+                            let j_hi = j_hi_pad.min(nseq);
+                            if !row_dense.is_empty() {
+                                for &(dc_idx, ch) in &row_dense {
+                                    unsafe {
+                                        densecol_tile_avx2(
+                                            dcode.as_ptr().add(dc_idx * np32_eff),
+                                            dtab.as_ptr().add(ch * 64),
+                                            j_lo,
+                                            j_hi_pad,
+                                            acc.as_mut_ptr(),
+                                        );
+                                    }
+                                }
+                                let j_start = j_lo.max(i + 1);
+                                if j_lo < j_start {
+                                    acc[j_lo..j_start].fill(0);
+                                }
+                                if j_hi < j_hi_pad {
+                                    acc[j_hi..j_hi_pad].fill(0);
+                                }
+                            }
+                            unsafe {
+                                gaprow_finalize_tile_avx2(
+                                    mi.as_ptr(),
+                                    g4_v.as_ptr(),
+                                    w_words,
+                                    ai_slice,
+                                    gact.as_deref(),
+                                    nmw,
+                                    i,
+                                    j_lo,
+                                    j_hi,
+                                    ssi,
+                                    penal,
+                                    acc.as_mut_ptr(),
+                                    ss_pad.as_ptr(),
+                                    row_ptr,
+                                    use_nt,
+                                );
+                            }
+                            j_lo = j_hi_pad;
+                        }
+                        continue;
+                    }
+
+                    // Non-g4 path (nolane / popcnt / scalar fallback): run dense cols if enabled then finalize.
+                    #[cfg(target_arch = "x86_64")]
+                    if ndense > 0 {
+                        for w in 0..w_words {
+                            let mut r = mi[w_words + w];
+                            while r != 0 {
+                                let c = w * 64 + r.trailing_zeros() as usize;
+                                r &= r - 1;
+                                let dc = dcol[c];
+                                if dc >= 0 {
+                                    unsafe {
+                                        densecol_tile_avx2(
+                                            dcode.as_ptr().add((dc as usize) * np32_eff),
+                                            dtab.as_ptr().add((si[c] as usize) * 64),
+                                            (i + 1) & !31,
+                                            np32_eff,
+                                            acc.as_mut_ptr(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        acc[((i + 1) & !31)..=i].fill(0);
+                        acc[nseq..np32_eff].fill(0);
+                    }
                     let row_len = nseq - i - 1;
                     let ai_slice = ract.as_deref().map(|ra| &ra[i * nmw..(i + 1) * nmw]);
-                    #[cfg(target_arch = "x86_64")]
-                    let use_nt = kern >= 2 && nseq >= 4096 && g4.is_some();
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let use_nt = false;
-                    if use_nt {
-                        #[cfg(target_arch = "x86_64")]
-                        unsafe {
-                            stream_colpath_row_avx2(
-                                row_ptr, row_len, i, ssi, penal, &mut acc, &ne_buf, &self_scores,
-                            );
-                        }
-                    } else {
-                        let row_out = unsafe { std::slice::from_raw_parts_mut(row_ptr, row_len) };
-                        for (off, slot) in row_out.iter_mut().enumerate() {
-                            let j = i + 1 + off;
-                            let res_sum = acc[j] as i64;
-                            acc[j] = 0;
-                            let ne_val = if g4.is_some() {
-                                ne_buf[j] as i64
-                            } else {
-                                let mj = &masks[j * 2 * w_words..(j + 1) * 2 * w_words];
-                                let act = ai_slice.and_then(|ai| {
-                                    ract.as_deref().map(|ra| (ai, &ra[j * nmw..(j + 1) * nmw]))
-                                });
-                                if kern >= 1 {
-                                    #[cfg(target_arch = "x86_64")]
-                                    unsafe { gapruns_popcnt(&mi[..w_words], &mj[..w_words], w_words, act) }
-                                    #[cfg(not(target_arch = "x86_64"))]
-                                    { gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act) }
-                                } else {
-                                    gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act)
-                                }
-                            };
-                            let total = res_sum + (penal as i64) * ne_val;
-                            *slot = finalize_dist(total, ssi, self_scores[j]);
-                        }
+                    let row_out = unsafe { std::slice::from_raw_parts_mut(row_ptr, row_len) };
+                    for (off, slot) in row_out.iter_mut().enumerate() {
+                        let j = i + 1 + off;
+                        let res_sum = acc[j] as i64;
+                        acc[j] = 0;
+                        let mj = &masks[j * 2 * w_words..(j + 1) * 2 * w_words];
+                        let act = ai_slice.and_then(|ai| {
+                            ract.as_deref().map(|ra| (ai, &ra[j * nmw..(j + 1) * nmw]))
+                        });
+                        let ne_val = if kern >= 1 {
+                            #[cfg(target_arch = "x86_64")]
+                            unsafe { gapruns_popcnt(&mi[..w_words], &mj[..w_words], w_words, act) }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            { gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act) }
+                        } else {
+                            gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act)
+                        };
+                        let total = res_sum + (penal as i64) * ne_val;
+                        *slot = finalize_dist(total, ssi, self_scores[j]);
                     }
                 }
             }
             #[cfg(target_arch = "x86_64")]
-            if kern >= 2 && nseq >= 4096 && g4.is_some() {
+            if use_nt {
                 unsafe { std::arch::x86_64::_mm_sfence(); }
             }
         };
@@ -1441,20 +1658,23 @@ fn run_generic_or_col_path(
     )
 }
 
-fn build_column_csr(
+#[allow(clippy::too_many_arguments)]
+fn build_col_and_dense(
     sequences: &[Vec<u8>],
     masks: &[u64],
     nseq: usize,
     l: usize,
     w_words: usize,
-) -> Option<(Vec<usize>, Vec<u32>, Vec<usize>, Vec<u32>)> {
+    want_dense: bool,
+    all_kinds: &[u8],
+    t_mat: &[i32],
+) -> Option<(Vec<u32>, Vec<usize>, Vec<SparseSpan>, usize, Vec<i32>, usize, Vec<u8>, Vec<u8>)> {
     let nthreads = rayon::current_num_threads().max(1).min(nseq);
     let ranges: Vec<(usize, usize)> = (0..nthreads)
         .map(|t| (nseq * t / nthreads, nseq * (t + 1) / nthreads))
         .collect();
 
-    // Phase 4: per-thread column counts and per-row residue counts.
-    let mut roff = vec![0usize; nseq + 1];
+    // Count column occupancies in parallel.
     let tcnts: Vec<Vec<usize>> = ranges
         .par_iter()
         .map(|&(r0, r1)| {
@@ -1474,84 +1694,139 @@ fn build_column_csr(
         })
         .collect();
 
-    for i in 0..nseq {
-        let rm = &masks[i * 2 * w_words + w_words..(i + 1) * 2 * w_words];
-        let m: usize = rm.iter().map(|x| x.count_ones() as usize).sum();
-        roff[i + 1] = roff[i] + m;
-    }
-
-    let mut coff = vec![0usize; l + 1];
+    let mut col_cnt = vec![0usize; l];
     for c in 0..l {
         let mut s = 0usize;
         for tc in &tcnts {
             s += tc[c];
         }
-        coff[c + 1] = coff[c] + s;
+        col_cnt[c] = s;
+    }
+
+    // Classify dense columns (occ >= max(32, nseq/16), up to MD_MAX_DENSE)
+    // and build 0x80-XOR vpshufb lookup tables before building sparse-only CSR.
+    let (nd, dcol, np32, dcode, dtab) = if want_dense {
+        try_build_dense_cols_from_counts(sequences, &col_cnt, nseq, l, all_kinds, t_mat)
+    } else {
+        (0, Vec::new(), 0, Vec::new(), Vec::new())
+    };
+
+    // Only include columns with occ >= 2 that were not promoted to dense.
+    let mut is_sparse = vec![false; l];
+    let mut coff = vec![0usize; l + 1];
+    for c in 0..l {
+        let sp = col_cnt[c] >= 2 && (nd == 0 || dcol[c] < 0);
+        is_sparse[c] = sp;
+        coff[c + 1] = coff[c] + if sp { col_cnt[c] } else { 0 };
     }
     let tot = coff[l];
     if tot >= u32::MAX as usize {
         return None;
     }
 
-    // Compute per-thread starting cursors in `centry` so rows remain strictly ascending per column.
-    let mut cursors: Vec<Vec<usize>> = vec![vec![0usize; l]; nthreads];
-    for c in 0..l {
-        let mut q = coff[c];
-        for t in 0..nthreads {
-            cursors[t][c] = q;
-            q += tcnts[t][c];
-        }
-    }
-
-    let mut centry = vec![0u32; tot];
-    let mut rpos = vec![0u32; tot];
-
-    #[derive(Clone, Copy)]
-    struct SendU32Ptr(*mut u32);
-    impl SendU32Ptr {
-        #[inline]
-        fn ptr(&self) -> *mut u32 {
-            self.0
-        }
-    }
-    unsafe impl Send for SendU32Ptr {}
-    unsafe impl Sync for SendU32Ptr {}
-
-    let ce_ptr = SendU32Ptr(centry.as_mut_ptr());
-    let rp_ptr = SendU32Ptr(rpos.as_mut_ptr());
-
-    cursors.par_iter_mut().enumerate().for_each(|(t, cur)| {
-        let (r0, r1) = ranges[t];
-        let ce = ce_ptr.ptr();
-        let rp = rp_ptr.ptr();
-        for i in r0..r1 {
-            let s = &sequences[i];
-            let rm = &masks[i * 2 * w_words + w_words..(i + 1) * 2 * w_words];
-            let mut m = roff[i];
-            let row_hi = (i as u32) << 8;
-            for w in 0..w_words {
-                let mut r = rm[w];
-                while r != 0 {
-                    let c = w * 64 + r.trailing_zeros() as usize;
-                    r &= r - 1;
-                    let q = cur[c];
-                    cur[c] = q + 1;
-                    unsafe {
-                        *ce.add(q) = row_hi | (s[c] as u32);
-                        *rp.add(m) = q as u32;
-                    }
+    // Count sparse entries per row in parallel, then prefix-sum into `roff`.
+    let mut row_sp_cnt = vec![0usize; nseq];
+    row_sp_cnt.par_iter_mut().enumerate().for_each(|(i, cnt)| {
+        let rm = &masks[i * 2 * w_words + w_words..(i + 1) * 2 * w_words];
+        let mut m = 0usize;
+        for w in 0..w_words {
+            let mut r = rm[w];
+            while r != 0 {
+                let c = w * 64 + r.trailing_zeros() as usize;
+                r &= r - 1;
+                if is_sparse[c] {
                     m += 1;
                 }
             }
         }
+        *cnt = m;
     });
+    let mut roff = vec![0usize; nseq + 1];
+    for i in 0..nseq {
+        roff[i + 1] = roff[i] + row_sp_cnt[i];
+    }
 
-    Some((coff, centry, roff, rpos))
+    let mut centry = vec![0u32; tot];
+    let mut row_sp = vec![SparseSpan { start: 0, end: 0, ch: 0 }; tot];
+    if tot > 0 {
+        let mut cursors: Vec<Vec<usize>> = vec![vec![0usize; l]; nthreads];
+        for c in 0..l {
+            if !is_sparse[c] {
+                continue;
+            }
+            let mut q = coff[c];
+            for t in 0..nthreads {
+                cursors[t][c] = q;
+                q += tcnts[t][c];
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct SendU32Ptr(*mut u32);
+        impl SendU32Ptr {
+            #[inline]
+            fn ptr(&self) -> *mut u32 {
+                self.0
+            }
+        }
+        unsafe impl Send for SendU32Ptr {}
+        unsafe impl Sync for SendU32Ptr {}
+
+        #[derive(Clone, Copy)]
+        struct SendSpanPtr(*mut SparseSpan);
+        impl SendSpanPtr {
+            #[inline]
+            fn ptr(&self) -> *mut SparseSpan {
+                self.0
+            }
+        }
+        unsafe impl Send for SendSpanPtr {}
+        unsafe impl Sync for SendSpanPtr {}
+
+        let ce_ptr = SendU32Ptr(centry.as_mut_ptr());
+        let sp_ptr = SendSpanPtr(row_sp.as_mut_ptr());
+
+        cursors.par_iter_mut().enumerate().for_each(|(t, cur)| {
+            let (r0, r1) = ranges[t];
+            let ce = ce_ptr.ptr();
+            let sp = sp_ptr.ptr();
+            for i in r0..r1 {
+                let s = &sequences[i];
+                let rm = &masks[i * 2 * w_words + w_words..(i + 1) * 2 * w_words];
+                let mut m = roff[i];
+                let row_hi = (i as u32) << 8;
+                for w in 0..w_words {
+                    let mut r = rm[w];
+                    while r != 0 {
+                        let c = w * 64 + r.trailing_zeros() as usize;
+                        r &= r - 1;
+                        if !is_sparse[c] {
+                            continue;
+                        }
+                        let q = cur[c];
+                        cur[c] = q + 1;
+                        let ch = s[c];
+                        unsafe {
+                            *ce.add(q) = row_hi | (ch as u32);
+                            *sp.add(m) = SparseSpan {
+                                start: (q + 1) as u32,
+                                end: coff[c + 1] as u32,
+                                ch,
+                            };
+                        }
+                        m += 1;
+                    }
+                }
+            }
+        });
+    }
+
+    Some((centry, roff, row_sp, nd, dcol, np32, dcode, dtab))
 }
 
-fn try_build_dense_cols(
+fn try_build_dense_cols_from_counts(
     sequences: &[Vec<u8>],
-    coff: &[usize],
+    col_cnt: &[usize],
     nseq: usize,
     l: usize,
     all_kinds: &[u8],
@@ -1566,15 +1841,17 @@ fn try_build_dense_cols(
             }
         }
     }
-    let mut kcode = [31u8; 128];
+    // 0x80-XOR vpshufb code: 0..15 -> 0x00..0x0f; 16..30 -> 0x80..0x8e; gap/pad -> 0x8f (maps to 0).
+    let mut kcode = [0x8fu8; 128];
     for (idx, &ch) in all_kinds.iter().enumerate() {
-        kcode[ch as usize] = idx as u8;
+        kcode[ch as usize] = if idx < 16 { idx as u8 } else { 0x80 | ((idx - 16) as u8) };
     }
 
+    let dense_thr = (nseq / 16).max(32);
     let mut dcol = vec![-1i32; l];
     let mut nd = 0usize;
     for c in 0..l {
-        if (coff[c + 1] - coff[c]) * 8 >= nseq {
+        if col_cnt[c] >= dense_thr && nd < MD_MAX_DENSE {
             dcol[c] = nd as i32;
             nd += 1;
         }
@@ -1585,8 +1862,7 @@ fn try_build_dense_cols(
 
     let np32 = (nseq + 31) & !31;
     let mut dtab = vec![0u8; 128 * 64];
-    for (a_idx, &ca) in all_kinds.iter().enumerate() {
-        let _ = a_idx;
+    for &ca in all_kinds {
         let tb = &mut dtab[(ca as usize) * 64..(ca as usize) * 64 + 64];
         for b_idx in 0..k2 {
             let cb = all_kinds[b_idx];
@@ -1597,8 +1873,7 @@ fn try_build_dense_cols(
         }
     }
 
-    let mut dcode = vec![31u8; nd * np32];
-    // Fill dense columns in parallel by dense-column index (disjoint slices of `dcode`).
+    let mut dcode = vec![0x8fu8; nd * np32];
     let dense_cols: Vec<(usize, usize)> = dcol
         .iter()
         .enumerate()
@@ -1779,6 +2054,8 @@ mod tests {
         let want = ref_dm(&seqs, &mat, &map, -1530);
         for (label, mode) in [
             ("auto_dense", MsaDistMode::default()),
+            ("forcent_tiled", MsaDistMode { force_nt: true, ..Default::default() }),
+            ("forcent_skip", MsaDistMode { force_nt: true, force_skip: true, ..Default::default() }),
             ("nodense", MsaDistMode { no_dense: true, ..Default::default() }),
             ("nolane", MsaDistMode { no_lane: true, ..Default::default() }),
             ("forceskip", MsaDistMode { force_skip: true, ..Default::default() }),
@@ -1788,6 +2065,19 @@ mod tests {
         ] {
             let got = msa_distance_matrix_fast_with_mode(&seqs, &mat, &map, -1530, mode).unwrap();
             assert_dm_bits(&got, &want, label);
+        }
+
+        // Also exercise odd nseq (67, not divisible by 4 or 32) across all 4
+        // row-pointer alignments with multi-tile NT streaming.
+        let odd_seqs = &seqs[..67];
+        let want_odd = ref_dm(odd_seqs, &mat, &map, -1530);
+        for (label, mode) in [
+            ("odd67_auto", MsaDistMode::default()),
+            ("odd67_forcent", MsaDistMode { force_nt: true, ..Default::default() }),
+            ("odd67_forcent_skip", MsaDistMode { force_nt: true, force_skip: true, ..Default::default() }),
+        ] {
+            let got = msa_distance_matrix_fast_with_mode(odd_seqs, &mat, &map, -1530, mode).unwrap();
+            assert_dm_bits(&got, &want_odd, label);
         }
     }
 }

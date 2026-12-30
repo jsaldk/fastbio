@@ -890,6 +890,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
         }
 
         let mut steps_done = 0usize;
+        let trace_path = std::env::var("RS_UPGMA_TRACE").ok();
         while steps_done < n - 1 {
             if min_score == f64::MAX {
                 break;
@@ -952,7 +953,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
             let left_len = node_height - tmplen[im_lo];
             let right_len = node_height - tmplen[jm_hi];
 
-            if let Ok(f) = std::env::var("RS_UPGMA_TRACE") {
+            if let Some(ref f) = trace_path {
                 use std::io::Write;
                 if let Ok(mut fp) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
                     let _ = writeln!(
