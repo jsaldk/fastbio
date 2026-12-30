@@ -1,0 +1,26 @@
+# BloodRust budgets and verification gates for famsa-fast.
+# Default `[profile.release]` remains unchanged; BloodRust uses opt-in `--profile bloodrust`.
+version = 1
+
+[budgets]
+max_compile_secs = 240
+max_binary_bytes = 6_291_456
+max_median_ms = 5000
+require_oracle_pass = true
+require_safety_comments = true
+
+[build]
+command = "FAMSA_SKIP_CUDA=1 RUSTFLAGS='-C target-cpu=native -C target-feature=-fma' cargo build --profile bloodrust --locked"
+
+[artifacts]
+binary = "target/bloodrust/famsa-fast"
+
+[bench]
+command = "./target/bloodrust/famsa-fast -t 16 INPUT.fa /dev/null"
+runs = 5
+
+[oracle]
+command = "FAMSA_SKIP_CUDA=1 cargo test --locked --quiet"
+
+[gate]
+miri = false

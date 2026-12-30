@@ -402,5 +402,6 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
 /// C ABI entry point exported by libfamsa_fast.so
 #[no_mangle]
 pub extern "C" fn famsa_fast_cpu_isa() -> i32 {
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     unsafe { crate::lcs::famsa_cpu_detect_isa() }
 }

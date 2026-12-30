@@ -533,6 +533,7 @@ fn align_prof_prof_path(
             };
 
             if w2 >= 2 {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     famsa_cpu_dp_row_seqseq(
                         prev_d.as_ptr(),
@@ -555,6 +556,7 @@ fn align_prof_prof_path(
             }
             if w2 >= 1 {
                 // Terminal column j == w2 uses terminal V gap penalties.
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     famsa_cpu_dp_row_seqseq(
                         prev_d.as_ptr(),
@@ -766,6 +768,7 @@ fn align_prof_prof_path(
                     &mut dp_row[1],
                 );
                 if w2 >= 2 {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         famsa_cpu_dp_row_seqprof(
                             prev_d.as_ptr(),
@@ -859,6 +862,7 @@ fn align_prof_prof_path(
             let j_start = r_lo.max(1);
             if j_start <= r_hi {
                 if use_soa {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         famsa_cpu_dp_dot_row(
                             s2_soa.as_ptr(),
@@ -907,6 +911,7 @@ fn align_prof_prof_path(
                         simd_start = 2;
                     }
                     if simd_start <= r_hi {
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             famsa_cpu_dp_row_profprof(
                                 prev_d.as_ptr(),

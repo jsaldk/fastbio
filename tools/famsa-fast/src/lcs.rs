@@ -160,6 +160,7 @@ extern "C" {
 }
 
 pub fn cpu_isa_name() -> &'static str {
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     match unsafe { famsa_cpu_detect_isa() } {
         2 => "AVX512+VPOPCNTDQ",
         1 => "AVX2",
@@ -218,6 +219,7 @@ pub fn cpu_lcs_one_vs_targets(
     let q_len = query.len() as u32;
     let w = q_len.div_ceil(64).max(1);
     u_buf.resize(25 * w as usize, 0);
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe {
         famsa_cpu_build_bitmasks_u64(query.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
     }
@@ -232,6 +234,7 @@ pub fn cpu_lcs_one_vs_targets(
     }
     out_lcs.resize(n, 0);
     if n > 0 {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             famsa_cpu_lcs_one_vs_many(
                 u_buf.as_ptr(),

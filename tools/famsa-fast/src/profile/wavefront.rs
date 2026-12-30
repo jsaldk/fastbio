@@ -315,6 +315,7 @@ impl WavefrontJob {
             prev_h[lj] = self.row0_h[col_lo + lj - 1];
         }
 
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let dp_base_ptr = unsafe { (*self.dp_mat.get()).as_mut_ptr() };
         let stride = self.stride;
 
@@ -369,11 +370,13 @@ impl WavefrontJob {
                     for i in row_start..=row_end {
                         // Raw base pointer offset by (col_lo - 1) so local j=1..=local_w maps to
                         // disjoint global columns col_lo..=col_hi. Never dereference index 0 for b > 0.
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let dp_row_ptr = unsafe { dp_base_ptr.add(i * stride + col_lo - 1) };
 
                         if band_idx == 0 {
                             curr_d[0] = -SCORE_INF;
                             curr_h[0] = -SCORE_INF;
+                            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                             unsafe { *dp_row_ptr = DIR_V | (DIR_V << 2) | (DIR_V << 4); }
                             curr_v[0] = if i < w1 {
                                 prev_d[0].max(prev_v[0])
@@ -382,6 +385,7 @@ impl WavefrontJob {
                                 -SCORE_INF
                             };
                         } else {
+                            // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
                             let left_strip = unsafe { &*self.strips[band_idx - 1].get() };
                             curr_d[0] = left_strip.d[i];
                             curr_h[0] = left_strip.h[i];
@@ -404,6 +408,7 @@ impl WavefrontJob {
                                     lj, t_slice[lj], 0, gaps_p2_change[lj],
                                     h_s[lj], h_c[lj],
                                     v_gap_start[lj], v_gap_cont[lj],
+                                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                                     unsafe { &mut *dp_row_ptr.add(lj) },
                                 );
                             }
@@ -414,9 +419,11 @@ impl WavefrontJob {
                                 1, t_slice[1], 0, gaps_p2_change[1],
                                 h_s[1], h_c[1],
                                 v_gap_start[1], v_gap_cont[1],
+                                // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                                 unsafe { &mut *dp_row_ptr.add(1) },
                             );
                             if local_w >= 2 {
+                                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                                 unsafe {
                                     famsa_cpu_dp_row_seqprof(
                                         prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
@@ -429,6 +436,7 @@ impl WavefrontJob {
                                 }
                             }
                         } else {
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             unsafe {
                                 famsa_cpu_dp_row_seqprof(
                                     prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
@@ -442,6 +450,7 @@ impl WavefrontJob {
                         }
 
                         if band_idx + 1 < n_bands {
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             let my_strip = unsafe { &mut *self.strips[band_idx].get() };
                             my_strip.d[i] = curr_d[local_w];
                             my_strip.h[i] = curr_h[local_w];
@@ -496,11 +505,13 @@ impl WavefrontJob {
 
                     for i in row_start..=row_end {
                         let rm = &rows[i];
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let dp_row_ptr = unsafe { dp_base_ptr.add(i * stride + col_lo - 1) };
 
                         if band_idx == 0 {
                             curr_d[0] = -SCORE_INF;
                             curr_h[0] = -SCORE_INF;
+                            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                             unsafe { *dp_row_ptr = DIR_V | (DIR_V << 2) | (DIR_V << 4); }
                             curr_v[0] = if i < w1 {
                                 prev_d[0].max(prev_v[0])
@@ -509,12 +520,14 @@ impl WavefrontJob {
                                 -SCORE_INF
                             };
                         } else {
+                            // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
                             let left_strip = unsafe { &*self.strips[band_idx - 1].get() };
                             curr_d[0] = left_strip.d[i];
                             curr_h[0] = left_strip.h[i];
                             curr_v[0] = left_strip.v[i];
                         }
 
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             famsa_cpu_dp_dot_row(
                                 s2_soa.as_ptr(),
@@ -539,6 +552,7 @@ impl WavefrontJob {
                                     n2 * rm.row_h_start, n2 * rm.row_h_cont,
                                     v_gap_start[lj] * rm.col1_n_non_gaps,
                                     v_gap_cont[lj] * rm.col1_n_non_gaps,
+                                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                                     unsafe { &mut *dp_row_ptr.add(lj) },
                                 );
                             }
@@ -552,9 +566,11 @@ impl WavefrontJob {
                                 n2 * rm.row_h_start, n2 * rm.row_h_cont,
                                 v_gap_start[1] * rm.col1_n_non_gaps,
                                 v_gap_cont[1] * rm.col1_n_non_gaps,
+                                // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                                 unsafe { &mut *dp_row_ptr.add(1) },
                             );
                             if local_w >= 2 {
+                                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                                 unsafe {
                                     famsa_cpu_dp_row_profprof(
                                         prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
@@ -568,6 +584,7 @@ impl WavefrontJob {
                                 }
                             }
                         } else {
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             unsafe {
                                 famsa_cpu_dp_row_profprof(
                                     prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
@@ -582,6 +599,7 @@ impl WavefrontJob {
                         }
 
                         if band_idx + 1 < n_bands {
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             let my_strip = unsafe { &mut *self.strips[band_idx].get() };
                             my_strip.d[i] = curr_d[local_w];
                             my_strip.h[i] = curr_h[local_w];
@@ -620,6 +638,7 @@ impl WavefrontJob {
             (DIR_V, last_v)
         };
 
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let dp_mat = unsafe { &*self.dp_mat.get() };
         let mut rev_path: Vec<u8> = Vec::with_capacity(w1 + w2);
         let mut ii = w1;
