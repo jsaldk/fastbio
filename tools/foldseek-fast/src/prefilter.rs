@@ -6,9 +6,28 @@
 use crate::fsdb::StructDb;
 use crate::matrix::{SubMatrix, ALPH};
 use crate::util::{detect_isa, effective_threads, par_for, par_map, Isa, SendPtr};
+use std::cell::UnsafeCell;
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicU32, Ordering as AOrd};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AOrd};
+use std::sync::{Mutex, OnceLock};
+
+struct SyncCell<T>(UnsafeCell<T>);
+unsafe impl<T: Send> Sync for SyncCell<T> {}
+impl<T> SyncCell<T> {
+    #[inline]
+    fn new(v: T) -> Self {
+        SyncCell(UnsafeCell::new(v))
+    }
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get_mut(&self) -> &mut T {
+        &mut *self.0.get()
+    }
+    #[inline]
+    unsafe fn get_ref(&self) -> &T {
+        &*self.0.get()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefHit {
@@ -338,7 +357,6 @@ impl SortedSub {
         let max_s = self.row_max[a0] + m12;
         if max_s < eff_min {
             return ExtRow {
-                min_score: eff_min,
                 score: Vec::new(),
                 index: Vec::new(),
             };
@@ -401,7 +419,6 @@ impl SortedSub {
             }
         }
         ExtRow {
-            min_score: eff_min,
             score: sc,
             index: ix,
         }
@@ -409,9 +426,39 @@ impl SortedSub {
 }
 
 struct ExtRow {
-    min_score: i16,
     score: Vec<i16>,
     index: Vec<u16>,
+}
+
+/// Shared lazy 3-mer expansion cache (built once per touched 3-mer down to `EXT_MIN_SCORE`,
+/// shared read-only across all worker threads and cascade steps via lock-free `OnceLock`).
+struct ExtCache3 {
+    sub: SortedSub,
+    rows: Box<[OnceLock<ExtRow>]>,
+}
+
+impl ExtCache3 {
+    fn new(m: &SubMatrix) -> Self {
+        let n = pow20(3);
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(OnceLock::new());
+        }
+        Self {
+            sub: SortedSub::new(m),
+            rows: v.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn max_score3(&self, kidx: usize) -> i16 {
+        self.sub.max_score3(kidx)
+    }
+
+    #[inline]
+    fn row(&self, kidx: usize) -> &ExtRow {
+        self.rows[kidx].get_or_init(|| self.sub.build_row3(kidx, EXT_MIN_SCORE))
+    }
 }
 
 /// Compact extended 2-mer matrix (400 x 400 max, < 0.6 MiB).
@@ -482,16 +529,15 @@ impl ExtMatrix2 {
 
 struct KmerGen<'a> {
     steps: Vec<usize>,
-    three: &'a SortedSub,
+    three: &'a ExtCache3,
     two: &'a ExtMatrix2,
-    cache3: Vec<Option<ExtRow>>,
     a: Vec<(i16, usize)>,
     b: Vec<(i16, usize)>,
     out: Vec<usize>,
 }
 
 impl<'a> KmerGen<'a> {
-    fn new(k: usize, three: &'a SortedSub, two: &'a ExtMatrix2) -> KmerGen<'a> {
+    fn new(k: usize, three: &'a ExtCache3, two: &'a ExtMatrix2) -> KmerGen<'a> {
         let t = k / 3;
         let mut steps: Vec<usize> = match k % 3 {
             0 => vec![3; t],
@@ -508,28 +554,13 @@ impl<'a> KmerGen<'a> {
             }
         };
         steps.reverse();
-        let need3 = steps.contains(&3);
-        let cache3 = if need3 { (0..pow20(3)).map(|_| None).collect() } else { Vec::new() };
         KmerGen {
             steps,
             three,
             two,
-            cache3,
             a: Vec::new(),
             b: Vec::new(),
             out: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn ensure_row3(&mut self, kidx: usize, cutoff: i16) {
-        let eff = cutoff.max(EXT_MIN_SCORE);
-        let rebuild = match &self.cache3[kidx] {
-            Some(r) => eff < r.min_score,
-            None => true,
-        };
-        if rebuild {
-            self.cache3[kidx] = Some(self.three.build_row3(kidx, eff));
         }
     }
 
@@ -555,11 +586,8 @@ impl<'a> KmerGen<'a> {
             rest[s - 1] = highest[s].wrapping_add(rest[s]);
         }
         let mut cutoff1 = threshold.wrapping_sub(rest[0]);
-        if self.steps[0] == 3 {
-            self.ensure_row3(kidx[0], cutoff1);
-        }
         let (s0, i0) = if self.steps[0] == 3 {
-            let r = self.cache3[kidx[0]].as_ref().unwrap();
+            let r = self.three.row(kidx[0]);
             (r.score.as_slice(), r.index.as_slice())
         } else {
             self.two.row(kidx[0])
@@ -574,25 +602,8 @@ impl<'a> KmerGen<'a> {
         for s in 0..ns - 1 {
             let pr = rest[s + 1];
             let pw = mult[s + 1];
-            let mut min_c2 = i16::MAX;
-            for &(si, _) in &self.a {
-                if si < cutoff1 {
-                    break;
-                }
-                let c2 = (threshold as i32 - si as i32 - pr as i32) as i16;
-                if c2 < min_c2 {
-                    min_c2 = c2;
-                }
-            }
-            if min_c2 == i16::MAX {
-                self.a.clear();
-                break;
-            }
-            if self.steps[s + 1] == 3 {
-                self.ensure_row3(kidx[s + 1], min_c2);
-            }
             let (ns_, ni) = if self.steps[s + 1] == 3 {
-                let r = self.cache3[kidx[s + 1]].as_ref().unwrap();
+                let r = self.three.row(kidx[s + 1]);
                 (r.score.as_slice(), r.index.as_slice())
             } else {
                 self.two.row(kidx[s + 1])
@@ -643,6 +654,122 @@ fn kmer_threshold_3di(sensitivity: f32, k: usize, self_score: i32) -> i32 {
     let frac = (0.96 - 0.043 * s).clamp(0.50, 0.95);
     let rel_thr = ((self_score as f64) * frac).round() as i32;
     abs_cap.min(rel_thr).max(8)
+}
+
+/// Extract unique `(km << 16 | smallest_pos)` per target using an L1 open-addressing hash table
+/// instead of O(L log L) sorting. Ascending `start` order guarantees the exact smallest `pos`
+/// per distinct k-mer (identical to `sort_unstable(); dedup_by_key(|e| e.0)`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn target_kmers_packed_dedup(
+    seq: &[u8],
+    raw: &[u8],
+    pat: &[usize],
+    span: usize,
+    seen_km: &mut Vec<u32>,
+    seen_gen: &mut Vec<u16>,
+    gen_id: &mut u16,
+    out: &mut Vec<u64>,
+) {
+    out.clear();
+    let slen = seq.len();
+    if slen < span {
+        return;
+    }
+    let last = slen - span;
+    let n_pos = last + 1;
+    let want_cap = (n_pos * 2).next_power_of_two().max(512);
+    if seen_km.len() < want_cap {
+        seen_km.resize(want_cap, 0);
+        seen_gen.resize(want_cap, 0);
+    }
+    let mask = want_cap - 1;
+    *gen_id = gen_id.wrapping_add(1);
+    if *gen_id == 0 {
+        seen_gen.fill(0);
+        *gen_id = 1;
+    }
+    let cur_gen = *gen_id;
+    let km_ptr = seen_km.as_mut_ptr();
+    let gen_ptr = seen_gen.as_mut_ptr();
+
+    if pat.len() == 6 {
+        let (p0, p1, p2, p3, p4, p5) = (pat[0], pat[1], pat[2], pat[3], pat[4], pat[5]);
+        for start in 0..=last {
+            unsafe {
+                let c0 = *seq.get_unchecked(start + p0);
+                let c1 = *seq.get_unchecked(start + p1);
+                let c2 = *seq.get_unchecked(start + p2);
+                let c3 = *seq.get_unchecked(start + p3);
+                let c4 = *seq.get_unchecked(start + p4);
+                let c5 = *seq.get_unchecked(start + p5);
+                if c0.max(c1).max(c2).max(c3).max(c4).max(c5) >= SEED_ALPH as u8 {
+                    continue;
+                }
+                if (*raw.get_unchecked(start + p0)).is_ascii_lowercase()
+                    || (*raw.get_unchecked(start + p1)).is_ascii_lowercase()
+                    || (*raw.get_unchecked(start + p2)).is_ascii_lowercase()
+                    || (*raw.get_unchecked(start + p3)).is_ascii_lowercase()
+                    || (*raw.get_unchecked(start + p4)).is_ascii_lowercase()
+                    || (*raw.get_unchecked(start + p5)).is_ascii_lowercase()
+                {
+                    continue;
+                }
+                let km = (c0 as u32)
+                    + 20 * ((c1 as u32)
+                        + 20 * ((c2 as u32)
+                            + 20 * ((c3 as u32) + 20 * ((c4 as u32) + 20 * (c5 as u32)))));
+                let mut slot = ((km.wrapping_mul(0x9E37_79B1)) >> 16) as usize & mask;
+                loop {
+                    let g = *gen_ptr.add(slot);
+                    if g != cur_gen {
+                        *gen_ptr.add(slot) = cur_gen;
+                        *km_ptr.add(slot) = km;
+                        out.push(((km as u64) << 16) | (start as u16 as u64));
+                        break;
+                    }
+                    if *km_ptr.add(slot) == km {
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+    } else {
+        let mut kmer = [0u8; 8];
+        for start in 0..=last {
+            let mut skip = false;
+            for (d, &p) in pat.iter().enumerate() {
+                let c = seq[start + p];
+                let r = raw[start + p];
+                if c >= SEED_ALPH as u8 || r.is_ascii_lowercase() {
+                    skip = true;
+                    break;
+                }
+                kmer[d] = c;
+            }
+            if skip {
+                continue;
+            }
+            let km = kmer_index(&kmer[..pat.len()]) as u32;
+            let mut slot = ((km.wrapping_mul(0x9E37_79B1)) >> 16) as usize & mask;
+            unsafe {
+                loop {
+                    let g = *gen_ptr.add(slot);
+                    if g != cur_gen {
+                        *gen_ptr.add(slot) = cur_gen;
+                        *km_ptr.add(slot) = km;
+                        out.push(((km as u64) << 16) | (start as u16 as u64));
+                        break;
+                    }
+                    if *km_ptr.add(slot) == km {
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+    }
 }
 
 fn target_kmers(seq: &[u8], raw: &[u8], pat: &[usize], span: usize, out: &mut Vec<(u32, u16)>) {
@@ -705,15 +832,57 @@ fn diag_ungapped_score(prof: &[i8], qlen: usize, t: &[u8], diag: i32) -> i32 {
     best
 }
 
-fn cached_ext_matrices() -> &'static (SortedSub, ExtMatrix2) {
-    static CACHE: std::sync::OnceLock<(SortedSub, ExtMatrix2)> = std::sync::OnceLock::new();
+fn cached_ext_matrices() -> &'static (ExtCache3, ExtMatrix2) {
+    static CACHE: OnceLock<(ExtCache3, ExtMatrix2)> = OnceLock::new();
     CACHE.get_or_init(|| {
         let m = SubMatrix::mat3di(2.0);
-        (SortedSub::new(&m), ExtMatrix2::new(&m, EXT_MIN_SCORE))
+        (ExtCache3::new(&m), ExtMatrix2::new(&m, EXT_MIN_SCORE))
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_popcnt() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| is_x86_feature_detected!("popcnt"))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn filter_rank_select_popcnt(kms: &[u32], nonempty: &[u64], ranks: &[u32], out_ranks: &mut [u32; 32]) -> usize {
+    let mut words = [0u64; 32];
+    let mut ws = [0u32; 32];
+    let mut bits = [0u8; 32];
+    let mut nh = 0usize;
+    for &km in kms {
+        let km_u = km as usize;
+        let w = km_u >> 6;
+        let word = *nonempty.get_unchecked(w);
+        let bit = (km_u & 63) as u8;
+        if (word >> bit) & 1 != 0 {
+            std::arch::x86_64::_mm_prefetch(ranks.as_ptr().add(w) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            *words.get_unchecked_mut(nh) = word;
+            *ws.get_unchecked_mut(nh) = w as u32;
+            *bits.get_unchecked_mut(nh) = bit;
+            nh += 1;
+        }
+    }
+    for m in 0..nh {
+        let w = *ws.get_unchecked(m) as usize;
+        let word = *words.get_unchecked(m);
+        let bit = *bits.get_unchecked(m);
+        let below = word & ((1u64 << bit) - 1);
+        *out_ranks.get_unchecked_mut(m) = *ranks.get_unchecked(w) + below.count_ones();
+    }
+    nh
+}
+
 enum KmerIndex {
+    Compact {
+        nonempty: Vec<u64>,
+        ranks: Vec<u32>,
+        offsets: Vec<u32>,
+        entries: Vec<KmerEntry>,
+    },
     Direct {
         offsets: Vec<u32>,
         entries: Vec<KmerEntry>,
@@ -730,6 +899,18 @@ impl KmerIndex {
     #[inline]
     fn get(&self, km: usize) -> &[KmerEntry] {
         match self {
+            KmerIndex::Compact { nonempty, ranks, offsets, entries } => {
+                let w = km >> 6;
+                let b = km & 63;
+                let word = unsafe { *nonempty.get_unchecked(w) };
+                if (word >> b) & 1 == 0 {
+                    return &[];
+                }
+                let r = unsafe { *ranks.get_unchecked(w) } as usize + (word & ((1u64 << b) - 1)).count_ones() as usize;
+                let a = unsafe { *offsets.get_unchecked(r) } as usize;
+                let e = unsafe { *offsets.get_unchecked(r + 1) } as usize;
+                unsafe { entries.get_unchecked(a..e) }
+            }
             KmerIndex::Direct { offsets, entries } => {
                 let a = offsets[km] as usize;
                 let b = offsets[km + 1] as usize;
@@ -754,9 +935,215 @@ impl KmerIndex {
     }
 }
 
+#[inline]
+fn pack_rec(seq: u32, pos: u16, km_lo: u32) -> u64 {
+    ((seq as u64) << 34) | ((pos as u64) << 18) | (km_lo as u64)
+}
+
+#[allow(clippy::uninit_vec)]
 fn build_kmer_index(t: &StructDb, pat: &[usize], span: usize, tsize: usize, threads: usize) -> KmerIndex {
     let nt = t.n();
-    // Use compact hashed CSR for small/medium DBs to avoid allocating & scanning 256 MiB (64M buckets)
+    let k = pat.len();
+    let tot_res = t.total_residues();
+
+    // Rank-Select compact MSD CSR for k == 6 (covers both 5k cluster DBs and 195k CATH50):
+    // 8 MiB `nonempty` L3 occupancy filter + 4 MiB `ranks` + `4 * unique_kmers` B compact `offsets`
+    // (cuts 256 MiB -> ~56 MiB on 195k CATH50, eliminates 2nd target_kmers pass & 60M atomics,
+    // and rejects 80-99% of empty k-mer probes in L3 cache!).
+    if k == 6 && nt < (1 << 30) && tot_res <= 64_000_000 {
+        let threads = threads.max(1).min(nt.max(1));
+        let bshift: u32 = 16;
+        let bmask: u32 = (1u32 << bshift) - 1;
+        let blen: usize = 1usize << bshift;
+        let nb: usize = tsize.div_ceil(blen);
+        debug_assert_eq!(tsize % 64, 0);
+        debug_assert_eq!(blen % 64, 0);
+
+        let per = nt.div_ceil(threads);
+        let mut t_buckets: Vec<Vec<Vec<u64>>> = (0..threads)
+            .map(|_| (0..nb).map(|_| Vec::new()).collect())
+            .collect();
+
+        std::thread::scope(|s| {
+            for (tid, buckets) in t_buckets.iter_mut().enumerate() {
+                let lo = (tid * per).min(nt);
+                let hi = ((tid + 1) * per).min(nt);
+                s.spawn(move || {
+                    let mut tmp: Vec<u64> = Vec::with_capacity(1024);
+                    let mut seen_km: Vec<u32> = Vec::new();
+                    let mut seen_gen: Vec<u16> = Vec::new();
+                    let mut gen_id = 0u16;
+                    for seq in lo..hi {
+                        target_kmers_packed_dedup(
+                            t.ss(seq),
+                            t.ss_ascii(seq),
+                            pat,
+                            span,
+                            &mut seen_km,
+                            &mut seen_gen,
+                            &mut gen_id,
+                            &mut tmp,
+                        );
+                        let seq32 = seq as u32;
+                        for &kv in &tmp {
+                            let km = (kv >> 16) as u32;
+                            let pos = kv as u16;
+                            let b = (km >> bshift) as usize;
+                            unsafe {
+                                buckets.get_unchecked_mut(b).push(pack_rec(seq32, pos, km & bmask));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut b_off = vec![0usize; nb + 1];
+        let mut total = 0usize;
+        for (b, bo) in b_off.iter_mut().enumerate().take(nb) {
+            *bo = total;
+            for tb in &t_buckets {
+                total += tb[b].len();
+            }
+        }
+        b_off[nb] = total;
+        assert!(total < u32::MAX as usize, "prefilter index exceeds 2^32 entries");
+
+        let n_words = tsize >> 6;
+        let mut nonempty: Vec<u64> = vec![0u64; n_words];
+        let mut ranks: Vec<u32> = vec![0u32; n_words];
+        let mut entries: Vec<KmerEntry> = Vec::with_capacity(total);
+        unsafe { entries.set_len(total) };
+        let b_offs: Vec<SyncCell<Vec<u32>>> = (0..nb).map(|_| SyncCell::new(Vec::new())).collect();
+
+        let ep = SendPtr(entries.as_mut_ptr());
+        let np = SendPtr(nonempty.as_mut_ptr());
+        let rp = SendPtr(ranks.as_mut_ptr());
+        let tb_ref = &t_buckets;
+        let bo_ref = &b_off;
+        let b_offs_ref = &b_offs;
+
+        let next_b = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let ep = &ep;
+                let np = &np;
+                let rp = &rp;
+                let next_b = &next_b;
+                s.spawn(move || {
+                    let mut cnt = vec![0u32; blen];
+                    loop {
+                        let b = next_b.fetch_add(1, AOrd::Relaxed);
+                        if b >= nb {
+                            break;
+                        }
+                        let base_entry = bo_ref[b] as u32;
+                        let end_entry = bo_ref[b + 1] as u32;
+                        if base_entry == end_entry {
+                            continue;
+                        }
+                        let km_base = b * blen;
+                        let km_cnt = (tsize - km_base).min(blen);
+                        cnt[..km_cnt].fill(0);
+                        for tb in tb_ref {
+                            for &r in &tb[b] {
+                                cnt[(r & bmask as u64) as usize] += 1;
+                            }
+                        }
+                        let word_base = km_base >> 6;
+                        let n_bwords = km_cnt >> 6;
+                        let mut sum = base_entry;
+                        let mut local_ne = 0u32;
+                        let local_offs = unsafe { b_offs_ref[b].get_mut() };
+                        local_offs.reserve(((end_entry - base_entry) as usize).min(km_cnt));
+                        for w in 0..n_bwords {
+                            let mut mask = 0u64;
+                            let base_i = w << 6;
+                            unsafe { *rp.0.add(word_base + w) = local_ne };
+                            for bit in 0..64 {
+                                let c_ref = &mut cnt[base_i + bit];
+                                let c = *c_ref;
+                                *c_ref = sum;
+                                if c != 0 {
+                                    mask |= 1u64 << bit;
+                                    local_offs.push(sum);
+                                    local_ne += 1;
+                                    sum += c;
+                                }
+                            }
+                            if mask != 0 {
+                                unsafe { *np.0.add(word_base + w) = mask };
+                            }
+                        }
+                        for tb in tb_ref {
+                            for &r in &tb[b] {
+                                let lo = (r & bmask as u64) as usize;
+                                let slot = cnt[lo] as usize;
+                                cnt[lo] = (slot + 1) as u32;
+                                let seq = (r >> 34) as u32;
+                                let pos = ((r >> 18) & 0xFFFF) as u16;
+                                unsafe { *ep.0.add(slot) = KmerEntry { seq, pos } };
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        drop(t_buckets);
+
+        let mut b_ne_off = vec![0usize; nb + 1];
+        let mut total_ne = 0usize;
+        for (b, slot) in b_ne_off.iter_mut().enumerate().take(nb) {
+            *slot = total_ne;
+            total_ne += unsafe { b_offs[b].get_ref().len() };
+        }
+        b_ne_off[nb] = total_ne;
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(total_ne + 1);
+        unsafe { offsets.set_len(total_ne + 1) };
+        offsets[total_ne] = total as u32;
+
+        let op = SendPtr(offsets.as_mut_ptr());
+        let rp = SendPtr(ranks.as_mut_ptr());
+        let b_ne_ref = &b_ne_off;
+        let next_b = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let op = &op;
+                let rp = &rp;
+                let next_b = &next_b;
+                s.spawn(move || loop {
+                    let b = next_b.fetch_add(1, AOrd::Relaxed);
+                    if b >= nb {
+                        break;
+                    }
+                    let lo_offs = unsafe { b_offs_ref[b].get_ref() };
+                    if lo_offs.is_empty() {
+                        continue;
+                    }
+                    let ne_base = b_ne_ref[b];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(lo_offs.as_ptr(), op.0.add(ne_base), lo_offs.len());
+                    }
+                    let add = ne_base as u32;
+                    if add != 0 {
+                        let km_base = b * blen;
+                        let km_cnt = (tsize - km_base).min(blen);
+                        let word_base = km_base >> 6;
+                        let n_bwords = km_cnt >> 6;
+                        let r_slice = unsafe { std::slice::from_raw_parts_mut(rp.0.add(word_base), n_bwords) };
+                        for r in r_slice.iter_mut() {
+                            *r += add;
+                        }
+                    }
+                });
+            }
+        });
+        drop(b_offs);
+        return KmerIndex::Compact { nonempty, ranks, offsets, entries };
+    }
+
+    // Use compact hashed CSR for small/medium DBs (k != 6)
     if nt <= 32_768 {
         let per_thread: Vec<Mutex<Vec<(u32, u32, u16)>>> =
             (0..threads).map(|_| Mutex::new(Vec::with_capacity(4096))).collect();
@@ -897,57 +1284,73 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
 
     #[derive(Clone, Copy)]
     #[repr(C)]
-    struct TargetSlot {
-        gen_id: u32,
-        last_diag: u16,
+    struct ColdSlot {
+        cand_gen: u32,
         scored_diag: u16,
+        _pad: u16,
         best_score: i32,
         best_diag: i32,
     }
 
-    // Per-thread query workspace (packed 16-byte AoS TargetSlot cuts L3 cache misses ~4x)
+    // Split hot/cold per-thread query state: 4-byte `hot` (`(gid16 << 16) | last_diag`) fits in
+    // L3 across all 8 threads (~6 MiB total on 195k CATH50 vs 25 MiB AoS!), touching `cold` only
+    // on actual double-hits (~1-2% of postings).
     struct QWs<'a> {
         gen: KmerGen<'a>,
         bias: Vec<f32>,
         prof: Vec<i8>,
-        slots: Vec<TargetSlot>,
+        hot: Vec<u32>,
+        cold: Vec<ColdSlot>,
         cand_ids: Vec<u32>,
-        gen_id: u32,
+        gid16: u16,
+        gid_full: u32,
     }
     let wss: Vec<Mutex<Option<QWs>>> = (0..threads).map(|_| Mutex::new(None)).collect();
+    #[cfg(target_arch = "x86_64")]
+    let use_popcnt = has_popcnt();
 
-    let res = par_map(nq, threads, 4, |th, qi| {
+    let res = par_map(nq, threads, 1, |th, qi| {
         let mut guard = wss[th].lock().unwrap();
         let ws = guard.get_or_insert_with(|| QWs {
             gen: KmerGen::new(k, three, two),
             bias: Vec::new(),
             prof: Vec::new(),
-            slots: vec![
-                TargetSlot {
-                    gen_id: 0,
-                    last_diag: 0,
+            hot: vec![0u32; nt],
+            cold: vec![
+                ColdSlot {
+                    cand_gen: 0,
                     scored_diag: u16::MAX,
+                    _pad: 0,
                     best_score: 0,
                     best_diag: 0,
                 };
                 nt
             ],
             cand_ids: Vec::with_capacity(1024),
-            gen_id: 0,
+            gid16: 0,
+            gid_full: 0,
         });
-        ws.gen_id = ws.gen_id.wrapping_add(1);
-        if ws.gen_id == 0 {
-            for s in &mut ws.slots {
-                s.gen_id = 0;
-            }
-            ws.gen_id = 1;
+        ws.gid16 = ws.gid16.wrapping_add(1);
+        if ws.gid16 == 0 {
+            ws.hot.fill(0);
+            ws.gid16 = 1;
         }
-        let gid = ws.gen_id;
+        ws.gid_full = ws.gid_full.wrapping_add(1);
+        if ws.gid_full == 0 {
+            for c in &mut ws.cold {
+                c.cand_gen = 0;
+            }
+            ws.gid_full = 1;
+        }
+        let gid16 = ws.gid16;
+        let gid_hi = (gid16 as u32) << 16;
+        let gid_full = ws.gid_full;
         ws.cand_ids.clear();
 
         let qss = q.ss(qi);
         let qraw = q.ss_ascii(qi);
         let qlen = qss.len();
+        let ql = qlen as f32;
         if p.comp_bias_corr {
             diag_mat.local_bias_correction(qss, &mut ws.bias, p.comp_bias_corr_scale * 0.15);
         } else {
@@ -963,9 +1366,149 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
             }
         }
 
+        let QWs {
+            ref mut gen,
+            ref bias,
+            ref prof,
+            ref mut hot,
+            ref mut cold,
+            ref mut cand_ids,
+            ..
+        } = *ws;
+
+        let mut process_entries = |entries: &[KmerEntry], i_u16: u16| {
+            for e in entries {
+                let tid = e.seq as usize;
+                let diag_u16 = i_u16.wrapping_sub(e.pos);
+                let hslot = unsafe { hot.get_unchecked_mut(tid) };
+                let v = *hslot;
+                if (v >> 16) as u16 != gid16 {
+                    *hslot = gid_hi | (diag_u16 as u32);
+                } else {
+                    let last_d = v as u16;
+                    if last_d == diag_u16 || (last_d.wrapping_sub(diag_u16) as i16).abs() <= 1 {
+                        if (p.same_db && tid == qi) || !can_be_covered(p.cov, p.cov_mode, ql, t.len[tid] as f32) {
+                            continue;
+                        }
+                        let d = diag_u16 as i16 as i32;
+                        let cs = unsafe { cold.get_unchecked_mut(tid) };
+                        if cs.cand_gen != gid_full {
+                            cs.cand_gen = gid_full;
+                            cs.best_score = 0;
+                            cs.best_diag = d;
+                            cs.scored_diag = u16::MAX;
+                            cand_ids.push(tid as u32);
+                        }
+                        if p.diag_score {
+                            if cs.scored_diag != diag_u16 {
+                                cs.scored_diag = diag_u16;
+                                let sc = diag_ungapped_score(prof, qlen, t.ss(tid), d);
+                                if sc > cs.best_score {
+                                    cs.best_score = sc;
+                                    cs.best_diag = d;
+                                }
+                            }
+                        } else {
+                            cs.best_score += 1;
+                            cs.best_diag = d;
+                        }
+                    } else {
+                        *hslot = gid_hi | (diag_u16 as u32);
+                    }
+                }
+            }
+        };
+
+        let mut process_batch = |kms: &[u32], i_u16: u16| {
+            if let KmerIndex::Compact { nonempty, ranks, offsets, entries } = &kindex {
+                let mut hits_r = [0u32; 32];
+                let nh;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if use_popcnt {
+                        nh = unsafe { filter_rank_select_popcnt(kms, nonempty, ranks, &mut hits_r) };
+                    } else {
+                        let mut c = 0usize;
+                        for &km in kms {
+                            let km_u = km as usize;
+                            let w = km_u >> 6;
+                            let word = unsafe { *nonempty.get_unchecked(w) };
+                            let bit = km_u & 63;
+                            if (word >> bit) & 1 != 0 {
+                                hits_r[c] = unsafe { *ranks.get_unchecked(w) } + (word & ((1u64 << bit) - 1)).count_ones();
+                                c += 1;
+                            }
+                        }
+                        nh = c;
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let mut c = 0usize;
+                    for &km in kms {
+                        let km_u = km as usize;
+                        let w = km_u >> 6;
+                        let word = unsafe { *nonempty.get_unchecked(w) };
+                        let bit = km_u & 63;
+                        if (word >> bit) & 1 != 0 {
+                            hits_r[c] = unsafe { *ranks.get_unchecked(w) } + (word & ((1u64 << bit) - 1)).count_ones();
+                            c += 1;
+                        }
+                    }
+                    nh = c;
+                }
+                if nh == 0 {
+                    return;
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    let p_lim = nh.min(8);
+                    for m in 0..p_lim {
+                        std::arch::x86_64::_mm_prefetch(
+                            offsets.as_ptr().add(*hits_r.get_unchecked(m) as usize) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                let mut spans = [(0u32, 0u32); 32];
+                #[allow(clippy::needless_range_loop)]
+                for m in 0..nh {
+                    #[cfg(target_arch = "x86_64")]
+                    if m + 8 < nh {
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                offsets.as_ptr().add(*hits_r.get_unchecked(m + 8) as usize) as *const i8,
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
+                    let r = unsafe { *hits_r.get_unchecked(m) } as usize;
+                    let a = unsafe { *offsets.get_unchecked(r) };
+                    let b = unsafe { *offsets.get_unchecked(r + 1) };
+                    spans[m] = (a, b);
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            entries.as_ptr().add(a as usize) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+                for &(a, b) in &spans[..nh] {
+                    process_entries(unsafe { entries.get_unchecked(a as usize..b as usize) }, i_u16);
+                }
+            } else {
+                for &km in kms {
+                    process_entries(kindex.get(km as usize), i_u16);
+                }
+            }
+        };
+
         let mut kmer = [0u8; 8];
         let mut single_hit_fallback = false;
+        let fast_k6 = !p.exact_kmer && k == 6;
         if qlen >= span {
+            let mut kbatch = [0u32; 32];
             for i in 0..=qlen - span {
                 let mut skip = false;
                 let mut bc = 0.0f32;
@@ -978,58 +1521,71 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
                     }
                     kmer[d] = c;
                     self_sc += kmer_mat.sub[c as usize][c as usize] as i32;
-                    bc += ws.bias[i + po];
+                    bc += bias[i + po];
                 }
                 if skip {
                     continue;
                 }
                 let base_thr = kmer_threshold_3di(p.sensitivity, k, self_sc);
                 let thr = (base_thr - (bc * 1.5).round() as i32).max(4) as i16;
-                let exact_idx;
-                let klist: &[usize] = if p.exact_kmer {
-                    exact_idx = [kmer_index(&kmer[..k])];
-                    &exact_idx
-                } else {
-                    ws.gen.generate(&kmer[..k], thr, max_kmer_list);
-                    if ws.gen.out.is_empty() {
-                        exact_idx = [kmer_index(&kmer[..k])];
-                        &exact_idx
-                    } else {
-                        &ws.gen.out
+                let i_u16 = i as u16;
+                if p.exact_kmer {
+                    kbatch[0] = kmer_index(&kmer[..k]) as u32;
+                    process_batch(&kbatch[..1], i_u16);
+                } else if fast_k6 {
+                    // Direct 3+3 expansion into 32-way batched Rank-Select lookup (zero Vec churn).
+                    let k0 = kmer[0] as usize + 20 * (kmer[1] as usize + 20 * kmer[2] as usize);
+                    let k1 = kmer[3] as usize + 20 * (kmer[4] as usize + 20 * kmer[5] as usize);
+                    let s1_max = three.max_score3(k1);
+                    let cutoff1 = thr.wrapping_sub(s1_max);
+                    let r0 = three.row(k0);
+                    let r1 = three.row(k1);
+                    let (s0, i0) = (r0.score.as_slice(), r0.index.as_slice());
+                    let (s1, i1) = (r1.score.as_slice(), r1.index.as_slice());
+                    let mut gen_cnt = 0usize;
+                    let mut nb = 0usize;
+                    'k6: for p_i in 0..s0.len() {
+                        let sp = s0[p_i];
+                        if sp < cutoff1 {
+                            break;
+                        }
+                        let cutoff2 = (thr as i32 - sp as i32) as i16;
+                        let ki = i0[p_i] as u32;
+                        for j in 0..s1.len() {
+                            if gen_cnt >= max_kmer_list || s1[j] < cutoff2 {
+                                break;
+                            }
+                            gen_cnt += 1;
+                            kbatch[nb] = ki + (i1[j] as u32) * 8000;
+                            nb += 1;
+                            if nb == 32 {
+                                process_batch(&kbatch[..32], i_u16);
+                                nb = 0;
+                            }
+                        }
+                        if gen_cnt >= max_kmer_list {
+                            break 'k6;
+                        }
                     }
-                };
-                for &km in klist {
-                    for e in kindex.get(km) {
-                        let tid = e.seq as usize;
-                        let diag_u16 = (i as u16).wrapping_sub(e.pos);
-                        let slot = unsafe { ws.slots.get_unchecked_mut(tid) };
-                        if slot.gen_id != gid {
-                            slot.gen_id = gid;
-                            slot.last_diag = diag_u16;
-                            slot.best_score = -1; // -1 = single hit seen, not yet double-hit scored
-                            slot.best_diag = diag_u16 as i16 as i32;
-                        } else if slot.last_diag == diag_u16 || (slot.last_diag.wrapping_sub(diag_u16) as i16).abs() <= 1 {
-                            let d = diag_u16 as i16 as i32;
-                            if slot.best_score < 0 {
-                                ws.cand_ids.push(tid as u32);
-                                slot.best_score = 0;
-                                slot.scored_diag = u16::MAX;
+                    if nb > 0 {
+                        process_batch(&kbatch[..nb], i_u16);
+                    }
+                    if gen_cnt == 0 {
+                        kbatch[0] = (k0 + k1 * 8000) as u32;
+                        process_batch(&kbatch[..1], i_u16);
+                    }
+                } else {
+                    gen.generate(&kmer[..k], thr, max_kmer_list);
+                    if gen.out.is_empty() {
+                        kbatch[0] = kmer_index(&kmer[..k]) as u32;
+                        process_batch(&kbatch[..1], i_u16);
+                    } else {
+                        for chunk in gen.out.chunks(32) {
+                            let n = chunk.len();
+                            for (m, &km) in chunk.iter().enumerate() {
+                                kbatch[m] = km as u32;
                             }
-                            if p.diag_score {
-                                if slot.scored_diag != diag_u16 {
-                                    slot.scored_diag = diag_u16;
-                                    let sc = diag_ungapped_score(&ws.prof, qlen, t.ss(tid), d);
-                                    if sc > slot.best_score {
-                                        slot.best_score = sc;
-                                        slot.best_diag = d;
-                                    }
-                                }
-                            } else {
-                                slot.best_score += 1;
-                                slot.best_diag = d;
-                            }
-                        } else {
-                            slot.last_diag = diag_u16;
+                            process_batch(&kbatch[..n], i_u16);
                         }
                     }
                 }
@@ -1038,25 +1594,18 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
             single_hit_fallback = true;
         }
 
-        let ql = qlen as f32;
-        let mut hits = Vec::with_capacity(ws.cand_ids.len() + 1);
+        let mut hits = Vec::with_capacity(cand_ids.len() + 1);
         if p.same_db && qi < nt {
             hits.push(PrefHit { target: qi as u32, score: 65535, diag: 0 });
         }
-        for &tid in &ws.cand_ids {
+        for &tid in cand_ids.iter() {
             let ti = tid as usize;
-            if p.same_db && ti == qi {
-                continue;
-            }
-            if !can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32) {
-                continue;
-            }
-            let slot = ws.slots[ti];
-            if !p.diag_score || slot.best_score >= p.min_ungapped_score {
+            let cs = cold[ti];
+            if !p.diag_score || cs.best_score >= p.min_ungapped_score {
                 hits.push(PrefHit {
                     target: tid,
-                    score: slot.best_score,
-                    diag: slot.best_diag,
+                    score: cs.best_score,
+                    diag: cs.best_diag,
                 });
             }
         }
@@ -1069,7 +1618,7 @@ pub fn kmer_prefilter_cpu(q: &StructDb, t: &StructDb, p: &PrefParams) -> Vec<Vec
                 if !can_be_covered(p.cov, p.cov_mode, ql, t.len[ti] as f32) {
                     continue;
                 }
-                let sc = diag_ungapped_score(&ws.prof, qlen, t.ss(ti), 0);
+                let sc = diag_ungapped_score(prof, qlen, t.ss(ti), 0);
                 if sc >= p.min_ungapped_score {
                     hits.push(PrefHit { target: ti as u32, score: sc, diag: 0 });
                 }
