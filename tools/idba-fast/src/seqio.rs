@@ -76,6 +76,11 @@ impl Default for ReadLib {
 }
 
 pub fn load_reads_fastx(path: &Path) -> Result<ReadLib, String> {
+    let gz = is_gzip_file(path)
+        .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    if !gz {
+        return load_reads_fastx_streaming(path);
+    }
     let raw = gzip::read_file_maybe_gzip(path)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
     let mut lib = ReadLib::new();
@@ -95,15 +100,155 @@ pub fn load_reads_fastx(path: &Path) -> Result<ReadLib, String> {
             ));
         }
     }
+    drop(raw);
 
-    // Single bulk SIMD encode over all bases concatenated.
     lib.data = simd::encode_2bit(&ascii_buf);
+    drop(ascii_buf);
     lib.offsets.reserve(lens.len());
     let mut off = 0usize;
     for l in lens {
         off += l;
         lib.offsets.push(off);
     }
+    Ok(lib)
+}
+
+fn load_reads_fastx_streaming(path: &Path) -> Result<ReadLib, String> {
+    let f = File::open(path)
+        .map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    let file_len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut br = BufReader::with_capacity(1 << 18, f);
+
+    let mut lib = ReadLib::new();
+    lib.data.reserve(file_len / 2 + 64);
+
+    let mut line = Vec::with_capacity(512);
+    let first_byte = loop {
+        line.clear();
+        let n = br
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("read error in {}: {}", path.display(), e))?;
+        if n == 0 {
+            return Ok(lib);
+        }
+        trim_line_end(&mut line);
+        if let Some(&b) = line.iter().find(|&&c| !c.is_ascii_whitespace()) {
+            break b;
+        }
+    };
+
+    let mut batch_ascii = Vec::with_capacity(1 << 20);
+    let mut enc_scratch = Vec::with_capacity(1 << 20);
+    let flush_batch = |batch: &mut Vec<u8>, scratch: &mut Vec<u8>, data: &mut Vec<u8>| {
+        if !batch.is_empty() {
+            simd::encode_2bit_into(batch, scratch);
+            data.extend_from_slice(scratch);
+            batch.clear();
+        }
+    };
+
+    match first_byte {
+        b'>' => {
+            let mut cur_len = 0usize;
+            let mut in_seq = true;
+            loop {
+                line.clear();
+                let n = br
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| format!("read error in {}: {}", path.display(), e))?;
+                if n == 0 {
+                    break;
+                }
+                trim_line_end(&mut line);
+                if line.is_empty() {
+                    continue;
+                }
+                if line[0] == b'>' {
+                    if in_seq {
+                        let prev = *lib.offsets.last().unwrap_or(&0);
+                        lib.offsets.push(prev + cur_len);
+                        cur_len = 0;
+                    }
+                    in_seq = true;
+                } else if in_seq {
+                    batch_ascii.extend_from_slice(&line);
+                    cur_len += line.len();
+                    if batch_ascii.len() >= (1 << 20) {
+                        flush_batch(&mut batch_ascii, &mut enc_scratch, &mut lib.data);
+                    }
+                }
+            }
+            if in_seq {
+                let prev = *lib.offsets.last().unwrap_or(&0);
+                lib.offsets.push(prev + cur_len);
+            }
+        }
+        b'@' => {
+            // `line` already holds the first '@' header line.
+            let mut have_header = true;
+            loop {
+                if !have_header {
+                    line.clear();
+                    let n = br
+                        .read_until(b'\n', &mut line)
+                        .map_err(|e| format!("read error in {}: {}", path.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    trim_line_end(&mut line);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line[0] != b'@' {
+                        return Err("malformed FASTQ: expected '@' header line".to_string());
+                    }
+                }
+                have_header = false;
+
+                line.clear();
+                if br
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| format!("read error in {}: {}", path.display(), e))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated after header".to_string());
+                }
+                trim_line_end(&mut line);
+                batch_ascii.extend_from_slice(&line);
+                let prev = *lib.offsets.last().unwrap_or(&0);
+                lib.offsets.push(prev + line.len());
+                if batch_ascii.len() >= (1 << 20) {
+                    flush_batch(&mut batch_ascii, &mut enc_scratch, &mut lib.data);
+                }
+
+                line.clear();
+                if br
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| format!("read error in {}: {}", path.display(), e))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated before '+' line".to_string());
+                }
+                line.clear();
+                if br
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| format!("read error in {}: {}", path.display(), e))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated before quality line".to_string());
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "unrecognized FASTA/FASTQ header byte 0x{:02x} in {}",
+                other,
+                path.display()
+            ));
+        }
+    }
+
+    flush_batch(&mut batch_ascii, &mut enc_scratch, &mut lib.data);
     Ok(lib)
 }
 

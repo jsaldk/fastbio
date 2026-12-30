@@ -171,3 +171,110 @@ fn test_fail_closed_cli() {
     ]);
     assert_ne!(rc3, 0);
 }
+
+#[test]
+fn test_multik_k81_kmer3_and_error_reads_determinism() {
+    let base = std::env::temp_dir().join(format!("idba_fast_k81_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bases = b"ACGT";
+    let mut state = 0xDEAD_BEEF_1357_2468u64;
+    let mut next_u64 = || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+    let mut ref_seq = Vec::with_capacity(4000);
+    for _ in 0..4000 {
+        ref_seq.push(bases[((next_u64() >> 32) & 3) as usize]);
+    }
+    let comp = |b: u8| match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'A',
+    };
+
+    let fa_path = base.join("pe.fa");
+    let mut fa = String::new();
+    let read_len = 125usize;
+    let ins = 350usize;
+    // Generate enough bases (>200k) to exercise the 2-pass SeenFilter + Kmer3 (k=81) path.
+    let n_pairs = 1000usize;
+    for i in 0..n_pairs {
+        let pos = (next_u64() as usize) % (ref_seq.len() - ins);
+        let mut r1 = ref_seq[pos..pos + read_len].to_vec();
+        let mut r2: Vec<u8> = ref_seq[pos + ins - read_len..pos + ins]
+            .iter()
+            .rev()
+            .map(|&b| comp(b))
+            .collect();
+        for r in [&mut r1, &mut r2] {
+            for b in r.iter_mut() {
+                if (next_u64() % 500) == 0 {
+                    let cur = match *b {
+                        b'A' => 0usize,
+                        b'C' => 1,
+                        b'G' => 2,
+                        _ => 3,
+                    };
+                    *b = bases[(cur + 1 + ((next_u64() >> 16) as usize % 3)) & 3];
+                }
+            }
+        }
+        fa.push_str(&format!(
+            ">r{}/1\n{}\n>r{}/2\n{}\n",
+            i,
+            std::str::from_utf8(&r1).unwrap(),
+            i,
+            std::str::from_utf8(&r2).unwrap()
+        ));
+    }
+    std::fs::write(&fa_path, fa).unwrap();
+
+    let out1 = base.join("out1");
+    let out4 = base.join("out4");
+    for (out, t) in [(&out1, 1usize), (&out4, 4usize)] {
+        run_idba_ud(&IdbaConfig {
+            read_path: fa_path.to_string_lossy().into(),
+            long_read_path: None,
+            out_dir: out.to_string_lossy().into(),
+            mink: 21,
+            maxk: 81,
+            step: 20,
+            min_count: 2,
+            min_support: 1,
+            seed_kmer: 30,
+            min_contig: 200,
+            similar: 0.95,
+            min_pairs: 3,
+            no_bubble: false,
+            no_coverage: false,
+            num_threads: t,
+            device: DeviceMode::Cpu,
+        })
+        .unwrap();
+    }
+
+    let c1 = std::fs::read_to_string(out1.join("contig.fa")).unwrap();
+    let c4 = std::fs::read_to_string(out4.join("contig.fa")).unwrap();
+    let s1 = std::fs::read_to_string(out1.join("scaffold.fa")).unwrap();
+    let s4 = std::fs::read_to_string(out4.join("scaffold.fa")).unwrap();
+    assert_eq!(c1, c4, "1t vs 4t k=21..81 contigs must be bit-exact");
+    assert_eq!(s1, s4, "1t vs 4t k=21..81 scaffolds must be bit-exact");
+    let max_len = c1
+        .lines()
+        .filter(|l| !l.starts_with('>'))
+        .map(|l| l.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_len >= 3800,
+        "expected >= 3800 bp contig on 4kb error-PE genome at k=21..81, got {}",
+        max_len
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
