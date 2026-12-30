@@ -268,5 +268,11 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     if members == 0 && !data.is_empty() {
         return Err("not a valid gzip stream".into());
     }
+    if pos < data.len() {
+        return Err(format!(
+            "truncated or invalid trailing gzip member at byte offset {pos} ({} trailing bytes)",
+            data.len() - pos
+        ));
+    }
     Ok(out)
 }

@@ -647,8 +647,73 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Dense match cap (>65,536 raw seed matches in a single <=512 target batch under --more-sensitive):
-    // verifies bounded-RSS fallback stays bit-exact and order-exact vs scalar.
+    #[cfg(target_arch = "x86_64")]
+    extern "C" {
+        fn df_avx2_reset_test_stats();
+        fn df_avx2_read_test_stats(
+            fallbacks: *mut u64,
+            normal_batches: *mut u64,
+            peak_combined_bytes: *mut u64,
+        );
+    }
+
+    // Truncated multi-member gzip (complete member 1 + truncated <18B member 2) MUST fail closed
+    // before DB creation rather than silently dropping member 2.
+    {
+        use diamond_fast::inflate::gunzip;
+        // Minimal valid gzip stored-block helper (RFC 1952) for deterministic multi-member fixture.
+        fn make_gzip_member(payload: &[u8]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = 0xFFFF_FFFFu32;
+                for &b in data {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            let len = payload.len() as u16;
+            let nlen = !len;
+            let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+            gz.push(0x01); // final stored deflate block
+            gz.extend_from_slice(&len.to_le_bytes());
+            gz.extend_from_slice(&nlen.to_le_bytes());
+            gz.extend_from_slice(payload);
+            gz.extend_from_slice(&crc32(payload).to_le_bytes());
+            gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            gz
+        }
+        let m1 = make_gzip_member(b">m1\nMKTAYIAK\n");
+        let m2 = make_gzip_member(b">m2\nGVLSLVAA\n");
+        let mut both = m1.clone();
+        both.extend_from_slice(&m2);
+        let ok = gunzip(&both).expect("valid 2-member gzip must decompress");
+        assert_eq!(ok, b">m1\nMKTAYIAK\n>m2\nGVLSLVAA\n");
+
+        // Complete member 1 + 10-byte truncated member 2 (<18B guard!) MUST fail closed
+        let mut trunc = m1.clone();
+        trunc.extend_from_slice(&m2[..10]);
+        let err = gunzip(&trunc).expect_err("truncated 2nd gzip member must fail closed");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+
+        let dir = std::env::temp_dir().join(format!("df_trunc_gz_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let gz_path = dir.join("trunc_multi.fa.gz");
+        std::fs::write(&gz_path, &trunc).unwrap();
+        let f_err = match diamond_fast::fasta::load_fasta_threads(&gz_path, 4, false) {
+            Ok(_) => panic!("load_fasta_threads must fail closed on truncated multi-member gzip"),
+            Err(e) => e,
+        };
+        assert!(f_err.contains("truncated"), "unexpected fasta error: {f_err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Dense match cap (>65,536 POST-PRUNE buffered seed matches in batch 1 under --more-sensitive):
+    // 5 identical query copies against 512 near-identical targets guarantees >=66,415 post-prune
+    // buffered matches in batch 1 (forcing scalar fallback), followed by batch 2 (88 targets,
+    // ordinary AVX2 batch). Asserts actual fallback >= 1, subsequent AVX2 batch >= 1, combined
+    // matches+sorted allocation <= 2 MiB, and exact bit/order parity vs scalar.
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         let aa = b"ARNDCQEGHILKMFPSTWYV";
@@ -663,11 +728,13 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         for _ in 0..220 {
             base.push(aa[(next() % 20) as usize]);
         }
-        let q_fa = format!(">q0\n{}\n", std::str::from_utf8(&base).unwrap());
+        let base_str = std::str::from_utf8(&base).unwrap();
+        let mut q_fa = String::new();
+        for qi in 0..5usize {
+            q_fa.push_str(&format!(">q{qi}\n{base_str}\n"));
+        }
         let qset = parse_fasta_bytes(q_fa.as_bytes()).unwrap();
 
-        // 256 near-identical targets -> ~256 * 16 shapes * ~180 matches = >700k raw matches in one batch
-        // (far above DF_AVX2_MAX_BATCH_MATCHES = 65,536), plus a second batch to verify AVX2 resumes cleanly.
         let mut t_fa = String::new();
         for i in 0..600usize {
             let mut s = base.clone();
@@ -697,19 +764,30 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         };
         let mut hits_scalar = Vec::new();
         let mut hits_avx2 = Vec::new();
+        let mut fallbacks = 0u64;
+        let mut normal_batches = 0u64;
+        let mut peak_bytes = 0u64;
         unsafe {
             df_scan_targets_scalar(
                 &ctx, tset.seqs.as_ptr(), tset.offsets.as_ptr(), tset.lengths.as_ptr(),
                 0, tset.len() as u32, push_test_hit,
                 (&mut hits_scalar as *mut Vec<UngappedHit>) as *mut std::ffi::c_void,
             );
+            df_avx2_reset_test_stats();
             df_scan_targets_avx2(
                 &ctx, tset.seqs.as_ptr(), tset.offsets.as_ptr(), tset.lengths.as_ptr(),
                 0, tset.len() as u32, push_test_hit,
                 (&mut hits_avx2 as *mut Vec<UngappedHit>) as *mut std::ffi::c_void,
             );
+            df_avx2_read_test_stats(&mut fallbacks, &mut normal_batches, &mut peak_bytes);
         }
-        assert_eq!(hits_scalar.len(), 600);
+        assert!(fallbacks >= 1, "dense batch 1 must trigger >=1 scalar fallback after prev-residue pruning, got {fallbacks}");
+        assert!(normal_batches >= 1, "ordinary batch 2 must execute >=1 AVX2 batch after fallback, got {normal_batches}");
+        assert!(
+            peak_bytes <= 2 * 1024 * 1024,
+            "combined matches+sorted scratch must stay <= 2 MiB, got {peak_bytes} bytes"
+        );
+        assert_eq!(hits_scalar.len(), 3000);
         assert_eq!(hits_scalar, hits_avx2, "dense-cap fallback must be bit-exact and order-exact vs scalar");
     }
 }

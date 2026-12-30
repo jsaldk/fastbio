@@ -252,6 +252,33 @@ static inline int df_collect_bloom_hit_avx2(
     return 0;
 }
 
+static uint64_t g_df_avx2_dense_fallbacks = 0;
+static uint64_t g_df_avx2_normal_batches = 0;
+static uint64_t g_df_avx2_peak_combined_bytes = 0;
+
+void df_avx2_reset_test_stats(void) {
+    __atomic_store_n(&g_df_avx2_dense_fallbacks, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_df_avx2_normal_batches, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_df_avx2_peak_combined_bytes, 0, __ATOMIC_RELAXED);
+}
+
+void df_avx2_read_test_stats(
+    uint64_t* fallbacks,
+    uint64_t* normal_batches,
+    uint64_t* peak_combined_bytes) {
+    if (fallbacks) *fallbacks = __atomic_load_n(&g_df_avx2_dense_fallbacks, __ATOMIC_RELAXED);
+    if (normal_batches) *normal_batches = __atomic_load_n(&g_df_avx2_normal_batches, __ATOMIC_RELAXED);
+    if (peak_combined_bytes) *peak_combined_bytes = __atomic_load_n(&g_df_avx2_peak_combined_bytes, __ATOMIC_RELAXED);
+}
+
+static inline void df_avx2_record_peak_bytes(size_t cap_matches, size_t cap_sorted) {
+    uint64_t bytes = (uint64_t)(cap_matches + cap_sorted) * (uint64_t)sizeof(DfBatchMatchAvx2);
+    uint64_t cur = __atomic_load_n(&g_df_avx2_peak_combined_bytes, __ATOMIC_RELAXED);
+    while (bytes > cur && !__atomic_compare_exchange_n(
+            &g_df_avx2_peak_combined_bytes, &cur, bytes, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
 void df_scan_targets_avx2(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,
@@ -560,6 +587,8 @@ void df_scan_targets_avx2(
         if (batch_dense_cap) {
             /* Dense batch exceeded DF_AVX2_MAX_BATCH_MATCHES: process this batch with zero-buffer
              * exact scalar scan to keep per-worker RSS strictly bounded, then continue AVX2. */
+            __atomic_fetch_add(&g_df_avx2_dense_fallbacks, 1, __ATOMIC_RELAXED);
+            df_avx2_record_peak_bytes(cap_matches, cap_sorted);
             df_scan_targets_scalar(
                 ctx, t_seqs, t_offsets, t_lengths, batch_start_tid, tid_cur, emit, emit_ctx);
             continue;
@@ -581,6 +610,9 @@ void df_scan_targets_avx2(
 
         if (n_matches > cap_sorted) {
             size_t ncap = n_matches + 1024;
+            if (ncap > (size_t)DF_AVX2_MAX_BATCH_MATCHES) {
+                ncap = (size_t)DF_AVX2_MAX_BATCH_MATCHES;
+            }
             DfBatchMatchAvx2* np = (DfBatchMatchAvx2*)realloc(sorted, ncap * sizeof(DfBatchMatchAvx2));
             if (!np) {
                 oom_fallback = 1;
@@ -590,6 +622,8 @@ void df_scan_targets_avx2(
             sorted = np;
             cap_sorted = ncap;
         }
+        df_avx2_record_peak_bytes(cap_matches, cap_sorted);
+        __atomic_fetch_add(&g_df_avx2_normal_batches, 1, __ATOMIC_RELAXED);
         for (size_t m = 0; m < n_matches; m++) {
             uint32_t bi = matches[m].tid_rel;
             sorted[tid_counts[bi]++] = matches[m];
