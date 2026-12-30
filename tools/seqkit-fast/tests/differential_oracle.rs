@@ -880,3 +880,124 @@ fn sigpipe_exits_cleanly_matching_stock_seqkit_without_stderr_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn fastgz_mixed_bgzf_and_ordinary_gzip_over_128k_matches_1t() {
+    let dir = temp_dir("mixed_bgzf_gzip");
+    let mut mixed = Vec::new();
+    for i in 0..6 {
+        let mut p = Vec::new();
+        p.extend_from_slice(format!(">bgzf_{}\n", i).as_bytes());
+        for j in 0..500 {
+            let b = b"ACGTN"[(i * 7 + j * 13) % 5];
+            p.extend_from_slice(&[b; 50]);
+            p.push(b'\n');
+        }
+        mixed.extend_from_slice(&make_bgzf_block(&p));
+    }
+    for m in 0..2 {
+        let mut p = Vec::new();
+        let mut state: u64 = 0x9e3779b97f4a7c15u64 ^ (m as u64 + 1);
+        p.extend_from_slice(format!(">plain_gz_{}\n", m).as_bytes());
+        for _ in 0..220_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            p.push(b"ACGT"[(state & 3) as usize]);
+        }
+        p.push(b'\n');
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&p).unwrap();
+        mixed.extend_from_slice(&enc.finish().unwrap());
+    }
+    mixed.extend_from_slice(&make_bgzf_block(b">tail_bgzf\nTTTTCCCCAAAAGGGG\n"));
+    mixed.extend_from_slice(&make_bgzf_block(b""));
+    assert!(mixed.len() > 128 * 1024);
+
+    let fpath = dir.join("mixed.fa.gz");
+    fs::write(&fpath, &mixed).unwrap();
+
+    for cmd in ["stats", "fx2tab"] {
+        let mut c1 = Command::new(bin_path());
+        c1.args([cmd, "-j", "1", fpath.to_str().unwrap()]);
+        let o1 = run_with_timeout(c1, Duration::from_secs(20));
+        assert!(o1.status.success(), "1t {} failed: {}", cmd, String::from_utf8_lossy(&o1.stderr));
+
+        let mut c4 = Command::new(bin_path());
+        c4.args([cmd, "-j", "4", fpath.to_str().unwrap()]);
+        let o4 = run_with_timeout(c4, Duration::from_secs(20));
+        assert!(
+            o4.status.success(),
+            "4t {} MUST handle mixed BGZF+gzip >128 KiB cleanly, stderr={}",
+            cmd,
+            String::from_utf8_lossy(&o4.stderr)
+        );
+        assert_eq!(o1.stdout, o4.stdout, "4t {} output must match 1t byte-for-byte", cmd);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fastgz_multimember_early_inprocess_drop_never_deadlocks() {
+    let dir = temp_dir("early_drop_deadlock");
+    let mut mm = Vec::new();
+    let mut big_member = Vec::new();
+    for i in 0..40_000 {
+        big_member.extend_from_slice(format!(">big_{}\n", i).as_bytes());
+        big_member.extend_from_slice(b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n");
+    }
+    assert!(big_member.len() > 3 * 1024 * 1024);
+    for _ in 0..4 {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&big_member).unwrap();
+        mm.extend_from_slice(&enc.finish().unwrap());
+    }
+    assert!(mm.len() > 128 * 1024);
+    let fpath = dir.join("early_drop_mm.fa.gz");
+    fs::write(&fpath, &mm).unwrap();
+
+    for _ in 0..3 {
+        let mut c = Command::new(bin_path());
+        c.args(["sample", "-n", "1", "-j", "4", fpath.to_str().unwrap()]);
+        let out = run_with_timeout(c, Duration::from_secs(10));
+        assert!(
+            out.status.success(),
+            "early in-process drop on multi-member >3MiB front member failed/hung: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fx2tab_large_single_record_streams_exact_at_1t_and_4t() {
+    let dir = temp_dir("fx2tab_large_single_rec");
+    let mut raw = Vec::with_capacity(18 * 1024 * 1024);
+    raw.extend_from_slice(b">chr1_huge_single_record\n");
+    let line = b"ACGTACGTNNACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC\n";
+    for _ in 0..210_000 {
+        raw.extend_from_slice(line);
+    }
+    let fa_path = dir.join("chr1.fa");
+    fs::write(&fa_path, &raw).unwrap();
+
+    let mut c1 = Command::new(bin_path());
+    c1.args(["fx2tab", "-j", "1", fa_path.to_str().unwrap()]);
+    let o1 = run_with_timeout(c1, Duration::from_secs(20));
+    assert!(o1.status.success(), "1t fx2tab failed: {}", String::from_utf8_lossy(&o1.stderr));
+
+    let mut c4 = Command::new(bin_path());
+    c4.args(["fx2tab", "-j", "4", fa_path.to_str().unwrap()]);
+    let o4 = run_with_timeout(c4, Duration::from_secs(20));
+    assert!(o4.status.success(), "4t fx2tab failed: {}", String::from_utf8_lossy(&o4.stderr));
+    assert_eq!(o1.stdout.len(), o4.stdout.len());
+    assert_eq!(o1.stdout, o4.stdout, "4t streaming fx2tab must match 1t byte-for-byte on >16 MiB single record");
+
+    let _ = fs::remove_dir_all(&dir);
+}

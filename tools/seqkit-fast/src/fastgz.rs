@@ -722,16 +722,24 @@ struct BgzfJob {
 #[cfg(unix)]
 fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> ParallelGzReader {
     let cap = (threads * 2).max(8);
+    let max_ahead = (threads * 2 + 4).max(8) as u64;
     let (out_tx, out_rx) = chan::bounded::<StreamMsg>(cap);
     let (free_tx, free_rx) = chan::bounded::<Vec<u8>>(cap + threads + 4);
     let consumer_closed = Arc::new(AtomicBool::new(false));
     let consumer_closed_bg = consumer_closed.clone();
     let first_err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let first_err_bg = first_err.clone();
+    let window_gate = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let window_gate_bg = window_gate.clone();
+    let window_gate_cb = window_gate.clone();
+    let on_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        window_gate_cb.1.notify_all();
+    });
 
     let handle = thread::spawn(move || {
         let worker_failed = AtomicBool::new(false);
         let total_blocks = Mutex::new(None::<u64>);
+        let fallback_pos = Mutex::new(None::<u64>);
         let (job_tx, job_rx) = chan::bounded::<BgzfJob>(cap);
         let (res_tx, res_rx) = chan::bounded::<Result<(u64, Vec<u8>), ()>>(cap);
 
@@ -740,11 +748,16 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
         thread::scope(|s| {
             // Feeder thread reads 2 MiB compressed slabs sequentially via pread and slices exact
             // BGZF blocks with strict header/FHCRC/bsize validation.
+            // If a valid non-BGZF gzip member (missing BC subfield) is encountered (e.g. mixed
+            // BGZF + ordinary gzip concatenation), the feeder stops cleanly at that exact byte
+            // offset so the stream continues seamlessly via ordered generic gzip decoding.
             let file_f = &file;
             let cc_f = &consumer_closed_bg;
             let wf_f = &worker_failed;
             let err_f = &first_err_bg;
             let tot_f = &total_blocks;
+            let fb_f = &fallback_pos;
+            let wg_f = &window_gate_bg;
             let res_tx_wake = res_tx.clone();
             s.spawn(move || {
                 let _jtx = job_tx;
@@ -760,6 +773,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                         Ok(n) => n,
                         Err(e) => {
                             record_worker_error(wf_f, err_f, e);
+                            wg_f.1.notify_all();
                             let _ = res_tx_wake.try_send(Err(()));
                             return;
                         }
@@ -770,6 +784,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             err_f,
                             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading BGZF"),
                         );
+                        wg_f.1.notify_all();
                         let _ = res_tx_wake.try_send(Err(()));
                         return;
                     }
@@ -777,22 +792,17 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
 
                     let mut ranges = Vec::new();
                     let mut p = 0usize;
+                    let mut hit_non_bgzf: Option<u64> = None;
                     while p < slab_vec.len() {
                         match parse_gzip_header(&slab_vec[p..]) {
                             Ok(hdr) => {
                                 let bs = match hdr.bsize {
                                     Some(bs) => bs,
                                     None => {
-                                        record_worker_error(
-                                            wf_f,
-                                            err_f,
-                                            io::Error::new(
-                                                io::ErrorKind::InvalidData,
-                                                "missing BGZF BC subfield",
-                                            ),
-                                        );
-                                        let _ = res_tx_wake.try_send(Err(()));
-                                        return;
+                                        // Valid RFC 1952 gzip header without BGZF BC subfield:
+                                        // hand off cleanly to ordered generic gzip stream from here.
+                                        hit_non_bgzf = Some(file_pos + (p as u64));
+                                        break;
                                     }
                                 };
                                 if p + bs <= slab_vec.len() {
@@ -807,6 +817,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                                             "truncated BGZF block",
                                         ),
                                     );
+                                    wg_f.1.notify_all();
                                     let _ = res_tx_wake.try_send(Err(()));
                                     return;
                                 } else {
@@ -820,37 +831,60 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             }
                             Err(e) => {
                                 record_worker_error(wf_f, err_f, header_err_to_io(e));
+                                wg_f.1.notify_all();
                                 let _ = res_tx_wake.try_send(Err(()));
                                 return;
                             }
                         }
                     }
 
-                    if p == 0 {
+                    if p == 0 && hit_non_bgzf.is_none() {
                         record_worker_error(
                             wf_f,
                             err_f,
                             io::Error::new(io::ErrorKind::InvalidData, "invalid BGZF block framing"),
                         );
+                        wg_f.1.notify_all();
                         let _ = res_tx_wake.try_send(Err(()));
                         return;
                     }
 
-                    let slab = Arc::new(slab_vec);
-                    for (start, end) in ranges {
-                        if cc_f.load(Ordering::Acquire) || wf_f.load(Ordering::Acquire) {
-                            return;
+                    if !ranges.is_empty() {
+                        let slab = Arc::new(slab_vec);
+                        for (start, end) in ranges {
+                            // Bound in-flight + pending blocks end-to-end through ordered consumption.
+                            {
+                                let mut exp = wg_f.0.lock().unwrap();
+                                while next_idx >= (*exp).saturating_add(max_ahead)
+                                    && !cc_f.load(Ordering::Acquire)
+                                    && !wf_f.load(Ordering::Acquire)
+                                {
+                                    exp = wg_f.1.wait(exp).unwrap();
+                                }
+                            }
+                            if cc_f.load(Ordering::Acquire) || wf_f.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let job = BgzfJob {
+                                idx: next_idx,
+                                slab: slab.clone(),
+                                start,
+                                end,
+                            };
+                            next_idx += 1;
+                            if _jtx.send(job).is_err() {
+                                return;
+                            }
                         }
-                        let job = BgzfJob {
-                            idx: next_idx,
-                            slab: slab.clone(),
-                            start,
-                            end,
-                        };
-                        next_idx += 1;
-                        if _jtx.send(job).is_err() {
-                            return;
+                    }
+                    if let Some(fb_off) = hit_non_bgzf {
+                        if let Ok(mut g) = fb_f.lock() {
+                            *g = Some(fb_off);
                         }
+                        if let Ok(mut g) = tot_f.lock() {
+                            *g = Some(next_idx);
+                        }
+                        return;
                     }
                     file_pos += p as u64;
                 }
@@ -867,6 +901,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                 let cc_w = &consumer_closed_bg;
                 let wf_w = &worker_failed;
                 let err_w = &first_err_bg;
+                let wg_w = &window_gate_bg;
                 s.spawn(move || {
                     let mut dec = Decompress::new(false);
                     while let Ok(job) = jrx.recv() {
@@ -885,6 +920,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             }
                             Err(e) => {
                                 record_worker_error(wf_w, err_w, e);
+                                wg_w.1.notify_all();
                                 let _ = rtx.try_send(Err(()));
                                 break;
                             }
@@ -897,7 +933,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
 
             // Ordered collector: stops immediately on consumer_closed or worker_failed,
             // drops res_rx BEFORE scope joins so blocked workers unblock cleanly,
-            // and NEVER swallows a worker error behind a queued Ok result.
+            // notifies window_gate on every ordered consumption, and NEVER swallows a worker error.
             let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
             while let Ok(msg) = res_rx.recv() {
                 if consumer_closed_bg.load(Ordering::Acquire) || worker_failed.load(Ordering::Acquire) {
@@ -906,6 +942,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                 match msg {
                     Ok((idx, buf)) => {
                         pending.insert(idx, buf);
+                        let mut advanced = false;
                         while let Some(ready) = pending.remove(&expected) {
                             if worker_failed.load(Ordering::Acquire) {
                                 break;
@@ -915,6 +952,13 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                                 break;
                             }
                             expected += 1;
+                            advanced = true;
+                        }
+                        if advanced {
+                            if let Ok(mut exp) = window_gate_bg.0.lock() {
+                                *exp = expected;
+                            }
+                            window_gate_bg.1.notify_all();
                         }
                     }
                     Err(()) => {
@@ -924,6 +968,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
             }
             drop(pending);
             drop(res_rx);
+            window_gate_bg.1.notify_all();
         });
 
         // All feeder and worker threads have now joined.
@@ -940,14 +985,47 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
             .flatten()
             .map(|tot| tot == expected)
             .unwrap_or(false);
-        if all_done {
-            let _ = out_tx.send(StreamMsg::Eof);
-        } else {
+        if !all_done {
             let _ = out_tx.send(StreamMsg::Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "BGZF parallel stream ended before all blocks were decoded",
             )));
+            return;
         }
+
+        // If a valid non-BGZF gzip member appeared mid-stream, decode the remainder sequentially
+        // via FastGzStreamReader so mixed BGZF + ordinary gzip concatenations work transparently.
+        if let Some(fb_off) = fallback_pos.into_inner().ok().flatten() {
+            if fb_off < file_len {
+                let pread = PreadReader {
+                    file: &file,
+                    pos: fb_off,
+                    end: file_len,
+                };
+                let mut stream = FastGzStreamReader::new(BufReader::with_capacity(READ_BUF_BYTES, pread));
+                loop {
+                    if consumer_closed_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut buf = vec![0u8; CHUNK_BYTES];
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            if out_tx.send(StreamMsg::Chunk(buf)).is_err() {
+                                consumer_closed_bg.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = out_tx.send(StreamMsg::Err(e));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = out_tx.send(StreamMsg::Eof);
     });
 
     ParallelGzReader {
@@ -955,7 +1033,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
         free_tx,
         max_recycle_cap: BGZF_MAX_BLOCK_SIZE,
         consumer_closed,
-        on_close: None,
+        on_close: Some(on_close),
         first_err,
         cur: Vec::new(),
         pos: 0,
@@ -1625,23 +1703,36 @@ where
 #[cfg(unix)]
 fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) -> ParallelGzReader {
     let out_cap = 8;
-    let free_cap = (AHEAD_BYTE_BUDGET / CHUNK_BYTES) + FRONT_MAX_CHUNKS + 8;
+    // Scale per-reader ahead budget with thread count so low-thread (-j 2/-j 4) and multi-file
+    // parallel `stats` stay tightly bounded while -j 16 retains full 60 MiB throughput ceiling.
+    let per_reader_budget = threads
+        .saturating_mul(4 * 1024 * 1024)
+        .clamp(8 * 1024 * 1024, AHEAD_BYTE_BUDGET);
+    let free_cap = (per_reader_budget / CHUNK_BYTES) + FRONT_MAX_CHUNKS + 8;
     let (out_tx, out_rx) = chan::bounded::<StreamMsg>(out_cap);
     let (free_tx, free_rx) = chan::bounded::<Vec<u8>>(free_cap);
     let consumer_closed = Arc::new(AtomicBool::new(false));
     let consumer_closed_bg = consumer_closed.clone();
     let first_err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let first_err_bg = first_err.clone();
-    let budget = Arc::new(ByteBudget::new(AHEAD_BYTE_BUDGET));
+    let budget = Arc::new(ByteBudget::new(per_reader_budget));
     let budget_bg = budget.clone();
     let queue = Arc::new(CandidateQueue::new(file.clone(), file_len, threads));
     let queue_bg = queue.clone();
+    let active_front: Arc<Mutex<Option<Arc<MemberSlot>>>> = Arc::new(Mutex::new(None));
+    let active_front_bg = active_front.clone();
 
     let budget_cb = budget.clone();
     let queue_cb = queue.clone();
+    let active_front_cb = active_front.clone();
     let on_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         budget_cb.close();
         queue_cb.close();
+        if let Ok(g) = active_front_cb.lock() {
+            if let Some(slot) = g.as_ref() {
+                slot.cvar.notify_all();
+            }
+        }
     });
 
     let free_tx_bg = free_tx.clone();
@@ -1656,6 +1747,7 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                 let file_w = &file;
                 let queue_w = &queue_bg;
                 let budget_w = &budget_bg;
+                let active_front_w = &active_front_bg;
                 let frx = free_rx.clone();
                 let ftx = free_tx_bg.clone();
                 let cc_w = &consumer_closed_bg;
@@ -1674,6 +1766,11 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                                 record_worker_error(wf_w, err_w, e);
                                 budget_w.close();
                                 queue_w.close();
+                                if let Ok(g) = active_front_w.lock() {
+                                    if let Some(front_slot) = g.as_ref() {
+                                        front_slot.cvar.notify_all();
+                                    }
+                                }
                                 break;
                             }
                         };
@@ -1820,6 +1917,9 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                 }
 
                 // Exact match: slot.pos == expected_pos. Stream chunks from slot directly to out_tx!
+                if let Ok(mut g) = active_front_bg.lock() {
+                    *g = Some(slot.clone());
+                }
                 let mut slot_consumed: Option<u64> = None;
                 let mut slot_inflated: usize = 0;
                 loop {
@@ -1865,10 +1965,14 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                         }
                         Some(Err(e)) => {
                             record_worker_error(&worker_failed, &first_err_bg, e);
+                            slot.cancel_and_drain(&budget_bg, &free_tx_bg);
                             break;
                         }
                         None => break,
                     }
+                }
+                if let Ok(mut g) = active_front_bg.lock() {
+                    *g = None;
                 }
 
                 if let Some(consumed) = slot_consumed {
@@ -1877,15 +1981,20 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                     if slot_inflated > 0 {
                         queue_bg.update_inflight_from_member_bytes(slot_inflated);
                     }
-                } else if !consumer_closed_bg.load(Ordering::Acquire) && !worker_failed.load(Ordering::Acquire) {
-                    record_worker_error(
-                        &worker_failed,
-                        &first_err_bg,
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "parallel multi-member slot terminated unexpectedly",
-                        ),
-                    );
+                } else {
+                    // Always cancel and wake the active front slot (already removed from queue_bg)
+                    // so a front worker parked on FRONT_MAX_CHUNKS can never deadlock at scope join.
+                    slot.cancel_and_drain(&budget_bg, &free_tx_bg);
+                    if !consumer_closed_bg.load(Ordering::Acquire) && !worker_failed.load(Ordering::Acquire) {
+                        record_worker_error(
+                            &worker_failed,
+                            &first_err_bg,
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "parallel multi-member slot terminated unexpectedly",
+                            ),
+                        );
+                    }
                     break;
                 }
 

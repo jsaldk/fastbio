@@ -799,18 +799,17 @@ pub fn try_fast_fasta_fx2tab_chunk(
     })
 }
 
-/// Zero-copy streaming SIMD FASTA fx2tab for `-j 1` on regular plain or `.gz` files (plain output).
-/// Returns `Ok(true)` if all inputs were handled via the streaming fast path; `Ok(false)`
-/// if not applicable (e.g. `threads > 1`, non-regular FIFO/pipe/process-subst, FASTQ, gzip output,
-/// stdin, or multiple files). For `threads > 1`, callers use the multi-threaded pipeline which
-/// overlaps decompression, SIMD formatting, and stdout writes.
+/// Bounded-memory streaming SIMD FASTA fx2tab for any `-j >= 1` on regular plain or `.gz` files
+/// (plain output). Never buffers full FASTA records (streams arbitrary single-record chromosomes
+/// in fixed 512 KiB blocks). For `threads > 1`, overlaps decompression/reading on a dedicated
+/// 2-slot double-buffered reader thread with SIMD formatting and direct writes, keeping RSS O(1).
 pub fn try_fast_fasta_fx2tab_stream_threads(
     files: &[String],
     out_path: &str,
     no_qual: bool,
     threads: usize,
 ) -> Result<bool, String> {
-    if threads > 1 || files.len() != 1 || files[0] == "-" || (out_path != "-" && is_gzip_path(out_path)) {
+    if files.len() != 1 || files[0] == "-" || (out_path != "-" && is_gzip_path(out_path)) {
         return Ok(false);
     }
     let path = &files[0];
@@ -840,7 +839,7 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
     let mut in_buf = vec![0u8; STREAM_BUF_BYTES];
     let is_gz = magic_n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
     let (mut reader, first_n): (Box<dyn Read + Send>, usize) = if is_gz {
-        let mut gz_reader = crate::io::open_regular_file_reader(file, true, 1)?;
+        let mut gz_reader = crate::io::open_regular_file_reader(file, true, threads.max(1))?;
         let n = read_full_block(&mut gz_reader, &mut in_buf)?;
         (gz_reader, n)
     } else {
@@ -870,11 +869,7 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
     let mut crlf_out = Vec::new();
     let mut out_used = 0usize;
 
-    let mut start = first_pos;
-    let mut n = first_n;
-    loop {
-        let slice = &in_buf[start..n];
-        start = 0;
+    let mut process_slice = |slice: &[u8]| -> Result<(), String> {
         if !pending_cr && memchr(b'\r', slice).is_none() {
             let mut pos = 0usize;
             while pos < slice.len() {
@@ -919,10 +914,78 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
                 crlf_out.clear();
             }
         }
-        n = read_full_block(&mut reader, &mut in_buf)?;
-        if n == 0 {
-            break;
+        Ok(())
+    };
+
+    if threads <= 1 {
+        let mut start = first_pos;
+        let mut n = first_n;
+        loop {
+            process_slice(&in_buf[start..n])?;
+            start = 0;
+            n = read_full_block(&mut reader, &mut in_buf)?;
+            if n == 0 {
+                break;
+            }
         }
+    } else {
+        // Overlap decompression/reading on a dedicated 2-slot double-buffered thread with
+        // streaming SIMD formatting and writes (total extra buffer <= 3 * 512 KiB = 1.5 MiB).
+        let (tx_data, rx_data) = crossbeam_channel::bounded::<Result<(Vec<u8>, usize), String>>(2);
+        let (tx_free, rx_free) = crossbeam_channel::bounded::<Vec<u8>>(3);
+        let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
+        let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
+
+        let loop_res: Result<(), String> = std::thread::scope(|s| {
+            s.spawn(move || {
+                while let Ok(mut buf) = rx_free.recv() {
+                    if buf.len() != STREAM_BUF_BYTES {
+                        buf.resize(STREAM_BUF_BYTES, 0);
+                    }
+                    match read_full_block(&mut reader, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx_data.send(Ok((buf, n))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx_data.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            if let Err(e) = process_slice(&in_buf[first_pos..first_n]) {
+                drop(rx_data);
+                drop(tx_free);
+                return Err(e);
+            }
+            let _ = tx_free.try_send(in_buf);
+
+            while let Ok(msg) = rx_data.recv() {
+                match msg {
+                    Ok((buf, n)) => {
+                        if let Err(e) = process_slice(&buf[..n]) {
+                            drop(rx_data);
+                            drop(tx_free);
+                            return Err(e);
+                        }
+                        let _ = tx_free.try_send(buf);
+                    }
+                    Err(e) => {
+                        drop(rx_data);
+                        drop(tx_free);
+                        return Err(e);
+                    }
+                }
+            }
+            drop(rx_data);
+            drop(tx_free);
+            Ok(())
+        });
+        loop_res?;
     }
 
     if out_used > 0 {
