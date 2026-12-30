@@ -19,6 +19,29 @@ static inline int32_t df_unpack_diag(uint64_t pk) {
     return (int32_t)(0xFFFFFFFFu - d_inv) - 0x40000000;
 }
 
+uint64_t df_mask_tantan_periods_scalar(const uint8_t* red, size_t len, uint32_t max_p) {
+    if (len < 36 || max_p < 4) return 0ULL;
+    if (max_p > 48) max_p = 48;
+    uint64_t mask = 0ULL;
+    for (uint32_t p = 4; p <= max_p; p++) {
+        int32_t cur = 0;
+        for (size_t i = p; i < len; i++) {
+            uint8_t a = red[i];
+            if (a < 13u && a == red[i - p]) {
+                cur += 3;
+                if (cur >= 58) {
+                    mask |= (1ULL << p);
+                    break;
+                }
+            } else if (cur > 0) {
+                cur -= 2;
+                if (cur < 0) cur = 0;
+            }
+        }
+    }
+    return mask;
+}
+
 void df_scan_targets_scalar(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,

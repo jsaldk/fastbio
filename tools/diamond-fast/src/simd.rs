@@ -27,6 +27,7 @@ type DfEmitHitFn = extern "C" fn(*mut c_void, UngappedHit);
 
 extern "C" {
     fn df_simd_isa_name() -> *const c_char;
+    fn df_mask_tantan_periods_dispatch(red: *const u8, len: usize, max_p: u32) -> u64;
     fn df_scan_targets_dispatch(
         ctx: *const DfSeedCtx,
         t_seqs: *const u8,
@@ -56,6 +57,16 @@ extern "C" {
 
 pub fn isa_name() -> &'static str {
     unsafe { CStr::from_ptr(df_simd_isa_name()).to_str().unwrap_or("scalar") }
+}
+
+/// Bitmask of periods `p in 4..=max_p` (bit `1 << p`) whose exact RED13 (+3/-2) Kadane score
+/// reaches `>= 58`. 0% false negatives, 0% false positives vs scalar Kadane.
+#[inline]
+pub fn mask_tantan_periods(red: &[u8], max_p: usize) -> u64 {
+    if red.len() < 36 || max_p < 4 {
+        return 0;
+    }
+    unsafe { df_mask_tantan_periods_dispatch(red.as_ptr(), red.len(), max_p.min(48) as u32) }
 }
 
 extern "C" fn emit_vec(ctx: *mut c_void, hit: UngappedHit) {

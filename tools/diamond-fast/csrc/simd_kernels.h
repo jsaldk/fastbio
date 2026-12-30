@@ -66,6 +66,11 @@ typedef void (*DfEmitHitFn)(void* ctx, DfUngappedHit hit);
 int         df_simd_isa_id(void);
 const char* df_simd_isa_name(void);
 
+uint64_t df_mask_tantan_periods_dispatch(const uint8_t* red, size_t len, uint32_t max_p);
+uint64_t df_mask_tantan_periods_scalar(const uint8_t* red, size_t len, uint32_t max_p);
+uint64_t df_mask_tantan_periods_avx2(const uint8_t* red, size_t len, uint32_t max_p);
+uint64_t df_mask_tantan_periods_avx512(const uint8_t* red, size_t len, uint32_t max_p);
+
 void df_scan_targets_dispatch(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,

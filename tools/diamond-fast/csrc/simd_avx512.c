@@ -24,15 +24,77 @@ static inline int32_t df_unpack_d_avx512(uint64_t pk) {
 
 #if defined(__x86_64__)
 
+uint64_t df_mask_tantan_periods_avx512(const uint8_t* red, size_t len, uint32_t max_p) {
+    if (len < 36 || max_p < 4) return 0ULL;
+    if (max_p > 48) max_p = 48;
+
+    uint8_t stack_pad[4096 + 64];
+    uint8_t* heap_pad = NULL;
+    uint8_t* padded = stack_pad;
+    if (len > 4096) {
+        heap_pad = (uint8_t*)malloc(len + 64);
+        if (!heap_pad) {
+            return (((1ULL << (max_p + 1)) - 1ULL) & ~0xFULL);
+        }
+        padded = heap_pad;
+    }
+
+    memset(padded, 13, 48);
+    memset(padded + 48 + len, 13, 16);
+    const __m512i v_13 = _mm512_set1_epi8(13);
+    size_t c = 0;
+    for (; c + 64 <= len; c += 64) {
+        __m512i v = _mm512_loadu_si512((const void*)(red + c));
+        v = _mm512_min_epu8(v, v_13);
+        _mm512_storeu_si512((void*)(padded + 48 + c), v);
+    }
+    for (; c < len; c++) {
+        uint8_t b = red[c];
+        padded[48 + c] = (b < 13u) ? b : 13u;
+    }
+
+    const __m512i v_5 = _mm512_set1_epi8(5);
+    const __m512i v_2 = _mm512_set1_epi8(2);
+    const __m512i v_58 = _mm512_set1_epi8(58);
+    __m512i cur = _mm512_setzero_si512(); /* lane k (0..44) -> period p = 48 - k */
+    __m512i mx = _mm512_setzero_si512();
+
+    for (size_t i = 4; i < len; i++) {
+        uint8_t a = padded[48 + i];
+        uint8_t key = (a < 13u) ? a : 0xFFu;
+        __m512i va = _mm512_set1_epi8((char)key);
+        __m512i prev = _mm512_loadu_si512((const void*)(padded + i));
+        __mmask64 eq = _mm512_cmpeq_epi8_mask(va, prev);
+        cur = _mm512_mask_adds_epu8(cur, eq, cur, v_5);
+        cur = _mm512_subs_epu8(cur, v_2);
+        mx = _mm512_max_epu8(mx, cur);
+    }
+
+    free(heap_pad);
+
+    __mmask64 hits = _mm512_cmpeq_epi8_mask(_mm512_max_epu8(mx, v_58), mx) & ((1ULL << 45) - 1ULL);
+    if (hits == 0ULL) return 0ULL;
+
+    uint64_t out = 0ULL;
+    while (hits) {
+        int k = __builtin_ctzll(hits);
+        hits &= hits - 1ULL;
+        uint32_t p = (uint32_t)(48 - k);
+        if (p <= max_p) out |= (1ULL << p);
+    }
+    return out;
+}
+
 static inline void aa_to_red13_avx512(const uint8_t* src, uint8_t* dst, uint32_t len) {
     const __m512i lut_lo = _mm512_broadcast_i32x4(_mm_setr_epi8(
         0, 2, 4, 3, 10, 4, 3, 11, 9, 5, 6, 2, 6, 7, 12, 1));
     const __m512i lut_hi = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        1, 8, 7, 5, 3, 3, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13));
+        1, 8, 7, 5, 3, 3, (char)0x80, (char)0x80, (char)0x80, (char)0x80,
+        (char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80, (char)0x80));
     const __m512i v_1f = _mm512_set1_epi8(0x1F);
     const __m512i v_0f = _mm512_set1_epi8(0x0F);
     const __m512i v_15 = _mm512_set1_epi8(15);
-    const __m512i v_13 = _mm512_set1_epi8(13);
+    const __m512i v_inv = _mm512_set1_epi8((char)0x80);
     const __m512i v_zero = _mm512_setzero_si512();
 
     uint32_t i = 0;
@@ -45,22 +107,44 @@ static inline void aa_to_red13_avx512(const uint8_t* src, uint8_t* dst, uint32_t
         __m512i r_lo = _mm512_shuffle_epi8(lut_lo, idx);
         __m512i r_hi = _mm512_shuffle_epi8(lut_hi, idx);
         __m512i res = _mm512_mask_blend_epi8(m_hi, r_lo, r_hi);
-        res = _mm512_mask_blend_epi8(m_masked, res, v_13);
+        res = _mm512_mask_blend_epi8(m_masked, res, v_inv);
         _mm512_storeu_si512((void*)(dst + i), res);
     }
     for (; i < len; i++) {
         uint8_t b = src[i];
-        dst[i] = (b & 0x80u) ? 13u : DF_AA_TO_RED13[b & 0x1Fu];
+        if (b & 0x80u) {
+            dst[i] = 0x80u;
+        } else {
+            uint8_t r = DF_AA_TO_RED13[b & 0x1Fu];
+            dst[i] = (r < 13u) ? r : 0x80u;
+        }
     }
 }
 
-typedef struct {
-    uint64_t key;
-    uint64_t h;
-    uint64_t bm;
-    uint32_t widx;
-    uint32_t pos;
-} DfPfSlotAvx512;
+static inline __m512i df_load8_u8_to_u64_avx512(const uint8_t* ptr) {
+    uint64_t raw;
+    memcpy(&raw, ptr, sizeof(raw));
+    return _mm512_cvtepu8_epi64(_mm_cvtsi64_si128((long long)raw));
+}
+
+static inline __m512i df_mul64_const_avx512(__m512i a, __m512i b_lo, __m512i b_hi) {
+    __m512i a_hi = _mm512_srli_epi64(a, 32);
+    __m512i p_ll = _mm512_mul_epu32(a, b_lo);
+    __m512i p_lh = _mm512_mul_epu32(a, b_hi);
+    __m512i p_hl = _mm512_mul_epu32(a_hi, b_lo);
+    __m512i mid = _mm512_slli_epi64(_mm512_add_epi64(p_lh, p_hl), 32);
+    return _mm512_add_epi64(p_ll, mid);
+}
+
+static inline __m512i df_mix64_avx512(
+    __m512i x, __m512i m1_lo, __m512i m1_hi, __m512i m2_lo, __m512i m2_hi) {
+    x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 30));
+    x = df_mul64_const_avx512(x, m1_lo, m1_hi);
+    x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 27));
+    x = df_mul64_const_avx512(x, m2_lo, m2_hi);
+    x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 31));
+    return x;
+}
 
 static inline void df_probe_hit_avx512(
     const DfSeedCtx* ctx,
@@ -85,7 +169,7 @@ static inline void df_probe_hit_avx512(
     uint32_t bkt = (uint32_t)((h >> 18) & bucket_mask);
     uint32_t lo = bstarts[bkt];
     uint32_t hi = bstarts[bkt + 1];
-    uint8_t prev_tred = (qpos_t > 0) ? tred[qpos_t - 1] : 13u;
+    uint8_t prev_tred = (qpos_t > 0) ? tred[qpos_t - 1] : 0x80u;
 
     for (uint32_t e = lo; e < hi; e++) {
         if (ekeys[e] != key) continue;
@@ -130,39 +214,6 @@ static inline void df_probe_hit_avx512(
     }
 }
 
-#define DF_SCAN_SHAPE_LOOP_AVX512(...)                                                       \
-    do {                                                                                     \
-        for (uint32_t pos = 0; pos <= lim; pos++) {                                          \
-            if (pos < lim) {                                                                 \
-                const uint8_t* p = tred + pos;                                               \
-                uint64_t key = 0;                                                            \
-                uint8_t bad = 0;                                                             \
-                __VA_ARGS__                                                                  \
-                if (!bad) {                                                                  \
-                    uint64_t h = df_mix64(key);                                              \
-                    uint32_t widx = (uint32_t)((h >> 39) & bmask_w);                         \
-                    uint64_t bm = (1ULL << (h & 63u))                                        \
-                                | (1ULL << ((h >> 6) & 63u))                                 \
-                                | (1ULL << ((h >> 12) & 63u));                               \
-                    __builtin_prefetch(&bloom[widx], 0, 3);                                  \
-                    DfPfSlotAvx512* sl = &pf[(pf_head + pf_count) & (PF - 1)];               \
-                    sl->key = key; sl->h = h; sl->bm = bm; sl->widx = widx; sl->pos = pos;   \
-                    pf_count++;                                                              \
-                }                                                                            \
-            }                                                                                \
-            while (pf_count >= PF || (pos == lim && pf_count > 0)) {                         \
-                const DfPfSlotAvx512* sl = &pf[pf_head];                                     \
-                pf_head = (pf_head + 1) & (PF - 1);                                          \
-                pf_count--;                                                                  \
-                if ((bloom[sl->widx] & sl->bm) != sl->bm) continue;                          \
-                df_probe_hit_avx512(                                                         \
-                    ctx, tseq, tred, tlen, sl->pos, sl->key, sl->h,                          \
-                    bstarts, ekeys, evals, bucket_mask, strong_cut, epoch,                   \
-                    seen_epoch, best_pk, d_lo_arr, d_hi_arr, touched, &n_touched);           \
-            }                                                                                \
-        }                                                                                    \
-    } while (0)
-
 void df_scan_targets_avx512(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,
@@ -172,7 +223,7 @@ void df_scan_targets_avx512(
     uint32_t         t_hi,
     DfEmitHitFn      emit,
     void*            emit_ctx) {
-    uint8_t stack_red[4096];
+    uint8_t stack_red[4096 + 16];
     uint8_t* heap_red = NULL;
     size_t heap_cap = 0;
 
@@ -185,14 +236,22 @@ void df_scan_targets_avx512(
     uint32_t epoch = 0;
     int32_t strong_cut = ctx->ungapped_cutoff + 14;
 
+    const __m512i v_m1_lo = _mm512_set1_epi64((long long)0x1ce4e5b9ULL);
+    const __m512i v_m1_hi = _mm512_set1_epi64((long long)0xbf58476dULL);
+    const __m512i v_m2_lo = _mm512_set1_epi64((long long)0x133111ebULL);
+    const __m512i v_m2_hi = _mm512_set1_epi64((long long)0x94d049bbULL);
+    const __m512i v_one = _mm512_set1_epi64(1);
+    const __m512i v_63 = _mm512_set1_epi64(63);
+    const __m512i v_80 = _mm512_set1_epi64(0x80);
+
     for (uint32_t tid = t_lo; tid < t_hi; tid++) {
         uint32_t tlen = t_lengths[tid];
         if (tlen < 8) continue;
         const uint8_t* tseq = t_seqs + t_offsets[tid];
 
         uint8_t* tred = stack_red;
-        if (tlen > sizeof(stack_red)) {
-            if (tlen > heap_cap) {
+        if (tlen > 4096) {
+            if ((size_t)tlen + 16 > heap_cap) {
                 heap_cap = (size_t)tlen + 1024;
                 heap_red = (uint8_t*)realloc(heap_red, heap_cap);
             }
@@ -207,6 +266,47 @@ void df_scan_targets_avx512(
         }
         uint32_t n_touched = 0;
 
+#define DF_CHECK_8_LANES_AVX512(KEY_VEC, OR_VEC)                                             \
+    do {                                                                                     \
+        __mmask8 bad_mask = _mm512_test_epi64_mask((OR_VEC), v_80);                          \
+        if (__builtin_expect(bad_mask != 0xFFu, 1)) {                                        \
+            __m512i h = df_mix64_avx512((KEY_VEC), v_m1_lo, v_m1_hi, v_m2_lo, v_m2_hi);      \
+            __m512i v_widx = _mm512_and_si512(_mm512_srli_epi64(h, 39), v_bmask_w);          \
+            __m512i bm0 = _mm512_sllv_epi64(v_one, _mm512_and_si512(h, v_63));               \
+            __m512i bm1 = _mm512_sllv_epi64(                                                 \
+                v_one, _mm512_and_si512(_mm512_srli_epi64(h, 6), v_63));                     \
+            __m512i bm2 = _mm512_sllv_epi64(                                                 \
+                v_one, _mm512_and_si512(_mm512_srli_epi64(h, 12), v_63));                    \
+            __m512i bm = _mm512_or_si512(_mm512_or_si512(bm0, bm1), bm2);                    \
+            _Alignas(64) uint64_t widx_a[8];                                                 \
+            _Alignas(64) uint64_t bm_a[8];                                                   \
+            _mm512_store_si512((void*)widx_a, v_widx);                                       \
+            _mm512_store_si512((void*)bm_a, bm);                                             \
+            uint32_t hit_mask = 0;                                                           \
+            for (int lane = 0; lane < 8; lane++) {                                           \
+                if ((bloom[widx_a[lane]] & bm_a[lane]) == bm_a[lane]) {                      \
+                    hit_mask |= (1u << lane);                                                \
+                }                                                                            \
+            }                                                                                \
+            hit_mask &= (uint32_t)(~bad_mask) & 0xFFu;                                       \
+            if (__builtin_expect(hit_mask != 0u, 0)) {                                       \
+                _Alignas(64) uint64_t key_a[8];                                              \
+                _Alignas(64) uint64_t h_a[8];                                                \
+                _mm512_store_si512((void*)key_a, (KEY_VEC));                                 \
+                _mm512_store_si512((void*)h_a, h);                                           \
+                for (int lane = 0; lane < 8; lane++) {                                       \
+                    if (hit_mask & (1u << lane)) {                                           \
+                        df_probe_hit_avx512(                                                 \
+                            ctx, tseq, tred, tlen, pos + (uint32_t)lane,                     \
+                            key_a[lane], h_a[lane],                                          \
+                            bstarts, ekeys, evals, bucket_mask, strong_cut, epoch,           \
+                            seen_epoch, best_pk, d_lo_arr, d_hi_arr, touched, &n_touched);   \
+                    }                                                                        \
+                }                                                                            \
+            }                                                                                \
+        }                                                                                    \
+    } while (0)
+
         for (uint32_t s = 0; s < ctx->num_shapes; s++) {
             const DfShapeDesc* sh = &ctx->shapes[s];
             uint32_t span = sh->span;
@@ -219,57 +319,115 @@ void df_scan_targets_avx512(
             const uint64_t* evals = ctx->entry_vals + sh->entry_off;
             uint32_t bmask_w = sh->bloom_mask;
             uint32_t bucket_mask = sh->bucket_mask;
+            const __m512i v_bmask_w = _mm512_set1_epi64((long long)bmask_w);
 
             uint8_t o0 = sh->offsets[0], o1 = sh->offsets[1], o2 = sh->offsets[2], o3 = sh->offsets[3];
             uint8_t o4 = sh->offsets[4], o5 = sh->offsets[5], o6 = sh->offsets[6], o7 = sh->offsets[7];
             uint8_t o8 = sh->offsets[8], o9 = sh->offsets[9];
 
-            enum { PF = 16 };
-            DfPfSlotAvx512 pf[PF];
-            uint32_t pf_head = 0, pf_count = 0;
+            uint32_t pos = 0;
+            uint32_t lim8 = (lim >= 8u) ? (lim - 7u) : 0u;
 
             if (weight == 9u) {
-                DF_SCAN_SHAPE_LOOP_AVX512({
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u);
-                    key = ((uint64_t)c0 << 32) | ((uint64_t)c1 << 28) | ((uint64_t)c2 << 24)
-                        | ((uint64_t)c3 << 20) | ((uint64_t)c4 << 16) | ((uint64_t)c5 << 12)
-                        | ((uint64_t)c6 << 8)  | ((uint64_t)c7 << 4)  | (uint64_t)c8;
-                });
+                for (; pos < lim8; pos += 8) {
+                    const uint8_t* p = tred + pos;
+                    __m512i c0 = df_load8_u8_to_u64_avx512(p + o0);
+                    __m512i c1 = df_load8_u8_to_u64_avx512(p + o1);
+                    __m512i c2 = df_load8_u8_to_u64_avx512(p + o2);
+                    __m512i c3 = df_load8_u8_to_u64_avx512(p + o3);
+                    __m512i c4 = df_load8_u8_to_u64_avx512(p + o4);
+                    __m512i c5 = df_load8_u8_to_u64_avx512(p + o5);
+                    __m512i c6 = df_load8_u8_to_u64_avx512(p + o6);
+                    __m512i c7 = df_load8_u8_to_u64_avx512(p + o7);
+                    __m512i c8 = df_load8_u8_to_u64_avx512(p + o8);
+                    __m512i or03 = _mm512_or_si512(_mm512_or_si512(c0, c1), _mm512_or_si512(c2, c3));
+                    __m512i or47 = _mm512_or_si512(_mm512_or_si512(c4, c5), _mm512_or_si512(c6, c7));
+                    __m512i or_v = _mm512_or_si512(_mm512_or_si512(or03, or47), c8);
+                    __m512i k01 = _mm512_or_si512(_mm512_slli_epi64(c0, 4), c1);
+                    __m512i k23 = _mm512_or_si512(_mm512_slli_epi64(c2, 4), c3);
+                    __m512i k45 = _mm512_or_si512(_mm512_slli_epi64(c4, 4), c5);
+                    __m512i k67 = _mm512_or_si512(_mm512_slli_epi64(c6, 4), c7);
+                    __m512i k03 = _mm512_or_si512(_mm512_slli_epi64(k01, 8), k23);
+                    __m512i k47 = _mm512_or_si512(_mm512_slli_epi64(k45, 8), k67);
+                    __m512i k07 = _mm512_or_si512(_mm512_slli_epi64(k03, 16), k47);
+                    __m512i key = _mm512_or_si512(_mm512_slli_epi64(k07, 4), c8);
+                    DF_CHECK_8_LANES_AVX512(key, or_v);
+                }
             } else if (weight == 8u) {
-                DF_SCAN_SHAPE_LOOP_AVX512({
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3];
-                    uint8_t c4 = p[o4], c5 = p[o5], c6 = p[o6], c7 = p[o7];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u)
-                        | (c4 >= 13u) | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u);
-                    key = ((uint64_t)c0 << 28) | ((uint64_t)c1 << 24) | ((uint64_t)c2 << 20)
-                        | ((uint64_t)c3 << 16) | ((uint64_t)c4 << 12) | ((uint64_t)c5 << 8)
-                        | ((uint64_t)c6 << 4)  | (uint64_t)c7;
-                });
+                for (; pos < lim8; pos += 8) {
+                    const uint8_t* p = tred + pos;
+                    __m512i c0 = df_load8_u8_to_u64_avx512(p + o0);
+                    __m512i c1 = df_load8_u8_to_u64_avx512(p + o1);
+                    __m512i c2 = df_load8_u8_to_u64_avx512(p + o2);
+                    __m512i c3 = df_load8_u8_to_u64_avx512(p + o3);
+                    __m512i c4 = df_load8_u8_to_u64_avx512(p + o4);
+                    __m512i c5 = df_load8_u8_to_u64_avx512(p + o5);
+                    __m512i c6 = df_load8_u8_to_u64_avx512(p + o6);
+                    __m512i c7 = df_load8_u8_to_u64_avx512(p + o7);
+                    __m512i or_v = _mm512_or_si512(
+                        _mm512_or_si512(_mm512_or_si512(c0, c1), _mm512_or_si512(c2, c3)),
+                        _mm512_or_si512(_mm512_or_si512(c4, c5), _mm512_or_si512(c6, c7)));
+                    __m512i k01 = _mm512_or_si512(_mm512_slli_epi64(c0, 4), c1);
+                    __m512i k23 = _mm512_or_si512(_mm512_slli_epi64(c2, 4), c3);
+                    __m512i k45 = _mm512_or_si512(_mm512_slli_epi64(c4, 4), c5);
+                    __m512i k67 = _mm512_or_si512(_mm512_slli_epi64(c6, 4), c7);
+                    __m512i k03 = _mm512_or_si512(_mm512_slli_epi64(k01, 8), k23);
+                    __m512i k47 = _mm512_or_si512(_mm512_slli_epi64(k45, 8), k67);
+                    __m512i key = _mm512_or_si512(_mm512_slli_epi64(k03, 16), k47);
+                    DF_CHECK_8_LANES_AVX512(key, or_v);
+                }
             } else if (weight == 10u) {
-                DF_SCAN_SHAPE_LOOP_AVX512({
-                    uint8_t c0 = p[o0], c1 = p[o1], c2 = p[o2], c3 = p[o3], c4 = p[o4];
-                    uint8_t c5 = p[o5], c6 = p[o6], c7 = p[o7], c8 = p[o8], c9 = p[o9];
-                    bad = (c0 >= 13u) | (c1 >= 13u) | (c2 >= 13u) | (c3 >= 13u) | (c4 >= 13u)
-                        | (c5 >= 13u) | (c6 >= 13u) | (c7 >= 13u) | (c8 >= 13u) | (c9 >= 13u);
-                    key = ((uint64_t)c0 << 36) | ((uint64_t)c1 << 32) | ((uint64_t)c2 << 28)
-                        | ((uint64_t)c3 << 24) | ((uint64_t)c4 << 20) | ((uint64_t)c5 << 16)
-                        | ((uint64_t)c6 << 12) | ((uint64_t)c7 << 8)  | ((uint64_t)c8 << 4)
-                        | (uint64_t)c9;
-                });
-            } else {
-                DF_SCAN_SHAPE_LOOP_AVX512({
-                    for (uint32_t w = 0; w < weight; w++) {
-                        uint8_t c = p[sh->offsets[w]];
-                        bad |= (c >= 13u);
-                        key = (key << 4) | (uint64_t)c;
-                    }
-                });
+                for (; pos < lim8; pos += 8) {
+                    const uint8_t* p = tred + pos;
+                    __m512i c0 = df_load8_u8_to_u64_avx512(p + o0);
+                    __m512i c1 = df_load8_u8_to_u64_avx512(p + o1);
+                    __m512i c2 = df_load8_u8_to_u64_avx512(p + o2);
+                    __m512i c3 = df_load8_u8_to_u64_avx512(p + o3);
+                    __m512i c4 = df_load8_u8_to_u64_avx512(p + o4);
+                    __m512i c5 = df_load8_u8_to_u64_avx512(p + o5);
+                    __m512i c6 = df_load8_u8_to_u64_avx512(p + o6);
+                    __m512i c7 = df_load8_u8_to_u64_avx512(p + o7);
+                    __m512i c8 = df_load8_u8_to_u64_avx512(p + o8);
+                    __m512i c9 = df_load8_u8_to_u64_avx512(p + o9);
+                    __m512i or03 = _mm512_or_si512(_mm512_or_si512(c0, c1), _mm512_or_si512(c2, c3));
+                    __m512i or47 = _mm512_or_si512(_mm512_or_si512(c4, c5), _mm512_or_si512(c6, c7));
+                    __m512i or_v = _mm512_or_si512(_mm512_or_si512(or03, or47), _mm512_or_si512(c8, c9));
+                    __m512i k01 = _mm512_or_si512(_mm512_slli_epi64(c0, 4), c1);
+                    __m512i k23 = _mm512_or_si512(_mm512_slli_epi64(c2, 4), c3);
+                    __m512i k45 = _mm512_or_si512(_mm512_slli_epi64(c4, 4), c5);
+                    __m512i k67 = _mm512_or_si512(_mm512_slli_epi64(c6, 4), c7);
+                    __m512i k89 = _mm512_or_si512(_mm512_slli_epi64(c8, 4), c9);
+                    __m512i k03 = _mm512_or_si512(_mm512_slli_epi64(k01, 8), k23);
+                    __m512i k47 = _mm512_or_si512(_mm512_slli_epi64(k45, 8), k67);
+                    __m512i k07 = _mm512_or_si512(_mm512_slli_epi64(k03, 16), k47);
+                    __m512i key = _mm512_or_si512(_mm512_slli_epi64(k07, 8), k89);
+                    DF_CHECK_8_LANES_AVX512(key, or_v);
+                }
+            }
+
+            for (; pos < lim; pos++) {
+                const uint8_t* p = tred + pos;
+                uint64_t key = 0;
+                uint8_t bad = 0;
+                for (uint32_t w = 0; w < weight; w++) {
+                    uint8_t c = p[sh->offsets[w]];
+                    bad |= (c & 0x80u);
+                    key = (key << 4) | (uint64_t)c;
+                }
+                if (bad) continue;
+                uint64_t h = df_mix64(key);
+                uint32_t widx = (uint32_t)((h >> 39) & bmask_w);
+                uint64_t bm = (1ULL << (h & 63u))
+                            | (1ULL << ((h >> 6) & 63u))
+                            | (1ULL << ((h >> 12) & 63u));
+                if ((bloom[widx] & bm) != bm) continue;
+                df_probe_hit_avx512(
+                    ctx, tseq, tred, tlen, pos, key, h,
+                    bstarts, ekeys, evals, bucket_mask, strong_cut, epoch,
+                    seen_epoch, best_pk, d_lo_arr, d_hi_arr, touched, &n_touched);
             }
         }
-#undef DF_SCAN_SHAPE_LOOP_AVX512
+#undef DF_CHECK_8_LANES_AVX512
 
         for (uint32_t k = 0; k < n_touched; k++) {
             uint32_t qid = touched[k];
