@@ -450,53 +450,62 @@ pub fn compute_dna_from_packed(
     parallel: bool,
 ) -> DistanceMatrix {
     let n = packed.n_taxa;
-    let mut data = vec![0.0f64; n * n];
-    compute_dna_from_packed_into(packed, model, gamma_alpha, parallel, &mut data);
+    let mut upper = vec![0.0f64; DistanceMatrix::upper_len(n)];
+    compute_dna_from_packed_into(packed, model, gamma_alpha, parallel, &mut upper);
     DistanceMatrix {
         names: names.to_vec(),
-        data,
+        upper,
     }
 }
 
-/// Fill a pre-allocated row-major symmetric `n * n` buffer from pre-packed DNA bitplanes.
+/// Fill a pre-allocated packed strict upper-triangular buffer (`n * (n - 1) / 2` entries)
+/// from pre-packed DNA bitplanes using balanced folded-row Rayon tasks (zero strided writes).
 pub fn compute_dna_from_packed_into(
     packed: &PackedDna,
     model: DnaModel,
     gamma_alpha: Option<f64>,
     parallel: bool,
-    data: &mut [f64],
+    upper: &mut [f64],
 ) {
     let n = packed.n_taxa;
-    debug_assert_eq!(data.len(), n * n);
+    debug_assert_eq!(upper.len(), DistanceMatrix::upper_len(n));
+    if n < 2 {
+        return;
+    }
 
     if parallel && n >= 32 {
         #[derive(Clone, Copy)]
         struct SendPtr(*mut f64);
-        // SAFETY: Each row `i` only writes to disjoint cells `(i, j)` and `(j, i)` for `j > i`,
-        // and diagonal `(i, i)` is zeroed cleanly.
+        // SAFETY: Each row `i` exclusively owns its contiguous upper-triangle slice
+        // `[upper_row_offset(n, i) .. upper_row_offset(n, i) + (n - 1 - i))`.
         unsafe impl Send for SendPtr {}
         unsafe impl Sync for SendPtr {}
 
-        let ptr = SendPtr(data.as_mut_ptr());
-        (0..n).into_par_iter().for_each(|i| {
+        let ptr = SendPtr(upper.as_mut_ptr());
+        let n_rows = n - 1;
+        let half = n_rows.div_ceil(2);
+        (0..half).into_par_iter().for_each(|k| {
             let p = ptr;
             let base = p.0;
-            unsafe {
-                *base.add(i * n + i) = 0.0;
-                for j in (i + 1)..n {
-                    let d = compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
-                    *base.add(i * n + j) = d;
-                    *base.add(j * n + i) = d;
+            let rows = [k, n_rows - 1 - k];
+            let count = if rows[0] == rows[1] { 1 } else { 2 };
+            for &i in &rows[..count] {
+                let row_off = DistanceMatrix::upper_row_offset(n, i);
+                unsafe {
+                    let row_ptr = base.add(row_off);
+                    for j in (i + 1)..n {
+                        let d = compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
+                        *row_ptr.add(j - i - 1) = d;
+                    }
                 }
             }
         });
     } else {
-        for i in 0..n {
-            data[i * n + i] = 0.0;
+        for i in 0..(n - 1) {
+            let row_off = DistanceMatrix::upper_row_offset(n, i);
             for j in (i + 1)..n {
-                let d = compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
-                data[i * n + j] = d;
-                data[j * n + i] = d;
+                upper[row_off + (j - i - 1)] =
+                    compute_dna_pair_dist(packed, i, j, model, gamma_alpha);
             }
         }
     }

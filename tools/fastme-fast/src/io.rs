@@ -11,18 +11,66 @@ use crate::cli::{DataType, Options};
 #[derive(Clone, Debug)]
 pub struct DistanceMatrix {
     pub names: Vec<String>,
-    /// Row-major `n * n` symmetric distance matrix with 0.0 diagonal.
-    pub data: Vec<f64>,
+    /// Strict upper triangle (`n * (n - 1) / 2` entries): row `i` stores `j in (i + 1)..n`
+    /// contiguously at `upper_row_offset(n, i) + (j - i - 1)`.
+    pub upper: Vec<f64>,
 }
 
 impl DistanceMatrix {
+    #[inline(always)]
+    pub fn upper_len(n: usize) -> usize {
+        (n * n.saturating_sub(1)) >> 1
+    }
+
+    #[inline(always)]
+    pub fn upper_row_offset(n: usize, i: usize) -> usize {
+        (i * (2 * n - 1 - i)) >> 1
+    }
+
+    #[inline(always)]
+    pub fn upper_index(n: usize, i: usize, j: usize) -> usize {
+        debug_assert!(i < j && j < n);
+        Self::upper_row_offset(n, i) + (j - i - 1)
+    }
+
+    #[cfg(test)]
+    pub fn from_square(names: Vec<String>, data: &[f64]) -> Self {
+        let n = names.len();
+        debug_assert_eq!(data.len(), n * n);
+        let mut upper = Vec::with_capacity(Self::upper_len(n));
+        for i in 0..n {
+            upper.extend_from_slice(&data[i * n + (i + 1)..(i + 1) * n]);
+        }
+        DistanceMatrix { names, upper }
+    }
+
+    #[inline(always)]
     pub fn n(&self) -> usize {
         self.names.len()
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize, j: usize) -> f64 {
-        self.data[i * self.names.len() + j]
+        let n = self.names.len();
+        if i == j {
+            0.0
+        } else if i < j {
+            self.upper[Self::upper_index(n, i, j)]
+        } else {
+            self.upper[Self::upper_index(n, j, i)]
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_unchecked_pair(&self, i: usize, j: usize) -> f64 {
+        let n = self.names.len();
+        if i == j {
+            0.0
+        } else if i < j {
+            unsafe { *self.upper.get_unchecked(Self::upper_index(n, i, j)) }
+        } else {
+            unsafe { *self.upper.get_unchecked(Self::upper_index(n, j, i)) }
+        }
     }
 }
 
@@ -80,11 +128,6 @@ pub fn parse_distance_matrices(content: &str, n_datasets: usize) -> Result<Vec<D
         pos += 1;
 
         // Collect rows for this dataset. Peek format (square vs lower vs upper).
-        // First collect candidate lines until next dataset or EOF.
-        // We parse row-by-row knowing each row starts with a taxon name followed by floats.
-        let mut names = Vec::with_capacity(n);
-        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
-
         // Detect triangular vs square from first two non-empty rows.
         let save_pos = pos;
         let mut first_line_vals = 0usize;
@@ -217,7 +260,8 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
     Ok(if neg { -v } else { v })
 }
 
-        // Fast parallel zero-copy path for single-line square PHYLIP matrices (n >= 64)
+        // Fast parallel zero-copy path for single-line square PHYLIP matrices (n >= 64),
+        // storing ONLY the strict upper triangle (50% less memory than a full square).
         if shape == MatShape::Square
             && n >= 64
             && first_line_vals == n
@@ -226,13 +270,22 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
             let slice = &lines[pos..pos + n];
             if slice.iter().all(|l| !l.trim().is_empty()) {
                 use rayon::prelude::*;
-                let mut data = vec![0.0f64; n * n];
+                #[derive(Clone, Copy)]
+                struct SendPtr(*mut f64);
+                unsafe impl Send for SendPtr {}
+                unsafe impl Sync for SendPtr {}
+
+                let mut upper = vec![0.0f64; DistanceMatrix::upper_len(n)];
                 let mut names_fast = vec![String::new(); n];
-                let ok_all = data
-                    .par_chunks_mut(n)
-                    .zip(names_fast.par_iter_mut())
+                let mut val_starts = vec![0usize; n];
+                let ptr = SendPtr(upper.as_mut_ptr());
+
+                // Phase 1 (parallel over rows): parse taxon name, validate diagonal, write upper j > row_idx.
+                let ok_p1 = names_fast
+                    .par_iter_mut()
+                    .zip(val_starts.par_iter_mut())
                     .enumerate()
-                    .try_for_each(|(row_idx, (row_dst, name_dst))| -> Result<(), ()> {
+                    .try_for_each(|(row_idx, (name_dst, vstart_dst))| -> Result<(), ()> {
                         let b = slice[row_idx].as_bytes();
                         let len = b.len();
                         let mut p = 0usize;
@@ -247,7 +300,11 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
                             return Err(());
                         }
                         *name_dst = slice[row_idx][name_start..p].to_string();
+                        *vstart_dst = p;
 
+                        let row_off = DistanceMatrix::upper_row_offset(n, row_idx);
+                        let ptr_copy = ptr;
+                        let base = ptr_copy.0;
                         let mut col = 0usize;
                         while p < len {
                             while p < len && b[p].is_ascii_whitespace() {
@@ -263,7 +320,15 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
                             if col >= n {
                                 return Err(());
                             }
-                            row_dst[col] = parse_fast_f64(&b[t_start..p])?;
+                            if col == row_idx {
+                                let _ = parse_fast_f64(&b[t_start..p])?;
+                            } else if col > row_idx {
+                                let v = parse_fast_f64(&b[t_start..p])?;
+                                // SAFETY: each row_idx owns disjoint slice [row_off .. row_off + n - 1 - row_idx).
+                                unsafe {
+                                    *base.add(row_off + (col - row_idx - 1)) = v;
+                                }
+                            }
                             col += 1;
                         }
                         if col != n {
@@ -273,28 +338,52 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
                     })
                     .is_ok();
 
+                // Phase 2 (parallel over rows): parse lower triangle j < row_idx and symmetrize into column row_idx.
+                let ok_all = ok_p1
+                    && (1..n)
+                        .into_par_iter()
+                        .try_for_each(|row_idx| -> Result<(), ()> {
+                            let b = slice[row_idx].as_bytes();
+                            let len = b.len();
+                            let mut p = val_starts[row_idx];
+                            let ptr_copy = ptr;
+                            let base = ptr_copy.0;
+                            for col in 0..row_idx {
+                                while p < len && b[p].is_ascii_whitespace() {
+                                    p += 1;
+                                }
+                                let t_start = p;
+                                while p < len && !b[p].is_ascii_whitespace() {
+                                    p += 1;
+                                }
+                                let bval = parse_fast_f64(&b[t_start..p])?;
+                                // SAFETY: thread `row_idx` exclusively accesses column `row_idx` (col < row_idx).
+                                unsafe {
+                                    let slot = base.add(DistanceMatrix::upper_index(n, col, row_idx));
+                                    let aval = *slot;
+                                    if (aval - bval).abs() > 1e-12 {
+                                        *slot = 0.5 * (aval + bval);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_ok();
+
                 if ok_all {
                     pos += n;
-                    for i in 0..n {
-                        data[i * n + i] = 0.0;
-                        for j in (i + 1)..n {
-                            let a = data[i * n + j];
-                            let b = data[j * n + i];
-                            if (a - b).abs() > 1e-12 {
-                                let avg = 0.5 * (a + b);
-                                data[i * n + j] = avg;
-                                data[j * n + i] = avg;
-                            }
-                        }
-                    }
                     out.push(DistanceMatrix {
                         names: names_fast,
-                        data,
+                        upper,
                     });
                     continue;
                 }
             }
         }
+
+        let mut names = Vec::with_capacity(n);
+        let mut upper = vec![0.0f64; DistanceMatrix::upper_len(n)];
+        let mut vals = Vec::with_capacity(n);
 
         for row_idx in 0..n {
             while pos < lines.len() && lines[pos].trim().is_empty() {
@@ -325,7 +414,7 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
                 .ok_or_else(|| format!("Empty taxon line {} in dataset {}.", row_idx + 1, ds + 1))?;
             names.push(name.to_string());
 
-            let mut vals = Vec::with_capacity(expected);
+            vals.clear();
             for t in toks {
                 let v: f64 = t.parse().map_err(|_| {
                     format!(
@@ -393,72 +482,39 @@ fn parse_fast_f64(tok: &[u8]) -> Result<f64, ()> {
                     expected
                 ));
             }
-            rows.push(vals);
-        }
 
-        let mut data = vec![0.0f64; n * n];
-        match shape {
-            MatShape::Square => {
-                for i in 0..n {
-                    for j in 0..n {
-                        data[i * n + j] = rows[i][j];
-                    }
-                }
-                // Symmetrize slightly asymmetric inputs by averaging (standard PHYLIP/FastME)
-                for i in 0..n {
-                    data[i * n + i] = 0.0;
-                    for j in (i + 1)..n {
-                        let a = data[i * n + j];
-                        let b = data[j * n + i];
+            match shape {
+                MatShape::Square => {
+                    for j in 0..row_idx {
+                        let idx = DistanceMatrix::upper_index(n, j, row_idx);
+                        let a = upper[idx];
+                        let b = vals[j];
                         if (a - b).abs() > 1e-12 {
-                            let avg = 0.5 * (a + b);
-                            data[i * n + j] = avg;
-                            data[j * n + i] = avg;
+                            upper[idx] = 0.5 * (a + b);
                         }
                     }
-                }
-            }
-            MatShape::LowerStrict => {
-                for i in 0..n {
-                    for j in 0..i {
-                        let v = rows[i][j];
-                        data[i * n + j] = v;
-                        data[j * n + i] = v;
+                    let row_off = DistanceMatrix::upper_row_offset(n, row_idx);
+                    for j in (row_idx + 1)..n {
+                        upper[row_off + (j - row_idx - 1)] = vals[j];
                     }
                 }
-            }
-            MatShape::LowerDiag => {
-                for i in 0..n {
-                    for j in 0..i {
-                        let v = rows[i][j];
-                        data[i * n + j] = v;
-                        data[j * n + i] = v;
+                MatShape::LowerStrict | MatShape::LowerDiag => {
+                    for j in 0..row_idx {
+                        upper[DistanceMatrix::upper_index(n, j, row_idx)] = vals[j];
                     }
                 }
-            }
-            MatShape::UpperStrict => {
-                for i in 0..n {
-                    for k in 0..(n - 1 - i) {
-                        let j = i + 1 + k;
-                        let v = rows[i][k];
-                        data[i * n + j] = v;
-                        data[j * n + i] = v;
-                    }
+                MatShape::UpperStrict => {
+                    let row_off = DistanceMatrix::upper_row_offset(n, row_idx);
+                    upper[row_off..row_off + (n - 1 - row_idx)].copy_from_slice(&vals);
                 }
-            }
-            MatShape::UpperDiag => {
-                for i in 0..n {
-                    for k in 1..(n - i) {
-                        let j = i + k;
-                        let v = rows[i][k];
-                        data[i * n + j] = v;
-                        data[j * n + i] = v;
-                    }
+                MatShape::UpperDiag => {
+                    let row_off = DistanceMatrix::upper_row_offset(n, row_idx);
+                    upper[row_off..row_off + (n - 1 - row_idx)].copy_from_slice(&vals[1..]);
                 }
             }
         }
 
-        out.push(DistanceMatrix { names, data });
+        out.push(DistanceMatrix { names, upper });
     }
 
     Ok(out)
@@ -831,14 +887,14 @@ pub fn write_distance_matrix(
     append: bool,
 ) -> Result<(), String> {
     let file = open_out_file(path, append)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
     let n = mat.n();
     writeln!(w, "{}", n).map_err(|e| format!("Failed writing matrix '{}': {}", path.display(), e))?;
     for i in 0..n {
         write!(w, "{:<10}", mat.names[i])
             .map_err(|e| format!("Failed writing matrix '{}': {}", path.display(), e))?;
-        let row = &mat.data[i * n..(i + 1) * n];
-        for &val in row {
+        for j in 0..n {
+            let val = mat.get(i, j);
             let v = if val.abs() < 1e-15 { 0.0 } else { val };
             write!(w, " {:.* } ", precision, v)
                 .map_err(|e| format!("Failed writing matrix '{}': {}", path.display(), e))?;
