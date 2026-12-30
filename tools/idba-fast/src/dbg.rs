@@ -1486,13 +1486,38 @@ impl UnitigGraph {
     }
 
     #[inline]
+    fn is_palindromic_node(&self, id: u32) -> bool {
+        let s = &self.nodes[id as usize].seq;
+        let len = s.len();
+        if len == 0 || (len & 1) != 0 {
+            return false;
+        }
+        for i in 0..len / 2 {
+            if s[i] != (3u8 - s[len - 1 - i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
     fn remove_edge_sym(&mut self, from: u32, from_fwd: bool, target_to: u32, target_fwd: bool) {
         self.nodes[from as usize]
             .out_edges_mut(from_fwd)
             .retain(|e| !(e.to == target_to && e.to_fwd == target_fwd));
+        if self.is_palindromic_node(from) {
+            self.nodes[from as usize]
+                .out_edges_mut(!from_fwd)
+                .retain(|e| !(e.to == target_to && e.to_fwd == target_fwd));
+        }
         self.nodes[target_to as usize]
             .out_edges_mut(!target_fwd)
             .retain(|e| !(e.to == from && e.to_fwd == !from_fwd));
+        if self.is_palindromic_node(target_to) {
+            self.nodes[target_to as usize]
+                .out_edges_mut(target_fwd)
+                .retain(|e| !(e.to == from && e.to_fwd == !from_fwd));
+        }
     }
 
     fn delete_node(&mut self, id: u32) {
@@ -1502,15 +1527,10 @@ impl UnitigGraph {
         self.nodes[id as usize].alive = false;
         let fwd_list = std::mem::take(&mut self.nodes[id as usize].fwd_out);
         let rev_list = std::mem::take(&mut self.nodes[id as usize].rev_out);
-        for e in fwd_list {
-            self.nodes[e.to as usize]
-                .out_edges_mut(!e.to_fwd)
-                .retain(|x| !(x.to == id && !x.to_fwd));
-        }
-        for e in rev_list {
-            self.nodes[e.to as usize]
-                .out_edges_mut(!e.to_fwd)
-                .retain(|x| !(x.to == id && x.to_fwd));
+        for e in fwd_list.into_iter().chain(rev_list.into_iter()) {
+            let nb = &mut self.nodes[e.to as usize];
+            nb.fwd_out.retain(|x| x.to != id);
+            nb.rev_out.retain(|x| x.to != id);
         }
     }
 
