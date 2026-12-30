@@ -1,9 +1,8 @@
 //! Alignment output formatting (BLAST-tab --format-mode 0/4 with full --format-output support)
 //! and native Foldseek alignment DB (dbtype 5) reader/writer for `search` and `convertalis`.
 
-use crate::align::{compute_cov, compute_query_cb, score_to_stats, AlnHit};
+use crate::align::{compute_cov, AlnHit};
 use crate::fsdb::{read_raw, DbWriter, StructDb, DBTYPE_ALIGNMENT_RES};
-use crate::matrix::SubMatrix;
 use crate::tmscore::{compute_lddt, compute_tm_metrics};
 use std::collections::HashMap;
 use std::fs::File;
@@ -353,10 +352,20 @@ pub fn write_m8(
     w.flush().map_err(|e| format!("{path}: {e}"))
 }
 
-/// Write native Foldseek alignment DB (`<alnDB>`, `<alnDB>.index`, `<alnDB>.dbtype` = 5).
+const RAW_SIDECAR_MAGIC: &[u8; 8] = b"FSRAW001";
+
+fn raw_sidecar_path(aln_db: &str) -> String {
+    format!("{aln_db}.fsfast_raw")
+}
+
+/// Write native Foldseek alignment DB (`<alnDB>`, `<alnDB>.index`, `<alnDB>.dbtype` = 5),
+/// plus an exact raw-score sidecar (`<alnDB>.fsfast_raw`) so `convertalis --format-output raw`
+/// preserves exact forward raw scores across all alignment types, `--comp-bias-corr`, and `-a` settings
+/// without altering the stock-interoperable Foldseek alignment DB schema.
 pub fn write_aln_db(path: &str, q: &StructDb, t: &StructDb, results: &[Vec<AlnHit>], write_cigar: bool) -> Result<(), String> {
     let mut w = DbWriter::create(path, DBTYPE_ALIGNMENT_RES)?;
     let mut buf = String::new();
+    let mut raw_records: Vec<(u32, u32, i32, i32)> = Vec::new();
     use std::fmt::Write as _;
     for (qi, hits) in results.iter().enumerate() {
         buf.clear();
@@ -366,6 +375,7 @@ pub fn write_aln_db(path: &str, q: &StructDb, t: &StructDb, results: &[Vec<AlnHi
             let ti = h.t_idx as usize;
             let tkey = t.keys[ti];
             let tlen = t.len[ti];
+            raw_records.push((qkey, tkey, h.bits, h.raw_score));
             if write_cigar && !h.cigar.is_empty() {
                 let _ = writeln!(
                     buf,
@@ -382,78 +392,82 @@ pub fn write_aln_db(path: &str, q: &StructDb, t: &StructDb, results: &[Vec<AlnHi
         }
         w.write(qkey, buf.as_bytes())?;
     }
-    w.close()
+    w.close()?;
+
+    let aln_len = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    let spath = raw_sidecar_path(path);
+    let sf = File::create(&spath).map_err(|e| format!("{spath}: {e}"))?;
+    let mut sw = BufWriter::new(sf);
+    sw.write_all(RAW_SIDECAR_MAGIC).map_err(|e| format!("{spath}: {e}"))?;
+    sw.write_all(&aln_len.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+    sw.write_all(&(raw_records.len() as u64).to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+    for (qk, tk, bits, raw_sc) in raw_records {
+        sw.write_all(&qk.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+        sw.write_all(&tk.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+        sw.write_all(&bits.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+        sw.write_all(&raw_sc.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
+    }
+    sw.flush().map_err(|e| format!("{spath}: {e}"))
 }
 
-/// Score a CIGAR string from `(qstart, tstart)` using exact foldseek-fast affine-gap rules.
-#[allow(clippy::too_many_arguments)]
-fn score_cigar_raw(
-    runs: &[(u32, u8)],
-    qstart: usize,
-    tstart: usize,
-    q_ss: &[u8],
-    q_aa: &[u8],
-    q_cb: &[i16],
-    t_ss: &[u8],
-    t_aa: &[u8],
-    mat_ss: &SubMatrix,
-    mat_aa: &SubMatrix,
-    dual: bool,
-    go: i32,
-    ge: i32,
-) -> i32 {
-    let mut score = 0i32;
-    let mut qp = qstart;
-    let mut tp = tstart;
-    for &(len, op) in runs {
-        if len == 0 {
-            continue;
-        }
-        match op {
-            b'M' => {
-                for _ in 0..len {
-                    if qp < q_ss.len() && tp < t_ss.len() {
-                        let mut s = mat_ss.sub[q_ss[qp] as usize][t_ss[tp] as usize] as i32 + q_cb[qp] as i32;
-                        if dual && qp < q_aa.len() && tp < t_aa.len() {
-                            s += mat_aa.sub[q_aa[qp] as usize][t_aa[tp] as usize] as i32;
-                        }
-                        score += s;
-                    }
-                    qp += 1;
-                    tp += 1;
-                }
-            }
-            b'I' => {
-                score -= go + (len as i32 - 1) * ge;
-                qp += len as usize;
-            }
-            _ => {
-                score -= go + (len as i32 - 1) * ge;
-                tp += len as usize;
-            }
-        }
+fn load_raw_sidecar(path: &str, expected_aln_len: u64) -> Option<Vec<(u32, u32, i32, i32)>> {
+    let spath = raw_sidecar_path(path);
+    let bytes = std::fs::read(&spath).ok()?;
+    if bytes.len() < 24 || &bytes[..8] != RAW_SIDECAR_MAGIC {
+        return None;
     }
-    score
+    let aln_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if aln_len != expected_aln_len {
+        return None;
+    }
+    let count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+    let need = 24usize.checked_add(count.checked_mul(16)?)?;
+    if bytes.len() != need {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes[24..].chunks_exact(16) {
+        let qk = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+        let tk = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        let bits = i32::from_le_bytes(chunk[8..12].try_into().ok()?);
+        let raw_sc = i32::from_le_bytes(chunk[12..16].try_into().ok()?);
+        out.push((qk, tk, bits, raw_sc));
+    }
+    Some(out)
 }
 
 /// Read native Foldseek alignment DB (written by `foldseek search` or `foldseek-fast search`) for `convertalis`.
 pub fn read_aln_db(path: &str, q: &StructDb, t: &StructDb, need_struct_metrics: bool) -> Result<Vec<Vec<AlnHit>>, String> {
+    read_aln_db_opts(path, q, t, need_struct_metrics, false)
+}
+
+/// Read native Foldseek alignment DB with explicit `need_raw` validation.
+/// Fails closed if `need_raw` is requested on an external or stale `alnDB` lacking exact raw-score metadata.
+pub fn read_aln_db_opts(
+    path: &str,
+    q: &StructDb,
+    t: &StructDb,
+    need_struct_metrics: bool,
+    need_raw: bool,
+) -> Result<Vec<Vec<AlnHit>>, String> {
     let raw = read_raw(path)?;
+    let sidecar = load_raw_sidecar(path, raw.data.len() as u64);
+    if need_raw && sidecar.is_none() {
+        return Err(format!(
+            "convertalis: --format-output raw requires exact raw-score metadata ('{}'), which is missing or stale for '{path}'; re-run search with foldseek-fast or use easy-search",
+            raw_sidecar_path(path)
+        ));
+    }
+    let mut sidecar_idx = 0usize;
     let qmap: HashMap<u32, usize> = q.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
     let tmap: HashMap<u32, usize> = t.keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
     let mut results = vec![Vec::new(); q.n()];
-    let mat_ss_dual = SubMatrix::mat3di(2.1);
-    let mat_ss_3di = SubMatrix::mat3di(1.0);
-    let mat_aa = SubMatrix::blosum62(1.4);
-    let nt = t.n();
 
     for i in 0..raw.index.len() {
         let qkey = raw.index[i].0;
         let Some(&qi) = qmap.get(&qkey) else {
             continue;
         };
-        let mut q_cb_dual: Option<Vec<i16>> = None;
-        let mut q_cb_3di: Option<Vec<i16>> = None;
         let payload = String::from_utf8_lossy(raw.entry(i));
         for line in payload.lines() {
             if line.trim().is_empty() {
@@ -476,12 +490,33 @@ pub fn read_aln_db(path: &str, q: &StructDb, t: &StructDb, need_struct_metrics: 
             let tend: u32 = f[8].parse().unwrap_or(0);
             let cigar = f.get(10).copied().unwrap_or("").to_string();
 
+            let raw_score = if let Some(ref sc) = sidecar {
+                let matched = sc
+                    .get(sidecar_idx)
+                    .filter(|&&(sqk, stk, sbits, _)| sqk == qkey && stk == tkey && sbits == bits)
+                    .map(|&(_, _, _, sraw)| sraw);
+                sidecar_idx += 1;
+                match matched {
+                    Some(v) => v,
+                    None if need_raw => {
+                        return Err(format!(
+                            "convertalis: raw-score sidecar '{}' does not match alignment DB '{path}' at row {}",
+                            raw_sidecar_path(path),
+                            sidecar_idx - 1
+                        ));
+                    }
+                    None => 0,
+                }
+            } else {
+                0
+            };
+
             let mut alnlen = 0u32;
             let mut nident = 0u32;
             let mut mismatch = 0u32;
             let mut gapopen = 0u32;
             let mut pairs = Vec::new();
-            let raw_score = if !cigar.is_empty() {
+            if !cigar.is_empty() {
                 let runs = parse_cigar_runs(&cigar);
                 let mut qp = qstart as usize;
                 let mut tp = tstart as usize;
@@ -516,33 +551,6 @@ pub fn read_aln_db(path: &str, q: &StructDb, t: &StructDb, need_struct_metrics: 
                         }
                     }
                 }
-                let cb_dual = q_cb_dual.get_or_insert_with(|| {
-                    compute_query_cb(q.ss(qi), q.aa(qi), &mat_ss_dual, &mat_aa, true, true, 1.0)
-                });
-                let raw_dual = score_cigar_raw(
-                    &runs, qstart as usize, tstart as usize,
-                    q.ss(qi), q.aa(qi), cb_dual, t.ss(ti), t.aa(ti),
-                    &mat_ss_dual, &mat_aa, true, 20, 2,
-                );
-                let bits_dual = score_to_stats(raw_dual, 2, q.len[qi] as usize, t.len[ti] as usize, nt).0;
-                if bits_dual == bits {
-                    raw_dual
-                } else {
-                    let cb_3di = q_cb_3di.get_or_insert_with(|| {
-                        compute_query_cb(q.ss(qi), q.aa(qi), &mat_ss_3di, &mat_aa, false, true, 1.0)
-                    });
-                    let raw_3di = score_cigar_raw(
-                        &runs, qstart as usize, tstart as usize,
-                        q.ss(qi), q.aa(qi), cb_3di, t.ss(ti), t.aa(ti),
-                        &mat_ss_3di, &mat_aa, false, 10, 1,
-                    );
-                    let bits_3di = score_to_stats(raw_3di, 0, q.len[qi] as usize, t.len[ti] as usize, nt).0;
-                    if bits_3di == bits || (bits_3di - bits).abs() < (bits_dual - bits).abs() {
-                        raw_3di
-                    } else {
-                        raw_dual
-                    }
-                }
             } else {
                 alnlen = (qend.saturating_sub(qstart) + 1).max(tend.saturating_sub(tstart) + 1);
                 nident = (fident * alnlen as f32).round() as u32;
@@ -553,10 +561,7 @@ pub fn read_aln_db(path: &str, q: &StructDb, t: &StructDb, need_struct_metrics: 
                         pairs.push((qstart as usize + k, tstart as usize + k));
                     }
                 }
-                let area_ln = ((q.len[qi].max(10) as f64) * (t.len[ti].max(10) as f64)).ln();
-                let mu = (7.2 * area_ln + 16.0).clamp(30.0, 115.0);
-                ((bits as f64 + mu) * 2.0).round() as i32
-            };
+            }
 
             let (alntm, qtm, ttm, rmsd, lddt) = if need_struct_metrics && q.has_ca && t.has_ca && pairs.len() >= 3 {
                 let mut qca_buf = Vec::new();

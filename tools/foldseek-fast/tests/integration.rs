@@ -222,54 +222,72 @@ fn cli_end_to_end_determinism_and_fail_closed() {
     assert_eq!(b1, b4, "1t vs 4t output must be byte-identical");
     assert!(String::from_utf8_lossy(&b1).starts_with("query\ttarget\t"));
 
-    // 3. search -a + convertalis must match easy-search byte-for-byte including --format-output raw
-    for atype in ["2", "0"] {
-        let aln_db = dir.join(format!("aln_t{atype}"));
-        let easy_raw = dir.join(format!("easy_raw_t{atype}.m8"));
-        let conv_raw = dir.join(format!("conv_raw_t{atype}.m8"));
-        let raw_cols = "query,target,raw,bits,qstart,qend,tstart,tend,cigar";
-        assert!(Command::new(&bin)
-            .args([
-                "easy-search",
-                db_path.to_str().unwrap(),
-                db_path.to_str().unwrap(),
-                easy_raw.to_str().unwrap(),
-                dir.join(format!("tmpe_t{atype}")).to_str().unwrap(),
-                "--alignment-type",
-                atype,
-                "--format-output",
-                raw_cols,
-                "--threads",
-                "2",
-                "-v",
-                "0",
-            ])
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(&bin)
-            .args([
-                "search",
-                db_path.to_str().unwrap(),
-                db_path.to_str().unwrap(),
-                aln_db.to_str().unwrap(),
-                dir.join(format!("tmps_t{atype}")).to_str().unwrap(),
-                "--alignment-type",
-                atype,
-                "-a",
-                "--threads",
-                "2",
-                "-v",
-                "0",
-            ])
-            .status()
-            .unwrap()
-            .success());
+    // 3. search + convertalis must preserve exact forward raw scores across alignment_type,
+    // --comp-bias-corr 0/1, and with/without -a, and fail closed when sidecar is missing.
+    let q100_chain = EncodedChain {
+        name: "af_A0A023GPK8_21_130_2.60.40.10".to_string(),
+        header: "af_A0A023GPK8_21_130_2.60.40.10".to_string(),
+        aa: b"GDDSLDTREGVDLVLKCRFTEHYDSTDFTFYWARWTCCPTLFENVAIGDVQLNSNYRLDFRPSRGIYDLQIKNTSYNRDNGRFECRIKAKGTGADVHQEFYNLTVLTAPH".to_vec(),
+        ss: b"DAAEDEAAQQDKDKDWQFDDDQDDPVFKKKWKWWDDPDNVDIDTQAIQCDGPDPQWHWPRDSVHRTTMIIGGRDDQVPFQGKMKIFMATPPVRDTPDMHIYRYHHDDDDD".to_vec(),
+        ca: (0..110).map(|i| [i as f32 * 3.8, 0.0, 0.0]).collect(),
+    };
+    let q100_db = dir.join("q100_self");
+    let aa2num = foldseek_fast::matrix::build_aa2num();
+    let mut q100_sdb = foldseek_fast::fsdb::StructDb::empty();
+    q100_sdb.sources.push("q100_self".to_string());
+    q100_sdb.push_chain(0, q100_chain, 0, &aa2num);
+    write_foldseek_db(q100_db.to_str().unwrap(), &q100_sdb, 2, true).unwrap();
+    let raw_cols = "query,target,raw,bits,qstart,qend,tstart,tend";
+    for (tag, extra_args, expected_raw) in [
+        ("t0_no_a", vec!["--alignment-type", "0"], Some("742")),
+        ("t2_no_a", vec!["--alignment-type", "2"], Some("2390")),
+        ("t2_a_cb1", vec!["--alignment-type", "2", "-a"], Some("2390")),
+        ("t2_a_cb0", vec!["--alignment-type", "2", "-a", "--comp-bias-corr", "0"], Some("2411")),
+    ] {
+        let aln_db = dir.join(format!("aln_{tag}"));
+        let easy_raw = dir.join(format!("easy_{tag}.m8"));
+        let conv_raw = dir.join(format!("conv_{tag}.m8"));
+        let mut easy_cmd = Command::new(&bin);
+        easy_cmd.args([
+            "easy-search",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            easy_raw.to_str().unwrap(),
+            dir.join(format!("tmpe_{tag}")).to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "--threads",
+            "1",
+            "-v",
+            "0",
+        ]);
+        for &arg in &extra_args {
+            if arg != "-a" {
+                easy_cmd.arg(arg);
+            }
+        }
+        assert!(easy_cmd.status().unwrap().success());
+
+        let mut search_cmd = Command::new(&bin);
+        search_cmd.args([
+            "search",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            aln_db.to_str().unwrap(),
+            dir.join(format!("tmps_{tag}")).to_str().unwrap(),
+            "--threads",
+            "1",
+            "-v",
+            "0",
+        ]);
+        search_cmd.args(&extra_args);
+        assert!(search_cmd.status().unwrap().success());
+
         assert!(Command::new(&bin)
             .args([
                 "convertalis",
-                db_path.to_str().unwrap(),
-                db_path.to_str().unwrap(),
+                q100_db.to_str().unwrap(),
+                q100_db.to_str().unwrap(),
                 aln_db.to_str().unwrap(),
                 conv_raw.to_str().unwrap(),
                 "--format-output",
@@ -285,9 +303,49 @@ fn cli_end_to_end_determinism_and_fail_closed() {
         assert!(!easy_txt.is_empty());
         assert_eq!(
             conv_txt, easy_txt,
-            "convertalis --format-output raw must match easy-search for --alignment-type {atype}"
+            "convertalis --format-output raw must match easy-search for {tag}"
         );
+        if let Some(exp) = expected_raw {
+            let got_raw = conv_txt.lines().next().unwrap().split('\t').nth(2).unwrap();
+            assert_eq!(got_raw, exp, "unexpected raw score for {tag}: {conv_txt}");
+        }
     }
+
+    // External/sidecarless alnDB: convertalis without `raw` succeeds, with `raw` fails closed.
+    let no_sidecar_aln = dir.join("aln_t2_no_a");
+    std::fs::remove_file(format!("{}.fsfast_raw", no_sidecar_aln.to_str().unwrap())).unwrap();
+    let conv_ok = dir.join("conv_noraw.m8");
+    assert!(Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            no_sidecar_aln.to_str().unwrap(),
+            conv_ok.to_str().unwrap(),
+            "--format-output",
+            "query,target,bits",
+            "-v",
+            "0",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let conv_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            no_sidecar_aln.to_str().unwrap(),
+            dir.join("conv_fail_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conv_fail.status.success(), "convertalis --format-output raw without sidecar must fail closed");
+    assert!(!conv_fail.stderr.is_empty());
 
     // 4. easy-cluster outputs
     let clu_pfx = dir.join("clu");
