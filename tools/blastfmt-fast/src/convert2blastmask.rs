@@ -306,11 +306,20 @@ fn detect_in_format(data: &[u8]) -> MaskInFmt {
     MaskInFmt::Fasta
 }
 
-fn parse_interval_file(data: &[u8], parse_seqids: bool) -> Result<Vec<(ParsedSeqId, Vec<BfInterval>)>, String> {
-    let mut seqs: Vec<(ParsedSeqId, Vec<BfInterval>)> = Vec::new();
+// Keep the full validation pass before writing any entries, including when
+// the last line is malformed. Borrow headers and store all ranges contiguously.
+struct IntervalRecord<'a> {
+    index: u32,
+    header: &'a [u8],
+    end: usize,
+}
+
+fn parse_interval_file(data: &[u8]) -> Result<(Vec<IntervalRecord<'_>>, Vec<BfInterval>), String> {
+    let mut records = Vec::new();
+    let mut ranges = Vec::new();
     let mut cur_id = 1u32;
-    let mut cur_hdr: Option<String> = None;
-    let mut cur_list: Vec<BfInterval> = Vec::new();
+    let mut cur_hdr: Option<&[u8]> = None;
+    let mut start = 0;
     let text = std::str::from_utf8(data).map_err(|e| format!("invalid UTF-8 interval input: {e}"))?;
     for (lineno, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -318,29 +327,34 @@ fn parse_interval_file(data: &[u8], parse_seqids: bool) -> Result<Vec<(ParsedSeq
             continue;
         }
         if let Some(hdr) = t.strip_prefix('>') {
-            if !cur_list.is_empty() {
-                let hdr_bytes = cur_hdr.as_deref().unwrap_or("").as_bytes();
-                let pid = parse_seq_id(cur_id, hdr_bytes, parse_seqids);
-                seqs.push((pid, std::mem::take(&mut cur_list)));
+            if ranges.len() != start {
+                records.push(IntervalRecord {
+                    index: cur_id,
+                    header: cur_hdr.unwrap_or_default(),
+                    end: ranges.len(),
+                });
+                start = ranges.len();
                 cur_id += 1;
             } else if cur_hdr.is_some() {
                 cur_id += 1;
             }
-            cur_hdr = Some(hdr.to_string());
+            cur_hdr = Some(hdr.as_bytes());
             continue;
         }
         if let Some(iv) = parse_interval_line(t) {
-            cur_list.push(iv);
+            ranges.push(iv);
         } else {
             return Err(format!("invalid interval line {}: '{t}'", lineno + 1));
         }
     }
-    if !cur_list.is_empty() {
-        let hdr_bytes = cur_hdr.as_deref().unwrap_or("").as_bytes();
-        let pid = parse_seq_id(cur_id, hdr_bytes, parse_seqids);
-        seqs.push((pid, cur_list));
+    if ranges.len() != start {
+        records.push(IntervalRecord {
+            index: cur_id,
+            header: cur_hdr.unwrap_or_default(),
+            end: ranges.len(),
+        });
     }
-    Ok(seqs)
+    Ok((records, ranges))
 }
 
 const DEC_DIGITS_LUT: &[u8; 200] = b"\
@@ -1026,13 +1040,22 @@ pub fn run(opts: &ConvertOpts) -> Result<(), String> {
     let mut any_written = false;
 
     if eff_in_format == MaskInFmt::Interval {
-        let seqs = parse_interval_file(data, opts.parse_seqids)?;
+        const INTERVAL_BATCH: usize = 4 << 20;
+        let (records, ranges) = parse_interval_file(data)?;
         let mut buf = Vec::with_capacity(64 * 1024);
-        for (pid, ivs) in seqs {
+        let mut start = 0;
+        for record in records {
+            let pid = parse_seq_id(record.index, record.header, opts.parse_seqids);
             let mut local_first = !any_written;
-            format_seq_mask_entry(&mut buf, opts.outfmt, &pid, &ivs, &mut local_first);
+            format_seq_mask_entry(&mut buf, opts.outfmt, &pid, &ranges[start..record.end], &mut local_first);
+            start = record.end;
             if !buf.is_empty() {
                 any_written = true;
+            }
+            // Only drain at record boundaries. A single record can exceed the batch size.
+            if buf.len() >= INTERVAL_BATCH {
+                out_writer.write_all(&buf).map_err(|e| e.to_string())?;
+                buf.clear();
             }
         }
         out_writer.write_all(&buf).map_err(|e| e.to_string())?;
