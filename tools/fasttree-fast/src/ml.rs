@@ -126,15 +126,15 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         let mut ee2 = [0.0f64; MAXCODES * N_DEFAULT_RATE_CATS as usize];
         match transmat {
             Some(tm) if n_codes == 20 && o.exact_ml => {
-                fill_exp_eigen_rates(len1, tm, rates, 20, &mut ee1[..20 * nr]);
-                fill_exp_eigen_rates(len2, tm, rates, 20, &mut ee2[..20 * nr]);
+                fill_exp_eigen_cached(len1, tm, rates, 20, &mut ee1[..20 * nr]);
+                fill_exp_eigen_cached(len2, tm, rates, 20, &mut ee2[..20 * nr]);
                 return crate::fastml::posterior_profile_aa(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
                                                            &ee1[..20 * nr], &ee2[..20 * nr]);
             }
             Some(tm) if n_codes == 4 => {
-                fill_exp_eigen_rates(len1, tm, rates, 4, &mut ee1[..4 * nr]);
-                fill_exp_eigen_rates(len2, tm, rates, 4, &mut ee2[..4 * nr]);
-                return crate::fastml::posterior_profile_nt_mat(p1, p2, tm, rates, n_pos, n_constraints,
+                fill_exp_eigen_cached(len1, tm, rates, 4, &mut ee1[..4 * nr]);
+                fill_exp_eigen_cached(len2, tm, rates, 4, &mut ee2[..4 * nr]);
+                return crate::fastml::posterior_profile_nt_mat(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
                                                                &ee1[..4 * nr], &ee2[..4 * nr]);
             }
             None => {
@@ -162,7 +162,7 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
                                                            &expeigen_rates1, &expeigen_rates2);
             }
             Some(tm) if n_codes == 4 => {
-                return crate::fastml::posterior_profile_nt_mat(p1, p2, tm, rates, n_pos, n_constraints,
+                return crate::fastml::posterior_profile_nt_mat(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
                                                                &expeigen_rates1, &expeigen_rates2);
             }
             None => {
@@ -504,7 +504,7 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         }
     }
     counters::inc(&counters::N_POSTERIOR_COMPUTE);
-    Arc::new(Profile {
+    let mut p = Profile {
         weights: out_weights,
         codes: out_codes,
         vectors: out_vectors,
@@ -512,7 +512,15 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         code_dist: Vec::new(),
         n_on,
         n_off,
-    })
+        active_mask: MaskBits::empty(),
+        vec_mask: MaskBits::empty(),
+        codes_all_nocode: false,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src: None,
+    };
+    p.rebuild_masks();
+    Arc::new(p)
 }
 
 #[inline(always)]
@@ -525,19 +533,170 @@ fn fill_p_same_diff(length: f64, rates: &Rates, p_same: &mut [f64], p_diff: &mut
     }
 }
 
-#[inline(always)]
-fn fill_exp_eigen_rates(length: f64, transmat: &TransMat, rates: &Rates, n_codes: usize, expeigen: &mut [f64]) {
-    let n = rates.n_rate_categories as usize;
-    for i_rate in 0..n {
-        let mut rel_len = length * rates.rates[i_rate];
-        if rel_len < ML_MIN_REL_BRANCH_LENGTH {
-            rel_len = ML_MIN_REL_BRANCH_LENGTH;
-        }
-        let row = &mut expeigen[i_rate * n_codes..i_rate * n_codes + n_codes];
-        for j in 0..n_codes {
-            row[j] = (rel_len * transmat.eigenval[j]).exp();
+/// Model+rates provenance signature for posterior profile memoization.
+#[inline]
+pub(crate) fn post_sig(tm: &TransMat, rates: &Rates) -> u64 {
+    let (addr, h) = ExpEigenCache::tm_sig(tm);
+    h ^ (addr as u64).rotate_left(17) ^ rates.gen.wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+/* Exact-bit TLS cache of exp(rel_len * eigenval) tables:
+ * - Slot 0 is pinned to ML_MIN_BRANCH_LENGTH (high hit rate on star tests and 0-length branches).
+ * - Slots 1..16 form a ring buffer for active quartet/branch-opt lengths.
+ * - Each slot tracks a computed_mask over rate categories so partial evaluations (PreparedPair)
+ *   only evaluate exp() for active rate categories while sharing results with full calls. */
+const EXP_CACHE_SLOTS: usize = 16;
+
+struct ExpSlot {
+    len_bits: u64,
+    mask: u32,
+    data: [f64; MAXCODES * N_DEFAULT_RATE_CATS as usize],
+}
+
+struct ExpEigenCache {
+    tm_addr: usize,
+    tm_hash: u64,
+    n_codes: usize,
+    nr: usize,
+    rates_bits: [u64; N_DEFAULT_RATE_CATS as usize],
+    min_row: [f64; MAXCODES],
+    next_evict: usize,
+    slots: Box<[ExpSlot; EXP_CACHE_SLOTS]>,
+}
+
+impl ExpEigenCache {
+    fn new() -> Self {
+        let v: Vec<ExpSlot> = (0..EXP_CACHE_SLOTS)
+            .map(|_| ExpSlot { len_bits: u64::MAX, mask: 0, data: [0.0; MAXCODES * N_DEFAULT_RATE_CATS as usize] })
+            .collect();
+        let slots: Box<[ExpSlot; EXP_CACHE_SLOTS]> = v.into_boxed_slice().try_into().ok().unwrap();
+        ExpEigenCache {
+            tm_addr: 0,
+            tm_hash: 0,
+            n_codes: 0,
+            nr: 0,
+            rates_bits: [0; N_DEFAULT_RATE_CATS as usize],
+            min_row: [0.0; MAXCODES],
+            next_evict: 1,
+            slots,
         }
     }
+
+    #[inline(always)]
+    fn tm_sig(t: &TransMat) -> (usize, u64) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for v in [t.eigenval[0], t.eigenval[1], t.eigenval[2], t.eigenval[3], t.eigenval[13], t.eigenval[19]] {
+            h = (h ^ v.to_bits()).wrapping_mul(0x100000001b3);
+        }
+        (t as *const TransMat as usize, h)
+    }
+
+    #[inline]
+    fn ensure_ctx(&mut self, tm: &TransMat, rates: &Rates, n_codes: usize) {
+        let nr = rates.n_rate_categories as usize;
+        let (addr, h) = Self::tm_sig(tm);
+        if self.tm_addr == addr && self.tm_hash == h && self.n_codes == n_codes && self.nr == nr {
+            let mut same = true;
+            for r in 0..nr {
+                if self.rates_bits[r] != rates.rates[r].to_bits() {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return;
+            }
+        }
+        self.tm_addr = addr;
+        self.tm_hash = h;
+        self.n_codes = n_codes;
+        self.nr = nr;
+        for r in 0..nr {
+            self.rates_bits[r] = rates.rates[r].to_bits();
+        }
+        for j in 0..n_codes {
+            self.min_row[j] = (ML_MIN_REL_BRANCH_LENGTH * tm.eigenval[j]).exp();
+        }
+        for s in self.slots.iter_mut() {
+            s.len_bits = u64::MAX;
+            s.mask = 0;
+        }
+        self.slots[0].len_bits = ML_MIN_BRANCH_LENGTH.to_bits();
+        self.next_evict = 1;
+    }
+
+    #[inline]
+    fn get_or_fill(&mut self, length: f64, tm: &TransMat, rates: &Rates, n_codes: usize, needed_mask: u32) -> &[f64] {
+        self.ensure_ctx(tm, rates, n_codes);
+        let bits = length.to_bits();
+        let idx = if bits == self.slots[0].len_bits {
+            0
+        } else {
+            let mut found = None;
+            for k in 1..EXP_CACHE_SLOTS {
+                if self.slots[k].len_bits == bits {
+                    found = Some(k);
+                    break;
+                }
+            }
+            match found {
+                Some(k) => k,
+                None => {
+                    let k = self.next_evict;
+                    self.next_evict = if k + 1 < EXP_CACHE_SLOTS { k + 1 } else { 1 };
+                    self.slots[k].len_bits = bits;
+                    self.slots[k].mask = 0;
+                    k
+                }
+            }
+        };
+        let slot = &mut self.slots[idx];
+        let mut missing = needed_mask & !slot.mask;
+        if missing != 0 {
+            let min_row = &self.min_row[..n_codes];
+            while missing != 0 {
+                let r = missing.trailing_zeros() as usize;
+                missing &= missing - 1;
+                let rel_len = length * rates.rates[r];
+                let row = &mut slot.data[r * n_codes..r * n_codes + n_codes];
+                if rel_len < ML_MIN_REL_BRANCH_LENGTH {
+                    row.copy_from_slice(min_row);
+                } else {
+                    for j in 0..n_codes {
+                        row[j] = (rel_len * tm.eigenval[j]).exp();
+                    }
+                }
+            }
+            slot.mask |= needed_mask;
+        }
+        &slot.data[..n_codes * self.nr]
+    }
+}
+
+thread_local! {
+    static EXP_CACHE: std::cell::RefCell<ExpEigenCache> = std::cell::RefCell::new(ExpEigenCache::new());
+}
+
+#[inline]
+fn fill_exp_eigen_cached(length: f64, tm: &TransMat, rates: &Rates, n_codes: usize, out: &mut [f64]) {
+    let nr = rates.n_rate_categories as usize;
+    let full_mask = if nr >= 32 { !0u32 } else { (1u32 << nr) - 1 };
+    EXP_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let src = cache.get_or_fill(length, tm, rates, n_codes, full_mask);
+        out.copy_from_slice(src);
+    });
+}
+
+#[inline]
+fn eval_prepared_cached(prep: &mut crate::fastml::PreparedPair, length: f64, tm: &TransMat, rates: &Rates,
+                        n_codes: usize) -> f64 {
+    let needed = prep.used_rates_mask();
+    EXP_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let ee = cache.get_or_fill(length, tm, rates, n_codes, needed);
+        prep.eval(ee)
+    })
 }
 
 pub fn p_same_vector(length: f64, rates: &Rates) -> Vec<f64> {
@@ -636,7 +795,7 @@ pub fn pair_log_lk(p_a: &Profile, p_b: &Profile, length: f64, n_pos: i32, transm
                 if nr <= N_DEFAULT_RATE_CATS as usize {
                     let mut ee = [0.0f64; MAXCODES * N_DEFAULT_RATE_CATS as usize];
                     let slice = &mut ee[..n_codes * nr];
-                    fill_exp_eigen_rates(length, tm, rates, n_codes, slice);
+                    fill_exp_eigen_cached(length, tm, rates, n_codes, slice);
                     crate::fastml::pair_log_lk_mat(p_a, p_b, n_pos, tm, rates, slice, site_likelihoods)
                 } else {
                     let expeigen_rates = exp_eigen_rates(length, tm, rates);
@@ -900,16 +1059,75 @@ fn pair_neg_log_lk(x: f64, pair1: &Profile, pair2: &Profile, n_pos: i32, transma
 #[inline]
 fn optimize_pair_length(pair1: &Profile, pair2: &Profile, xguess: f64, n_pos: i32, transmat: Option<&TransMat>,
                         rates: &Rates, n_eval: &mut i32, negloglk: &mut f64) -> f64 {
+    let (len, _) = optimize_pair_length_opt_star(pair1, pair2, xguess, n_pos, transmat, rates, n_eval, negloglk, false);
+    len
+}
+
+/// Same as `optimize_pair_length`, optionally evaluating `pair_log_lk` at
+/// `ML_MIN_BRANCH_LENGTH` on the same pre-transposed PreparedPair slab.
+fn optimize_pair_length_opt_star(pair1: &Profile, pair2: &Profile, xguess: f64, n_pos: i32, transmat: Option<&TransMat>,
+                                 rates: &Rates, n_eval: &mut i32, negloglk: &mut f64, want_star: bool) -> (f64, f64) {
     let mut f2x = 0.0f64;
-    let mut f = |x: f64| pair_neg_log_lk(x, pair1, pair2, n_pos, transmat, rates, &mut *n_eval);
-    onedimenmin(ML_MIN_BRANCH_LENGTH, xguess, 6.0, &mut f, ML_FTOL_BRANCH_LENGTH,
-                ML_MIN_BRANCH_LENGTH_TOLERANCE, negloglk, &mut f2x)
+    if crate::accel::fast_paths() {
+        if let Some(tm) = transmat {
+            if let Some(mut prep) = crate::fastml::try_prepare_pair_mat(pair1, pair2, n_pos, tm, rates) {
+                let n_codes = opts().n_codes;
+                let verbose = opts().verbose;
+                let best = {
+                    let mut f = |x: f64| {
+                        *n_eval += 1;
+                        let loglk = eval_prepared_cached(&mut prep, x, tm, rates, n_codes);
+                        assert!(loglk < 1e100);
+                        if verbose > 5 {
+                            eprint!("PairLogLk({:.4}) =  {:.4}\n", x, loglk);
+                        }
+                        -loglk
+                    };
+                    onedimenmin(ML_MIN_BRANCH_LENGTH, xguess, 6.0, &mut f, ML_FTOL_BRANCH_LENGTH,
+                                ML_MIN_BRANCH_LENGTH_TOLERANCE, negloglk, &mut f2x)
+                };
+                let loglk_star = if want_star {
+                    *n_eval += 1;
+                    let loglk = eval_prepared_cached(&mut prep, ML_MIN_BRANCH_LENGTH, tm, rates, n_codes);
+                    assert!(loglk < 1e100);
+                    if verbose > 5 {
+                        eprint!("PairLogLk({:.4}) =  {:.4}\n", ML_MIN_BRANCH_LENGTH, loglk);
+                    }
+                    loglk
+                } else {
+                    0.0
+                };
+                prep.release();
+                return (best, loglk_star);
+            }
+        }
+    }
+    let best = {
+        let mut f = |x: f64| pair_neg_log_lk(x, pair1, pair2, n_pos, transmat, rates, &mut *n_eval);
+        onedimenmin(ML_MIN_BRANCH_LENGTH, xguess, 6.0, &mut f, ML_FTOL_BRANCH_LENGTH,
+                    ML_MIN_BRANCH_LENGTH_TOLERANCE, negloglk, &mut f2x)
+    };
+    let loglk_star = if want_star {
+        -pair_neg_log_lk(ML_MIN_BRANCH_LENGTH, pair1, pair2, n_pos, transmat, rates, n_eval)
+    } else {
+        0.0
+    };
+    (best, loglk_star)
 }
 
 pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Profile, n_pos: i32,
                            transmat: Option<&TransMat>, rates: &Rates, branch_lengths: &mut [f64; 5],
                            p_star_test: Option<&mut bool>, site_likelihoods: Option<&mut [f64]>) -> f64 {
+    ml_quartet_optimize_inner(p_a, p_b, p_c, p_d, n_pos, transmat, rates, branch_lengths, p_star_test, site_likelihoods,
+                              None)
+}
+
+fn ml_quartet_optimize_inner(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Profile, n_pos: i32,
+                             transmat: Option<&TransMat>, rates: &Rates, branch_lengths: &mut [f64; 5],
+                             p_star_test: Option<&mut bool>, site_likelihoods: Option<&mut [f64]>,
+                             cancel: Option<&std::sync::atomic::AtomicBool>) -> f64 {
     let o = opts();
+    let cancelled = || cancel.map_or(false, |c| c.load(std::sync::atomic::Ordering::Relaxed));
     let mut start_length = [0.0f64; 5];
     for j in 0..5 {
         start_length[j] = branch_lengths[j];
@@ -926,16 +1144,27 @@ pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Pr
         *st = false;
     }
 
+    if cancelled() {
+        return 0.0;
+    }
+
     /* First optimize internal branch, then branch to A, B, C, D, in turn
        May use star test to quit after internal branch */
     let p_ab = posterior_profile(p_a, p_b, branch_lengths[LEN_A], branch_lengths[LEN_B], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     let p_cd = posterior_profile(p_c, p_d, branch_lengths[LEN_C], branch_lengths[LEN_D], transmat, rates, n_pos, 0);
-    branch_lengths[LEN_I] = optimize_pair_length(&p_ab, &p_cd, branch_lengths[LEN_I], n_pos, transmat, rates,
-                                                 &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
+    let want_star = p_star_test.is_some();
+    let (len_i, loglk_star) = optimize_pair_length_opt_star(&p_ab, &p_cd, branch_lengths[LEN_I], n_pos, transmat, rates,
+                                                            &mut n_eval, &mut negloglk, want_star);
+    branch_lengths[LEN_I] = len_i;
 
     if let Some(st) = p_star_test.as_deref_mut() {
         assert!(site_likelihoods.is_none());
-        let loglk_star = -pair_neg_log_lk(ML_MIN_BRANCH_LENGTH, &p_ab, &p_cd, n_pos, transmat, rates, &mut n_eval);
         if loglk_star < -negloglk - o.close_log_lk_limit {
             *st = true;
             let off = pair_log_lk(p_a, p_b, branch_lengths[LEN_A] + branch_lengths[LEN_B], n_pos, transmat, rates, None)
@@ -943,24 +1172,54 @@ pub fn ml_quartet_optimize(p_a: &Profile, p_b: &Profile, p_c: &Profile, p_d: &Pr
             return -negloglk + off;
         }
     }
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_ab);
     let p_bcd = posterior_profile(p_b, &p_cd, branch_lengths[LEN_B], branch_lengths[LEN_I], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_A] = optimize_pair_length(p_a, &p_bcd, branch_lengths[LEN_A], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_bcd);
     let p_acd = posterior_profile(p_a, &p_cd, branch_lengths[LEN_A], branch_lengths[LEN_I], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_B] = optimize_pair_length(p_b, &p_acd, branch_lengths[LEN_B], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_acd);
     drop(p_cd);
     let p_ab = posterior_profile(p_a, p_b, branch_lengths[LEN_A], branch_lengths[LEN_B], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     let p_abd = posterior_profile(&p_ab, p_d, branch_lengths[LEN_I], branch_lengths[LEN_D], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_C] = optimize_pair_length(p_c, &p_abd, branch_lengths[LEN_C], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
     drop(p_abd);
     let p_abc = posterior_profile(&p_ab, p_c, branch_lengths[LEN_I], branch_lengths[LEN_C], transmat, rates, n_pos, 0);
+    if cancelled() {
+        return 0.0;
+    }
     branch_lengths[LEN_D] = optimize_pair_length(p_d, &p_abc, branch_lengths[LEN_D], n_pos, transmat, rates,
                                                  &mut n_eval, &mut negloglk);
+    if cancelled() {
+        return 0.0;
+    }
 
     /* Compute the total quartet likelihood
        PairLogLk(ABC,D) + PairLogLk(AB,C) + PairLogLk(A,B) */
@@ -1010,28 +1269,45 @@ pub fn ml_quartet_nni(profiles: [&Profile; 4], transmat: Option<&TransMat>, rate
 
     let mut i_round = 0;
     while i_round < n_rounds {
-        if crate::accel::fast_paths() && crate::pool::n_threads() > 1 {
+        if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 {
             /* The three topologies of a round are independent: optimise them
                concurrently. AC/AD are speculative when the star test may end
-               the round; their operation counters are committed only if used. */
-            use std::sync::Mutex;
-            let slots: [Mutex<Option<(f64, [f64; 5], bool, counters::Deltas)>>; 3] =
-                [Mutex::new(None), Mutex::new(None), Mutex::new(None)];
+               the round; cancel them immediately on star hit and commit their
+               operation counters only if used. */
+            use std::sync::atomic::{AtomicBool, Ordering};
+            type QRes = Option<(f64, [f64; 5], bool, counters::Deltas)>;
+            let mut slots: [QRes; 3] = [None, None, None];
+            let sp = crate::pool::SyncMut::new(slots.as_mut_ptr());
+            let cancel = AtomicBool::new(false);
             let inputs = [(1usize, 2usize, 3usize, len_ab_vs_cd), (2, 1, 3, len_ac_vs_bd), (3, 2, 1, len_ad_vs_bc)];
-            let want = [true, b_consider_ac, b_consider_ad];
-            let tasks: Vec<usize> = (0..3).filter(|&t| want[t]).collect();
-            crate::pool::par_chunks(tasks.len(), &|k| {
+            let mut tasks = [0usize; 3];
+            let mut n_tasks = 0usize;
+            tasks[n_tasks] = 0;
+            n_tasks += 1;
+            if b_consider_ac {
+                tasks[n_tasks] = 1;
+                n_tasks += 1;
+            }
+            if b_consider_ad {
+                tasks[n_tasks] = 2;
+                n_tasks += 1;
+            }
+            crate::pool::par_chunks(n_tasks, &|k| {
                 let t = tasks[k];
                 let (b, c, d, mut lens) = inputs[t];
                 let mut star = false;
                 let star_arg = if t == 0 && b_fast { Some(&mut star) } else { None };
+                let cancel_arg = if t != 0 && b_fast { Some(&cancel) } else { None };
                 let (v, deltas) = counters::capture(|| {
-                    ml_quartet_optimize(profiles[0], profiles[b], profiles[c], profiles[d], n_pos, transmat, rates,
-                                        &mut lens, star_arg, None)
+                    ml_quartet_optimize_inner(profiles[0], profiles[b], profiles[c], profiles[d], n_pos, transmat,
+                                              rates, &mut lens, star_arg, None, cancel_arg)
                 });
-                *slots[t].lock().unwrap() = Some((v, lens, star, deltas));
+                if t == 0 && star {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                unsafe { *sp.at(t) = Some((v, lens, star, deltas)) };
             });
-            let (v, lens, star, deltas) = slots[0].lock().unwrap().take().unwrap();
+            let (v, lens, star, deltas) = slots[0].take().unwrap();
             counters::commit(deltas);
             len_ab_vs_cd = lens;
             criteria[ab] = v - penalty[ab];
@@ -1042,14 +1318,12 @@ pub fn ml_quartet_nni(profiles: [&Profile; 4], transmat: Option<&TransMat>, rate
                 len[LEN_I] = len_ab_vs_cd[LEN_I];
                 return Nni::ABvsCD;
             }
-            let r1 = slots[1].lock().unwrap().take();
-            if let Some((v, lens, _, deltas)) = r1 {
+            if let Some((v, lens, _, deltas)) = slots[1].take() {
                 counters::commit(deltas);
                 len_ac_vs_bd = lens;
                 criteria[ac] = v - penalty[ac];
             }
-            let r2 = slots[2].lock().unwrap().take();
-            if let Some((v, lens, _, deltas)) = r2 {
+            if let Some((v, lens, _, deltas)) = slots[2].take() {
                 counters::commit(deltas);
                 len_ad_vs_bc = lens;
                 criteria[ad] = v - penalty[ad];
@@ -1171,22 +1445,31 @@ fn tree_log_lk_par(nj: &Nj, mut site_likelihood: Option<&mut [f64]>, mut site_lo
     let want_sites = site_likelihood.is_some();
     let batch = (crate::pool::n_threads() * 4).max(8);
     let mut loglk = 0.0f64;
+    let mut lk_vals = vec![0.0f64; batch];
+    let mut site_slab = if want_sites { vec![1.0f64; batch * np] } else { Vec::new() };
     for chunk in order.chunks(batch) {
-        let slots: Vec<std::sync::Mutex<Option<(f64, Vec<f64>)>>> = chunk.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let lp = crate::pool::SyncMut::new(lk_vals.as_mut_ptr());
+        let sp = crate::pool::SyncMut::new(site_slab.as_mut_ptr());
         crate::pool::par_blocks(chunk.len(), &|k| {
             let node = chunk[k];
             assert!(nj.child[node as usize].n_child >= 2);
             let children = nj.child[node as usize].child;
             let (c0, c1) = (children[0] as usize, children[1] as usize);
-            let mut ones = if want_sites { vec![1.0f64; np] } else { Vec::new() };
+            let site_opt = if want_sites {
+                let s = unsafe { std::slice::from_raw_parts_mut(sp.at(k * np), np) };
+                s.fill(1.0);
+                Some(s)
+            } else {
+                None
+            };
             let l = pair_log_lk(nj.prof(children[0]), nj.prof(children[1]), nj.branchlength[c0] + nj.branchlength[c1],
-                                nj.n_pos, transmat, &nj.rates, if want_sites { Some(&mut ones[..]) } else { None });
-            *slots[k].lock().unwrap() = Some((l, ones));
+                                nj.n_pos, transmat, &nj.rates, site_opt);
+            unsafe { *lp.at(k) = l };
         });
         for (k, &node) in chunk.iter().enumerate() {
-            let (loglkchild, factors) = slots[k].lock().unwrap().take().expect("pair loglk computed");
-            loglk += loglkchild;
+            loglk += lk_vals[k];
             if let (Some(sl), Some(slk)) = (site_likelihood.as_deref_mut(), site_loglk.as_deref_mut()) {
+                let factors = &site_slab[k * np..(k + 1) * np];
                 for i in 0..np {
                     sl[i] *= factors[i];
                 }
@@ -1427,6 +1710,7 @@ fn site_likelihoods_by_rate_loop(nj: &mut Nj, rates: &[f64], n_rate_categories: 
         for i in 0..nj.rates.n_rate_categories as usize {
             nj.rates.rates[i] = rates[i_rate];
         }
+        nj.rates.gen = next_profile_id();
         recompute_ml_profiles(nj);
         let loglk = tree_log_lk(nj, Some(&mut site_loglk[np * i_rate..np * (i_rate + 1)]));
         crate::io::progress_report("Site likelihoods with rate category %d of %d", (i_rate + 1) as i64,
@@ -1452,6 +1736,7 @@ pub fn ml_site_likelihoods_by_rate_mut(nj: &mut Nj, rates: &[f64], n_rate_catego
     site_likelihoods_by_rate_loop(nj, rates, n_rate_categories, &mut site_loglk);
     /* restore original rates and profiles */
     nj.rates.rates = old_rates;
+    nj.rates.gen = next_profile_id();
     recompute_ml_profiles(nj);
     site_loglk
 }
@@ -1470,6 +1755,7 @@ pub fn ml_site_likelihoods_by_rate(nj: &Nj, rates: &[f64], n_rate_categories: i3
     site_likelihoods_by_rate_loop(&mut work, rates, n_rate_categories, &mut site_loglk);
     /* restore original rates and profiles (on the copy: keeps the upstream work and op counters) */
     work.rates.rates = nj.rates.rates.clone();
+    work.rates.gen = next_profile_id();
     recompute_ml_profiles(&mut work);
     site_loglk
 }
@@ -1519,6 +1805,7 @@ pub fn set_ml_rates(nj: &mut Nj, n_rate_categories: i32) {
     /* Save the rates */
     nj.rates.rates = rates;
     nj.rates.n_rate_categories = n_rate_categories;
+    nj.rates.gen = next_profile_id();
 
     /* Update profiles based on rates */
     recompute_ml_profiles(nj);
@@ -1776,16 +2063,17 @@ fn recompute_by_height(nj: &mut Nj, make: &(dyn Fn(&Nj, i32) -> ProfileRef + Syn
         for &node in level {
             nj.profiles[node as usize] = None;
         }
-        let slots: Vec<std::sync::Mutex<Option<ProfileRef>>> = level.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let mut slots: Vec<Option<ProfileRef>> = vec![None; level.len()];
         {
             let nj_ref: &Nj = nj;
+            let sp = crate::pool::SyncMut::new(slots.as_mut_ptr());
             crate::pool::par_blocks(level.len(), &|k| {
                 let p = make(nj_ref, level[k]);
-                *slots[k].lock().unwrap() = Some(p);
+                unsafe { *sp.at(k) = Some(p) };
             });
         }
         for (k, &node) in level.iter().enumerate() {
-            nj.profiles[node as usize] = Some(slots[k].lock().unwrap().take().expect("profile computed"));
+            nj.profiles[node as usize] = Some(slots[k].take().expect("profile computed"));
         }
     }
 }
@@ -1880,7 +2168,9 @@ mod tests {
             }
         }
         fn mkprof(&mut self, n_pos: usize, n_codes: usize) -> Profile {
-            let mut p = Profile { weights: vec![0.0; n_pos], codes: vec![0; n_pos], ..Default::default() };
+            let mut p = Profile::default();
+            p.weights = vec![0.0; n_pos];
+            p.codes = vec![0; n_pos];
             let mut v = vec![0.0f64; n_codes * n_pos];
             let mut nv = 0usize;
             for i in 0..n_pos {
@@ -1908,6 +2198,7 @@ mod tests {
             v.truncate(nv * n_codes);
             p.n_vectors = nv as i32;
             p.vectors = v;
+            p.rebuild_masks();
             p
         }
         fn mktm(&mut self) -> TransMat {
@@ -1939,7 +2230,7 @@ mod tests {
             t
         }
         fn run(&mut self, n_pos: usize, n_codes: usize, tm: Option<&TransMat>) {
-            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos] };
+            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos], gen: 0 };
             for i in 0..n_pos {
                 rates.ratecat[i] = (self.rnd() * 3.0) as u32;
             }
@@ -1972,7 +2263,7 @@ mod tests {
             }
         }
         fn run2(&mut self, n_pos: usize, n_codes: usize, tm: Option<&TransMat>) {
-            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos] };
+            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos], gen: 0 };
             for i in 0..n_pos {
                 rates.ratecat[i] = (self.rnd() * 3.0) as u32;
             }
@@ -2085,7 +2376,7 @@ mod tests {
         let r = ml_site_rates(20);
         assert_eq!(r.len(), 20);
         assert!((r[0] - 0.05).abs() < 1e-12 && (r[19] - 20.0).abs() < 1e-9);
-        let rates = Rates { n_rate_categories: 1, rates: vec![1.0], ratecat: vec![0] };
+        let rates = Rates { n_rate_categories: 1, rates: vec![1.0], ratecat: vec![0], gen: 0 };
         let ps = p_same_vector(0.1, &rates);
         let pd = p_diff_vector(&ps, &rates);
         assert_eq!(ps[0], 0.25 + 0.75 * ((-4.0 / 3.0) * 0.1f64).exp());

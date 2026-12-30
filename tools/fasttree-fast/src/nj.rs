@@ -6,7 +6,7 @@ use crate::opts::counters::{self, N_CLOSE2_USED, N_CLOSE_USED, N_HILL_BETTER, N_
                             N_VISIBLE_UPDATE, OUTPROFILE_OPS, PROFILE_OPS};
 use crate::opts::opts;
 use crate::profile::{average_profile, join_constraint_penalty, join_constraint_penalty_piece, out_profile,
-                     profile_dist, seq_dist, seq_to_profile, update_out_profile};
+                     profile_dist, seq_dist_profiles, seq_to_profile, update_out_profile};
 use crate::types::*;
 use std::cmp::Ordering;
 use std::io::Write;
@@ -185,6 +185,7 @@ pub fn alloc_rate_categories(rates: &mut Rates, n_rate_categories: i32, n_pos: i
     rates.rates = Vec::new();
     rates.ratecat = Vec::new();
     rates.n_rate_categories = n_rate_categories;
+    rates.gen = next_profile_id();
     if rates.n_rate_categories > 0 {
         rates.rates = vec![1.0; n_rate_categories as usize];
         rates.ratecat = vec![0; n_pos as usize];
@@ -208,7 +209,7 @@ pub fn fast_nj(nj: &mut Nj) {
         } else {
             assert!(nj.n_seq == 2);
             let mut hit = BestHit::default();
-            seq_dist(&nj.prof(0).codes, &nj.prof(1).codes, nj.n_pos, nj.distance_matrix.as_ref(), &mut hit);
+            seq_dist_profiles(nj.prof(0), nj.prof(1), nj.n_pos, nj.distance_matrix.as_ref(), &mut hit);
             nj.branchlength[0] = hit.dist / 2.0;
             nj.branchlength[1] = hit.dist / 2.0;
         }
@@ -1002,7 +1003,7 @@ pub fn set_criterion(nj: &mut Nj, n_active: i32, join: &mut BestHit) {
 
 pub fn set_dist_criterion(nj: &mut Nj, n_active: i32, hit: &mut BestHit) {
     if hit.i < nj.n_seq && hit.j < nj.n_seq {
-        seq_dist(&nj.prof(hit.i).codes, &nj.prof(hit.j).codes, nj.n_pos, nj.distance_matrix.as_ref(), hit);
+        seq_dist_profiles(nj.prof(hit.i), nj.prof(hit.j), nj.n_pos, nj.distance_matrix.as_ref(), hit);
     } else {
         profile_dist(nj.prof(hit.i), nj.prof(hit.j), nj.n_pos, nj.distance_matrix.as_ref(), hit);
         hit.dist -= nj.diameter[hit.i as usize] + nj.diameter[hit.j as usize];
@@ -1487,7 +1488,7 @@ impl SyncHits {
 /// The distance half of `set_dist_criterion` (no NJ state is modified).
 fn dist_only(nj: &Nj, hit: &mut BestHit) {
     if hit.i < nj.n_seq && hit.j < nj.n_seq {
-        seq_dist(&nj.prof(hit.i).codes, &nj.prof(hit.j).codes, nj.n_pos, nj.distance_matrix.as_ref(), hit);
+        seq_dist_profiles(nj.prof(hit.i), nj.prof(hit.j), nj.n_pos, nj.distance_matrix.as_ref(), hit);
     } else {
         profile_dist(nj.prof(hit.i), nj.prof(hit.j), nj.n_pos, nj.distance_matrix.as_ref(), hit);
         hit.dist -= nj.diameter[hit.i as usize] + nj.diameter[hit.j as usize];

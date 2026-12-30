@@ -20,7 +20,7 @@
 //!   chunk outputs to disjoint slots and reduce them in chunk order.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 
@@ -28,6 +28,7 @@ use std::thread::{self, Thread};
 struct Job<'a> {
     f: &'a (dyn Fn(usize) + Sync + 'a),
     n: usize,
+    child_avail: usize,
     next: AtomicUsize,
     done: AtomicUsize,
 }
@@ -35,6 +36,7 @@ struct Job<'a> {
 impl Job<'_> {
     #[inline]
     fn work(&self) {
+        let prev_avail = AVAIL.with(|c| c.replace(self.child_avail));
         loop {
             let c = self.next.fetch_add(1, Ordering::AcqRel);
             if c >= self.n {
@@ -43,6 +45,7 @@ impl Job<'_> {
             (self.f)(c);
             self.done.fetch_add(1, Ordering::Release);
         }
+        AVAIL.with(|c| c.set(prev_avail));
     }
 }
 
@@ -57,6 +60,7 @@ struct Slot {
 
 struct Shared {
     slots: Vec<Slot>,
+    active_mask: AtomicU32,
     epoch: AtomicUsize,
     shutdown: AtomicBool,
     threads: OnceLock<Vec<Thread>>,
@@ -73,8 +77,15 @@ impl Shared {
     /// As `help`, running the helped chunks at nesting depth `depth`.
     #[inline]
     fn help_at(&self, depth: u32) -> bool {
+        let mut mask = self.active_mask.load(Ordering::Acquire);
+        if mask == 0 {
+            return false;
+        }
         let mut any = false;
-        for s in &self.slots {
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let s = &self.slots[idx];
             if s.job.load(Ordering::Relaxed).is_null() {
                 continue;
             }
@@ -103,11 +114,14 @@ pub struct Pool {
 thread_local! {
     /// Nesting depth of the job chunk this thread is executing.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Thread budget available to this thread (0 = top-level, use pool.threads()).
+    static AVAIL: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Jobs forked from inside a job at this depth or deeper run serially.
 const MAX_DEPTH: u32 = 2;
-const SPIN_WORKER: u32 = 2_000;
+const SPIN_WORKER: u32 = 16_000;
+const SPIN_MASTER: u32 = 16_000;
 
 impl Pool {
     pub fn new(n_threads: usize) -> Pool {
@@ -120,6 +134,7 @@ impl Pool {
                     owned: AtomicBool::new(false),
                 })
                 .collect(),
+            active_mask: AtomicU32::new(0),
             epoch: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             threads: OnceLock::new(),
@@ -148,17 +163,26 @@ impl Pool {
             return;
         }
         let depth = DEPTH.with(|c| c.get());
+        let avail = {
+            let a = AVAIL.with(|c| c.get());
+            if a == 0 { self.threads() } else { a }
+        };
         let sh = &*self.shared;
-        let slot = if self.n_workers == 0 || n_chunks == 1 || depth >= MAX_DEPTH {
+        let slot_idx = if self.n_workers == 0 || n_chunks == 1 || depth >= MAX_DEPTH || avail <= 1 {
             None
         } else {
-            sh.slots.iter().find(|s| {
-                !s.owned.load(Ordering::Relaxed)
+            sh.slots.iter().enumerate().find_map(|(idx, s)| {
+                if !s.owned.load(Ordering::Relaxed)
                     && s.owned.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
             })
         };
-        let slot = match slot {
-            Some(s) => s,
+        let slot_idx = match slot_idx {
+            Some(idx) => idx,
             None => {
                 for c in 0..n_chunks {
                     f(c);
@@ -166,11 +190,14 @@ impl Pool {
                 return;
             }
         };
-        let job = Job { f, n: n_chunks, next: AtomicUsize::new(0), done: AtomicUsize::new(0) };
+        let slot = &sh.slots[slot_idx];
+        let child_avail = (avail / n_chunks).max(1);
+        let job = Job { f, n: n_chunks, child_avail, next: AtomicUsize::new(0), done: AtomicUsize::new(0) };
         // The job outlives every access: we clear the slot and wait for
         // `inside == 0` before returning.
         let jp = &job as *const Job as *mut Job<'static>;
         slot.job.store(jp, Ordering::SeqCst);
+        sh.active_mask.fetch_or(1u32 << slot_idx, Ordering::Release);
         sh.epoch.fetch_add(1, Ordering::SeqCst);
         let threads = sh.threads.get();
         let mut want = (n_chunks - 1).min(self.n_workers);
@@ -195,14 +222,16 @@ impl Pool {
                 spins = 0;
                 continue;
             }
-            if spins < 2000 {
+            if spins < SPIN_MASTER {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
                 thread::yield_now();
+                spins = SPIN_MASTER / 2;
             }
         }
         slot.job.store(std::ptr::null_mut(), Ordering::SeqCst);
+        sh.active_mask.fetch_and(!(1u32 << slot_idx), Ordering::Release);
         while slot.inside.load(Ordering::SeqCst) != 0 {
             std::hint::spin_loop();
         }
@@ -268,12 +297,19 @@ pub fn n_threads() -> usize {
     global().threads()
 }
 
+/// Number of threads still available for nested parallel work on this thread.
+#[inline]
+pub fn avail_threads() -> usize {
+    let a = AVAIL.with(|c| c.get());
+    if a == 0 { n_threads() } else { a }
+}
+
 /// Parallel for over `n_blocks` small blocks, grouped into about one task per
 /// thread (fewer contended chunk claims than one task per block).
 #[inline]
 pub fn par_blocks(n_blocks: usize, f: &(dyn Fn(usize) + Sync)) {
     let p = global();
-    let n_tasks = n_blocks.min(p.threads());
+    let n_tasks = n_blocks.min(avail_threads());
     if n_tasks <= 1 {
         for b in 0..n_blocks {
             f(b);
@@ -286,6 +322,22 @@ pub fn par_blocks(n_blocks: usize, f: &(dyn Fn(usize) + Sync)) {
             f(b);
         }
     });
+}
+
+/// Disjoint-slot pointer wrapper for parallel writes across chunks.
+#[derive(Clone, Copy)]
+pub struct SyncMut<T>(*mut T);
+unsafe impl<T> Send for SyncMut<T> {}
+unsafe impl<T> Sync for SyncMut<T> {}
+impl<T> SyncMut<T> {
+    #[inline(always)]
+    pub fn new(p: *mut T) -> Self {
+        SyncMut(p)
+    }
+    #[inline(always)]
+    pub unsafe fn at(&self, i: usize) -> *mut T {
+        self.0.add(i)
+    }
 }
 
 /// Convenience: parallel for over `n_chunks` chunks.

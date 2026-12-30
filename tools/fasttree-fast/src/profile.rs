@@ -61,6 +61,7 @@ pub fn seq_to_profile(_nj: &Nj, seq: &[u8], n_pos: i32, constraint_seq: Option<&
         } else {
             profile.codes[i] = c;
             profile.weights[i] = 1.0;
+            profile.active_mask[i >> 6] |= 1u64 << (i & 63);
         }
     }
     if n_constraints > 0 {
@@ -99,18 +100,13 @@ pub fn seq_dist(codes1: &[u8], codes2: &[u8], n_pos: i32, dmat: Option<&Distance
     let mut n_use: i32 = 0;
     let n = n_pos as usize;
     let (codes1, codes2) = (&codes1[..n], &codes2[..n]);
-    #[cfg(feature = "leaf-mask")]
-    if n >= 32 {
-        extern "C" {
-            fn ft_seq_mask(a: *const u8, b: *const u8, n: i32,
-                           matrix: *const f64, top: *mut f64) -> i32;
-        }
+    if crate::accel::fast_paths() && n >= 32 {
         let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
         // SAFETY: slices have n bytes. Matrix is absent or exactly 20x20
         // contiguous doubles. The kernel checks indices and writes one sum.
         const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
         let used = unsafe {
-            ft_seq_mask(codes1.as_ptr(), codes2.as_ptr(), n_pos, matrix, &mut top)
+            crate::kernels::ft_seq_mask(codes1.as_ptr(), codes2.as_ptr(), n_pos, matrix, &mut top)
         };
         if used >= 0 {
             hit.weight = used as f64;
@@ -151,6 +147,33 @@ pub fn seq_dist(codes1: &[u8], codes2: &[u8], n_pos: i32, dmat: Option<&Distance
     counters::inc(&counters::SEQ_OPS);
 }
 
+/// Leaf-vs-leaf distance using precomputed 64-bit active masks on validated leaf profiles.
+pub fn seq_dist_profiles(p1: &Profile, p2: &Profile, n_pos: i32, dmat: Option<&DistanceMatrix>, hit: &mut BestHit) {
+    let n = n_pos as usize;
+    let nw = Profile::mask_words(n);
+    if crate::accel::fast_paths() && p1.active_mask.len() == nw && p2.active_mask.len() == nw {
+        let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
+        let mut top = 0.0f64;
+        const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
+        let used = unsafe {
+            crate::kernels::ft_seq_dist_masked(
+                p1.codes.as_ptr(),
+                p2.codes.as_ptr(),
+                p1.active_mask.as_ptr(),
+                p2.active_mask.as_ptr(),
+                n_pos,
+                matrix,
+                &mut top,
+            )
+        };
+        hit.weight = used as f64;
+        hit.dist = if used > 0 { top / used as f64 } else { 1.0 };
+        counters::inc(&counters::SEQ_OPS);
+        return;
+    }
+    seq_dist(&p1.codes, &p2.codes, n_pos, dmat, hit);
+}
+
 pub fn corrected_pair_distances(profiles: &[&Profile], dmat: Option<&DistanceMatrix>, n_pos: i32, distances: &mut [f64]) {
     let n_profiles = profiles.len();
     assert!(n_profiles > 1 && n_profiles <= 4);
@@ -164,18 +187,15 @@ pub fn corrected_pair_distances(profiles: &[&Profile], dmat: Option<&DistanceMat
             i_hit += 1;
         }
     }
-    if crate::accel::fast_paths() && crate::pool::n_threads() > 1 {
-        /* independent distances: one task each (results land in fixed slots) */
-        let slots: [std::sync::Mutex<BestHit>; 6] = Default::default();
+    if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 && n_pos >= 128 {
+        /* independent distances: one task each (results land in disjoint slots) */
+        let hp = crate::pool::SyncMut::new(hit.as_mut_ptr());
         crate::pool::par_chunks(i_hit, &|k| {
             let (i, j) = pairs[k];
             let mut h = BestHit::default();
             profile_dist(profiles[i], profiles[j], n_pos, dmat, &mut h);
-            *slots[k].lock().unwrap() = h;
+            unsafe { *hp.at(k) = h };
         });
-        for k in 0..i_hit {
-            hit[k] = *slots[k].lock().unwrap();
-        }
     } else {
         for k in 0..i_hit {
             let (i, j) = pairs[k];
@@ -537,9 +557,83 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
     let n = n_pos as usize;
 
     /* First, set codes and weights and see how big vectors will be */
-    let mut out = new_profile(n_pos, n_constraints);
     let fast = crate::accel::fast_paths() && o.verbose <= 10;
-    if fast {
+    let nw = Profile::mask_words(n);
+    let (mut out, recycled_v) = if fast {
+        let (weights, codes, rv) = Profile::take_recycled_wc(n);
+        let nc_c = n_constraints as usize;
+        (
+            Profile {
+                weights,
+                codes,
+                vectors: Vec::new(),
+                n_vectors: 0,
+                code_dist: Vec::new(),
+                n_on: if n_constraints == 0 { Vec::new() } else { vec![0; nc_c] },
+                n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc_c] },
+                active_mask: MaskBits::zeroed(nw),
+                vec_mask: MaskBits::zeroed(nw),
+                codes_all_nocode: false,
+                id: next_profile_id(),
+                avg_src: Some((p1.id, p2.id, bionj_weight.to_bits())),
+                post_src: None,
+            },
+            rv,
+        )
+    } else {
+        let mut p = new_profile(n_pos, n_constraints);
+        p.avg_src = Some((p1.id, p2.id, bionj_weight.to_bits()));
+        (p, Vec::new())
+    };
+    if fast && p1.active_mask.len() == nw && p2.active_mask.len() == nw {
+        let one_m_bw = 1.0 - bionj_weight;
+        let (w1, c1, w2, c2) = (&p1.weights[..n], &p1.codes[..n], &p2.weights[..n], &p2.codes[..n]);
+        let (am1, am2) = (&p1.active_mask[..nw], &p2.active_mask[..nw]);
+        let (ow, oc) = (&mut out.weights[..n], &mut out.codes[..n]);
+        let (oam, ovm) = (&mut out.active_mask[..nw], &mut out.vec_mask[..nw]);
+        let mut nv = 0i32;
+        for w in 0..nw {
+            let mut m = am1[w] | am2[w];
+            if m == 0 {
+                continue;
+            }
+            let base = w << 6;
+            let mut am = 0u64;
+            let mut vm = 0u64;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let i = base + bit;
+                if i >= n {
+                    break;
+                }
+                let w1v = w1[i];
+                let w2v = w2[i];
+                let wv = bionj_weight * w1v + one_m_bw * w2v;
+                ow[i] = wv;
+                let c1v = c1[i];
+                let c2v = c2[i];
+                let take1 = (w1v > 0.0) & (c1v != NOCODE) & ((w2v <= 0.0) | (c1v == c2v));
+                let take2 = (w1v <= 0.0) & (w2v > 0.0) & (c2v != NOCODE);
+                let code = if wv > 0.0 {
+                    if take1 { c1v } else if take2 { c2v } else { NOCODE }
+                } else {
+                    NOCODE
+                };
+                oc[i] = code;
+                if !(wv == 0.0 && code == NOCODE) {
+                    am |= 1u64 << bit;
+                }
+                if wv > 0.0 && code == NOCODE {
+                    vm |= 1u64 << bit;
+                    nv += 1;
+                }
+            }
+            oam[w] = am;
+            ovm[w] = vm;
+        }
+        out.n_vectors = nv;
+    } else if fast {
         /* branch-free version of the loop below */
         let (w1, c1, w2, c2) = (&p1.weights[..n], &p1.codes[..n], &p2.weights[..n], &p2.codes[..n]);
         let (ow, oc) = (&mut out.weights[..n], &mut out.codes[..n]);
@@ -559,7 +653,7 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
             nv
         };
         const CODES_CHUNK: usize = 2048;
-        out.n_vectors = if n >= 2 * CODES_CHUNK && crate::pool::n_threads() > 1 {
+        out.n_vectors = if n >= 2 * CODES_CHUNK && crate::pool::avail_threads() > 1 {
             /* elementwise, with an integer count: chunked in parallel */
             let n_chunks = (n + CODES_CHUNK - 1) / CODES_CHUNK;
             let counts: Vec<std::sync::atomic::AtomicI32> = (0..n_chunks).map(|_| Default::default()).collect();
@@ -574,31 +668,34 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
         } else {
             fill(ow, oc, 0)
         };
-    }
-    for i in 0..if fast { 0 } else { n } {
-        out.weights[i] = bionj_weight * p1.weights[i] + (1.0 - bionj_weight) * p2.weights[i];
-        out.codes[i] = NOCODE;
-        if out.weights[i] > 0.0 {
-            if p1.weights[i] > 0.0 && p1.codes[i] != NOCODE
-                && (p2.weights[i] <= 0.0 || p1.codes[i] == p2.codes[i])
-            {
-                out.codes[i] = p1.codes[i];
-            } else if p1.weights[i] <= 0.0 && p2.weights[i] > 0.0 && p2.codes[i] != NOCODE {
-                out.codes[i] = p2.codes[i];
-            }
-            if out.codes[i] == NOCODE {
-                out.n_vectors += 1;
+        out.rebuild_masks();
+    } else {
+        for i in 0..n {
+            out.weights[i] = bionj_weight * p1.weights[i] + (1.0 - bionj_weight) * p2.weights[i];
+            out.codes[i] = NOCODE;
+            if out.weights[i] > 0.0 {
+                if p1.weights[i] > 0.0 && p1.codes[i] != NOCODE
+                    && (p2.weights[i] <= 0.0 || p1.codes[i] == p2.codes[i])
+                {
+                    out.codes[i] = p1.codes[i];
+                } else if p1.weights[i] <= 0.0 && p2.weights[i] > 0.0 && p2.codes[i] != NOCODE {
+                    out.codes[i] = p2.codes[i];
+                }
+                if out.codes[i] == NOCODE {
+                    out.n_vectors += 1;
+                }
             }
         }
+        out.rebuild_masks();
     }
 
     /* Allocate and set the vectors */
     let nvec = n_codes * out.n_vectors as usize;
     if fast {
         /* every element is written by the kernel */
-        out.vectors = Vec::with_capacity(nvec);
-        unsafe { out.vectors.set_len(nvec) };
+        out.vectors = Profile::fit_recycled_vec(recycled_v, nvec);
     } else {
+        drop(recycled_v);
         out.vectors = vec![0.0; nvec];
     }
     counters::add(&counters::N_PROFILE_FREQ_ALLOC, out.n_vectors as i64);
@@ -702,11 +799,13 @@ pub fn out_profile(profiles: &[&Profile], n_pos: i32, n_constraints: i32, dmat: 
 
     let inweight = 1.0 / n_profiles as f64; /* The maximal output weight is 1.0 */
 
-    if crate::accel::fast_paths() && crate::pool::n_threads() > 1 && o.verbose <= 10 && n >= 256 {
+    if crate::accel::fast_paths() && crate::pool::avail_threads() > 1 && o.verbose <= 10 && n >= 256 {
         out_profile_par(profiles, &mut out, n, inweight, dmat, n_codes);
     } else {
         out_profile_serial(profiles, &mut out, n, inweight, dmat, n_codes);
     }
+    out.fill_all_ones_masks(n);
+    out.codes_all_nocode = true;
     if o.verbose > 10 {
         eprintln!("Average {} profiles", n_profiles);
     }
@@ -871,6 +970,75 @@ pub fn update_out_profile(out: &mut Profile, old1: &Profile, old2: &Profile, new
     let mut i_freq_new = 0usize;
     assert!(n_active_old > 0);
 
+    if crate::accel::fast_paths() && o.verbose <= 2 && n_codes == MAXCODES {
+        if let Some(dmat) = dmat {
+            if out.code_dist.is_empty() {
+                out.code_dist = vec![0.0; n * MAXCODES];
+            }
+            let nw = Profile::mask_words(n);
+            let have_masks = old1.vec_mask.len() == nw && old2.vec_mask.len() == nw && new.vec_mask.len() == nw;
+            let args = crate::kernels::OutUpdArgs {
+                ow: out.weights.as_mut_ptr(),
+                ov: out.vectors.as_mut_ptr(),
+                ocd: out.code_dist.as_mut_ptr(),
+                w1: old1.weights.as_ptr(),
+                c1: old1.codes.as_ptr(),
+                v1: old1.vectors.as_ptr(),
+                w2: old2.weights.as_ptr(),
+                c2: old2.codes.as_ptr(),
+                v2: old2.vectors.as_ptr(),
+                wn: new.weights.as_ptr(),
+                cn: new.codes.as_ptr(),
+                vn: new.vectors.as_ptr(),
+                n_active_old: n_active_old as f64,
+                code_freq: dmat.code_freq.as_ptr() as *const f64,
+                eigentot: dmat.eigentot.as_ptr(),
+                eigeninv: dmat.eigeninv.as_ptr() as *const f64,
+                eigenval: dmat.eigenval.as_ptr(),
+                tol: F_POST_TOTAL_TOLERANCE,
+            };
+            const OUT_CHUNK: usize = 512;
+            if have_masks && n >= 2048 && crate::pool::avail_threads() > 1 {
+                let n_chunks = (n + OUT_CHUNK - 1) / OUT_CHUNK;
+                let mut offs = Vec::with_capacity(n_chunks + 1);
+                let (mut a, mut b, mut c) = (0usize, 0usize, 0usize);
+                const WPC: usize = OUT_CHUNK / 64;
+                for ch in 0..n_chunks {
+                    offs.push([a, b, c]);
+                    let w0 = ch * WPC;
+                    let w1 = (w0 + WPC).min(nw);
+                    for w in w0..w1 {
+                        a += old1.vec_mask[w].count_ones() as usize;
+                        b += old2.vec_mask[w].count_ones() as usize;
+                        c += new.vec_mask[w].count_ones() as usize;
+                    }
+                }
+                offs.push([a, b, c]);
+                assert!(a == old1.n_vectors as usize && b == old2.n_vectors as usize && c == new.n_vectors as usize);
+                let gp = crate::pool::SyncMut::new(&args as *const crate::kernels::OutUpdArgs as *mut crate::kernels::OutUpdArgs);
+                crate::pool::par_blocks(n_chunks, &|ch| {
+                    let start = ch * OUT_CHUNK;
+                    let end = (start + OUT_CHUNK).min(n);
+                    let mut h = unsafe { std::ptr::read(gp.at(0)) };
+                    h.v1 = unsafe { h.v1.add(offs[ch][0] * MAXCODES) };
+                    h.v2 = unsafe { h.v2.add(offs[ch][1] * MAXCODES) };
+                    h.vn = unsafe { h.vn.add(offs[ch][2] * MAXCODES) };
+                    let mut used = [0i64; 3];
+                    unsafe { crate::kernels::ft_update_out_profile_aa(&h, start as i32, end as i32, used.as_mut_ptr()) };
+                });
+            } else {
+                let mut used = [0i64; 3];
+                unsafe { crate::kernels::ft_update_out_profile_aa(&args, 0, n as i32, used.as_mut_ptr()) };
+                assert!(used == [old1.n_vectors as i64, old2.n_vectors as i64, new.n_vectors as i64]);
+            }
+            for i in 0..n_constraints as usize {
+                out.n_on[i] += new.n_on[i] - old1.n_on[i] - old2.n_on[i];
+                out.n_off[i] += new.n_off[i] - old1.n_off[i] - old2.n_off[i];
+            }
+            return;
+        }
+    }
+
     {
         let Profile { weights: ow, codes: oc, vectors: ov, .. } = &mut *out;
         for i in 0..n {
@@ -949,6 +1117,42 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
     if profile.code_dist.is_empty() {
         profile.code_dist = vec![0.0; n * n_codes];
     }
+    if crate::accel::fast_paths() && n_codes == MAXCODES && profile.n_vectors as usize == n && profile.codes_all_nocode {
+        if n >= 2048 && crate::pool::avail_threads() > 1 {
+            const CD_CHUNK: usize = 512;
+            let n_chunks = (n + CD_CHUNK - 1) / CD_CHUNK;
+            let vp = crate::pool::SyncMut::new(profile.vectors.as_ptr() as *mut f64);
+            let cp = crate::pool::SyncMut::new(profile.code_dist.as_mut_ptr());
+            let ei = dmat.eigeninv.as_ptr() as *const f64;
+            let ev = dmat.eigenval.as_ptr();
+            let eip = crate::pool::SyncMut::new(ei as *mut f64);
+            let evp = crate::pool::SyncMut::new(ev as *mut f64);
+            crate::pool::par_blocks(n_chunks, &|ch| {
+                let start = ch * CD_CHUNK;
+                let len = CD_CHUNK.min(n - start);
+                unsafe {
+                    crate::kernels::ft_set_code_dist_aa(
+                        vp.at(start * MAXCODES),
+                        eip.at(0),
+                        evp.at(0),
+                        cp.at(start * MAXCODES),
+                        len as i32,
+                    );
+                }
+            });
+        } else {
+            unsafe {
+                crate::kernels::ft_set_code_dist_aa(
+                    profile.vectors.as_ptr(),
+                    dmat.eigeninv.as_ptr() as *const f64,
+                    dmat.eigenval.as_ptr(),
+                    profile.code_dist.as_mut_ptr(),
+                    n_pos,
+                );
+            }
+        }
+        return;
+    }
     let mut i_freq = 0usize;
     let Profile { weights, codes, vectors, code_dist, .. } = &mut *profile;
     for i in 0..n {
@@ -961,18 +1165,25 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
     assert!(i_freq == profile.n_vectors as usize);
 }
 
-/// returned has no vectors (weights/codes allocated, zero-filled)
+/// returned has no vectors (weights zero-filled, codes NOCODE, masks zero-filled)
 pub fn new_profile(n_pos: i32, n_constraints: i32) -> Profile {
     let n = n_pos as usize;
     let nc = n_constraints as usize;
+    let nw = Profile::mask_words(n);
     Profile {
         weights: vec![0.0; n],
-        codes: vec![0; n],
+        codes: vec![NOCODE; n],
         vectors: Vec::new(),
         n_vectors: 0,
         code_dist: Vec::new(),
         n_on: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
         n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
+        active_mask: MaskBits::zeroed(nw),
+        vec_mask: MaskBits::zeroed(nw),
+        codes_all_nocode: false,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src: None,
     }
 }
 
@@ -1024,7 +1235,6 @@ mod tests {
         ("N.cpd5", 0x3fbea8b2760e2185),
     ];
 
-    #[cfg(feature = "leaf-mask")]
     #[test]
     fn leaf_mask_matches_ordered_distance() {
         let _g = crate::opts::test_guard();
@@ -1037,6 +1247,16 @@ mod tests {
         let a: Vec<u8> = (0..515).map(|i| if i % 7 == 0 { NOCODE } else { (i % 20) as u8 }).collect();
         let b: Vec<u8> = (0..515).map(|i| if i % 5 == 0 { NOCODE } else { (i % 13) as u8 }).collect();
         for n in [0, 1, 31, 32, 33, 63, 64, 65, 256, 515] {
+            let mut pa = new_profile(n as i32, 0);
+            let mut pb = new_profile(n as i32, 0);
+            for i in 0..n {
+                pa.codes[i] = a[i];
+                pa.weights[i] = if a[i] == NOCODE { 0.0 } else { 1.0 };
+                pb.codes[i] = b[i];
+                pb.weights[i] = if b[i] == NOCODE { 0.0 } else { 1.0 };
+            }
+            pa.rebuild_masks();
+            pb.rebuild_masks();
             for dm in [Some(&matrix), None] {
                 let (mut top, mut used) = (0.0_f64, 0_usize);
                 for (&x, &y) in a[..n].iter().zip(&b[..n]) {
@@ -1052,6 +1272,10 @@ mod tests {
                 let dist = if used == 0 { 1.0 } else { top / used as f64 };
                 assert_eq!(hit.weight.to_bits(), (used as f64).to_bits());
                 assert_eq!(hit.dist.to_bits(), dist.to_bits());
+                let mut hit_m = BestHit::default();
+                seq_dist_profiles(&pa, &pb, n as i32, dm, &mut hit_m);
+                assert_eq!(hit_m.weight.to_bits(), (used as f64).to_bits());
+                assert_eq!(hit_m.dist.to_bits(), dist.to_bits());
             }
         }
     }
