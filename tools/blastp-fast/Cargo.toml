@@ -13,6 +13,11 @@ crate-type = ["rlib"]
 name = "blastp-fast"
 path = "src/main.rs"
 
+[features]
+stream-tabular = []
+stream-avx2 = ["stream-tabular"]
+stream-sequential = []
+
 [dependencies]
 
 [profile.release]

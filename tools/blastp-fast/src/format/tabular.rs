@@ -1,6 +1,9 @@
 //! `-outfmt 6`, `7` and `10`: port of CBlastTabularInfo (objtools/align_format/tabular.cpp) and
 //! CBlastFormat::x_PrintTabularReport.
 
+#[cfg(feature = "stream-tabular")]
+mod stream;
+
 use super::aln::{AlnRows, DisplayMatrix};
 use super::defline::generate_defline;
 use super::printf::{fmt_e, score_strings};
