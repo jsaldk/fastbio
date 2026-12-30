@@ -347,6 +347,68 @@ fn cli_end_to_end_determinism_and_fail_closed() {
     assert!(!conv_fail.status.success(), "convertalis --format-output raw without sidecar must fail closed");
     assert!(!conv_fail.stderr.is_empty());
 
+    // Sidecar integrity checks: (a) 1-bit flip in raw_score (e.g. 2390->2391) must fail closed;
+    // (b) equal-length replacement alnDB with same bits must fail closed via content hash.
+    let valid_aln = dir.join("aln_t2_a_cb1");
+    let valid_sc_path = format!("{}.fsfast_raw", valid_aln.to_str().unwrap());
+    let orig_sc = std::fs::read(&valid_sc_path).unwrap();
+    // (a) Flip LSB of raw_score field (byte offset 48 + 12 = 60)
+    let corrupt_aln = dir.join("q100_aln_corrupt_sc");
+    for ext in ["", ".index", ".dbtype"] {
+        std::fs::copy(
+            format!("{}{}", valid_aln.to_str().unwrap(), ext),
+            format!("{}{}", corrupt_aln.to_str().unwrap(), ext),
+        )
+        .unwrap();
+    }
+    let mut bad_sc = orig_sc.clone();
+    bad_sc[60] ^= 0x01;
+    std::fs::write(format!("{}.fsfast_raw", corrupt_aln.to_str().unwrap()), &bad_sc).unwrap();
+    let corrupt_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            corrupt_aln.to_str().unwrap(),
+            dir.join("conv_corrupt_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!corrupt_fail.status.success(), "single-bit corrupted raw sidecar must fail closed");
+
+    // (b) Equal-length modified alnDB paired with stale sidecar must fail closed
+    let stale_aln = dir.join("q100_aln_stale_db");
+    for ext in ["", ".index", ".dbtype", ".fsfast_raw"] {
+        std::fs::copy(
+            format!("{}{}", valid_aln.to_str().unwrap(), ext),
+            format!("{}{}", stale_aln.to_str().unwrap(), ext),
+        )
+        .unwrap();
+    }
+    let mut mod_aln = std::fs::read(&stale_aln).unwrap();
+    let pos = mod_aln.iter().position(|&b| b == b'.').unwrap();
+    mod_aln[pos + 1] = if mod_aln[pos + 1] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&stale_aln, &mod_aln).unwrap();
+    let stale_fail = Command::new(&bin)
+        .args([
+            "convertalis",
+            q100_db.to_str().unwrap(),
+            q100_db.to_str().unwrap(),
+            stale_aln.to_str().unwrap(),
+            dir.join("conv_stale_raw.m8").to_str().unwrap(),
+            "--format-output",
+            raw_cols,
+            "-v",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!stale_fail.status.success(), "equal-length modified alnDB with stale sidecar must fail closed");
+
     // 4. easy-cluster outputs
     let clu_pfx = dir.join("clu");
     assert!(Command::new(&bin)

@@ -352,16 +352,40 @@ pub fn write_m8(
     w.flush().map_err(|e| format!("{path}: {e}"))
 }
 
-const RAW_SIDECAR_MAGIC: &[u8; 8] = b"FSRAW001";
+const RAW_SIDECAR_MAGIC: &[u8; 8] = b"FSRAW002";
 
 fn raw_sidecar_path(aln_db: &str) -> String {
     format!("{aln_db}.fsfast_raw")
 }
 
+/// Deterministic 128-bit integrity digest (two independent 64-bit keyed FNV/splitmix lanes)
+/// used to bind `<alnDB>.fsfast_raw` to both the native `<alnDB>` + `<alnDB>.index` bytes
+/// and its own payload so any single-bit flip or stale replacement DB fails closed.
+fn digest128(parts: &[&[u8]]) -> [u8; 16] {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15;
+    for part in parts {
+        let len_le = (part.len() as u64).to_le_bytes();
+        for &b in len_le.iter().chain(part.iter()) {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_add((b as u64).wrapping_add(1).wrapping_mul(0x9e3779b97f4a7c15));
+            h2 = (h2 ^ (h2 >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            h2 = (h2 ^ (h2 >> 27)).wrapping_mul(0x94d049bb133111eb);
+            h2 ^= h2 >> 31;
+        }
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h1.to_le_bytes());
+    out[8..].copy_from_slice(&h2.to_le_bytes());
+    out
+}
+
 /// Write native Foldseek alignment DB (`<alnDB>`, `<alnDB>.index`, `<alnDB>.dbtype` = 5),
-/// plus an exact raw-score sidecar (`<alnDB>.fsfast_raw`) so `convertalis --format-output raw`
-/// preserves exact forward raw scores across all alignment types, `--comp-bias-corr`, and `-a` settings
-/// without altering the stock-interoperable Foldseek alignment DB schema.
+/// plus an integrity-checked raw-score sidecar (`<alnDB>.fsfast_raw`) bound to the native
+/// `<alnDB>` data + `.index` content hash so `convertalis --format-output raw` preserves
+/// exact forward raw scores across all alignment types, `--comp-bias-corr`, and `-a` settings
+/// and fails closed on any stale, truncated, or single-bit corrupted sidecar.
 pub fn write_aln_db(path: &str, q: &StructDb, t: &StructDb, results: &[Vec<AlnHit>], write_cigar: bool) -> Result<(), String> {
     let mut w = DbWriter::create(path, DBTYPE_ALIGNMENT_RES)?;
     let mut buf = String::new();
@@ -394,39 +418,64 @@ pub fn write_aln_db(path: &str, q: &StructDb, t: &StructDb, results: &[Vec<AlnHi
     }
     w.close()?;
 
-    let aln_len = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    let aln_bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let idx_path = format!("{path}.index");
+    let idx_bytes = std::fs::read(&idx_path).map_err(|e| format!("{idx_path}: {e}"))?;
+    let aln_digest = digest128(&[&aln_bytes, &idx_bytes]);
+
+    let mut payload = Vec::with_capacity(48 + raw_records.len() * 16 + 16);
+    payload.extend_from_slice(RAW_SIDECAR_MAGIC);
+    payload.extend_from_slice(&(aln_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(&(idx_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(&aln_digest);
+    payload.extend_from_slice(&(raw_records.len() as u64).to_le_bytes());
+    for (qk, tk, bits, raw_sc) in raw_records {
+        payload.extend_from_slice(&qk.to_le_bytes());
+        payload.extend_from_slice(&tk.to_le_bytes());
+        payload.extend_from_slice(&bits.to_le_bytes());
+        payload.extend_from_slice(&raw_sc.to_le_bytes());
+    }
+    let payload_digest = digest128(&[&payload]);
+    payload.extend_from_slice(&payload_digest);
+
     let spath = raw_sidecar_path(path);
     let sf = File::create(&spath).map_err(|e| format!("{spath}: {e}"))?;
     let mut sw = BufWriter::new(sf);
-    sw.write_all(RAW_SIDECAR_MAGIC).map_err(|e| format!("{spath}: {e}"))?;
-    sw.write_all(&aln_len.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-    sw.write_all(&(raw_records.len() as u64).to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-    for (qk, tk, bits, raw_sc) in raw_records {
-        sw.write_all(&qk.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-        sw.write_all(&tk.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-        sw.write_all(&bits.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-        sw.write_all(&raw_sc.to_le_bytes()).map_err(|e| format!("{spath}: {e}"))?;
-    }
+    sw.write_all(&payload).map_err(|e| format!("{spath}: {e}"))?;
     sw.flush().map_err(|e| format!("{spath}: {e}"))
 }
 
-fn load_raw_sidecar(path: &str, expected_aln_len: u64) -> Option<Vec<(u32, u32, i32, i32)>> {
+fn load_raw_sidecar(path: &str, aln_data: &[u8]) -> Option<Vec<(u32, u32, i32, i32)>> {
     let spath = raw_sidecar_path(path);
     let bytes = std::fs::read(&spath).ok()?;
-    if bytes.len() < 24 || &bytes[..8] != RAW_SIDECAR_MAGIC {
+    // Header (48B): magic(8) + aln_len(8) + idx_len(8) + aln_digest(16) + count(8); trailer: payload_digest(16)
+    if bytes.len() < 64 || &bytes[..8] != RAW_SIDECAR_MAGIC {
         return None;
     }
-    let aln_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    if aln_len != expected_aln_len {
+    let (body, trailer) = bytes.split_at(bytes.len() - 16);
+    if digest128(&[body]) != trailer {
         return None;
     }
-    let count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
-    let need = 24usize.checked_add(count.checked_mul(16)?)?;
-    if bytes.len() != need {
+    let aln_len = u64::from_le_bytes(body[8..16].try_into().ok()?);
+    if aln_len != aln_data.len() as u64 {
+        return None;
+    }
+    let idx_path = format!("{path}.index");
+    let idx_bytes = std::fs::read(&idx_path).ok()?;
+    let idx_len = u64::from_le_bytes(body[16..24].try_into().ok()?);
+    if idx_len != idx_bytes.len() as u64 {
+        return None;
+    }
+    if digest128(&[aln_data, &idx_bytes]) != body[24..40] {
+        return None;
+    }
+    let count = u64::from_le_bytes(body[40..48].try_into().ok()?) as usize;
+    let need = 48usize.checked_add(count.checked_mul(16)?)?;
+    if body.len() != need {
         return None;
     }
     let mut out = Vec::with_capacity(count);
-    for chunk in bytes[24..].chunks_exact(16) {
+    for chunk in body[48..].chunks_exact(16) {
         let qk = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
         let tk = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
         let bits = i32::from_le_bytes(chunk[8..12].try_into().ok()?);
@@ -451,7 +500,7 @@ pub fn read_aln_db_opts(
     need_raw: bool,
 ) -> Result<Vec<Vec<AlnHit>>, String> {
     let raw = read_raw(path)?;
-    let sidecar = load_raw_sidecar(path, raw.data.len() as u64);
+    let sidecar = load_raw_sidecar(path, &raw.data);
     if need_raw && sidecar.is_none() {
         return Err(format!(
             "convertalis: --format-output raw requires exact raw-score metadata ('{}'), which is missing or stale for '{path}'; re-run search with foldseek-fast or use easy-search",
@@ -609,6 +658,18 @@ pub fn read_aln_db_opts(
                 rmsd,
                 cigar,
             });
+        }
+    }
+    if need_raw {
+        if let Some(ref sc) = sidecar {
+            if sidecar_idx != sc.len() {
+                return Err(format!(
+                    "convertalis: raw-score sidecar '{}' row count ({}) does not match alignment DB '{path}' ({})",
+                    raw_sidecar_path(path),
+                    sc.len(),
+                    sidecar_idx
+                ));
+            }
         }
     }
     Ok(results)
