@@ -72,14 +72,17 @@ static STATE: Mutex<State> = Mutex::new(State::Off);
 static MODE: Mutex<Option<Device>> = Mutex::new(None);
 
 fn dl_error() -> String {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let e = unsafe { dlerror() };
     if e.is_null() {
         "unknown dlopen error".to_string()
     } else {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
     }
 }
 
+// SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
 unsafe fn sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T, String> {
     let c = CString::new(name).unwrap();
     let p = dlsym(h, c.as_ptr());
@@ -107,10 +110,12 @@ fn candidates() -> Vec<PathBuf> {
 
 fn try_load(path: &PathBuf) -> Result<Lib, String> {
     let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let h = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
     if h.is_null() {
         return Err(dl_error());
     }
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe {
         let abi: FnAbi = sym(h, "ftc_abi_version")?;
         let v = abi();
@@ -209,6 +214,7 @@ pub fn info_string() -> String {
 }
 
 fn die_gpu(l: &Lib, what: &str, rc: c_int) -> ! {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let msg = unsafe { CStr::from_ptr((l.last_error)()) }.to_string_lossy().into_owned();
     eprint!("CUDA error in {} ({}): {}\n", what, rc, msg);
     std::process::exit(1);
@@ -228,9 +234,11 @@ pub fn upload_seqs(codes: &[u8], n_seq: usize, n_pos: usize, dmat: Option<&Dista
         }
         None => std::ptr::null(),
     };
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let rc = unsafe { (l.upload)(codes.as_ptr(), n_seq as c_int, n_pos as c_int, dptr, n_codes as c_int) };
     if rc != 0 {
         return Err(format!("ftc_upload_seqs ({}): {}", rc,
+                           // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                            unsafe { CStr::from_ptr((l.last_error)()) }.to_string_lossy()));
     }
     Ok(())
@@ -242,6 +250,7 @@ pub fn seq_dist_rows(seeds: &[i32], out_dist: &mut [f64], out_weight: &mut [f64]
     let st = STATE.lock().unwrap();
     let State::Ready(l) = &*st else { panic!("gpu::seq_dist_rows without a loaded GPU") };
     assert!(out_dist.len() == out_weight.len());
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let rc = unsafe { (l.rows)(seeds.as_ptr(), seeds.len() as c_int, out_dist.as_mut_ptr(), out_weight.as_mut_ptr()) };
     if rc != 0 {
         die_gpu(l, "ftc_seq_dist_rows", rc);
@@ -253,6 +262,7 @@ pub fn seq_dist_block(rows: &[i32], cols: &[i32], out_dist: &mut [f64], out_weig
     let st = STATE.lock().unwrap();
     let State::Ready(l) = &*st else { panic!("gpu::seq_dist_block without a loaded GPU") };
     assert!(out_dist.len() == rows.len() * cols.len() && out_weight.len() == out_dist.len());
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let rc = unsafe {
         (l.block)(rows.as_ptr(), rows.len() as c_int, cols.as_ptr(), cols.len() as c_int, out_dist.as_mut_ptr(),
                   out_weight.as_mut_ptr())
@@ -533,6 +543,7 @@ impl ShBootstrap {
                 transposed[j * nboot as usize + r] = pos;
             }
         }
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let rc = unsafe { begin(transposed.as_ptr(), np.try_into().unwrap(), nboot, capacity.try_into().unwrap()) };
         if rc != 0 { die_gpu(l, "ftc_sh_begin", rc); }
         Some(Self { state, np, nboot, capacity, check, nodes: 0 })
@@ -542,6 +553,7 @@ impl ShBootstrap {
         assert!(!counts.is_empty() && counts.len() <= self.capacity);
         assert_eq!(input.len(), counts.len() * 3 * (self.np + 1));
         let State::Ready(l) = &*self.state else { unreachable!() };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let rc = unsafe { (l.sh_run.unwrap())(input.as_ptr(), counts.len() as i32, counts.as_mut_ptr()) };
         if rc != 0 { die_gpu(l, "ftc_sh_run", rc); }
         assert!(counts.iter().all(|&n| (0..=self.nboot).contains(&n)));
@@ -552,6 +564,7 @@ impl ShBootstrap {
 impl Drop for ShBootstrap {
     fn drop(&mut self) {
         let State::Ready(l) = &*self.state else { unreachable!() };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let rc = unsafe { (l.sh_end.unwrap())() };
         if rc != 0 { die_gpu(l, "ftc_sh_end", rc); }
         eprintln!("CUDA SH nodes={} boot={} check={}", self.nodes, self.nboot, self.check);

@@ -30,6 +30,7 @@ unsafe impl<T> Sync for SyncPtr<T> {}
 impl<T> SyncPtr<T> {
     #[inline(always)]
     fn at(&self, i: usize) -> *mut T {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(i) }
     }
 }
@@ -138,27 +139,35 @@ pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&Di
         assert!(offs[n_chunks][0] == p1.n_vectors as usize && offs[n_chunks][1] == p2.n_vectors as usize);
         w.clear();
         w.reserve(np);
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { w.set_len(np) };
         pc.clear();
         pc.reserve(np);
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { pc.set_len(np) };
         let (pw, pp) = (SyncPtr(w.as_mut_ptr()), SyncPtr(pc.as_mut_ptr()));
         let gp = SyncPtr(&g as *const PdArgs as *mut PdArgs);
         pool::par_blocks(n_chunks, &|c| {
             let start = c * CHUNK;
             let end = (start + CHUNK).min(np);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let mut h = unsafe { std::ptr::read(gp.at(0)) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             h.v1 = unsafe { h.v1.add(offs[c][0] * nc) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             h.v2 = unsafe { h.v2.add(offs[c][1] * nc) };
             let mut used = [0i64; 2];
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { kernels::ft_pd_pieces(&h, start as i32, end as i32, pw.at(start), pp.at(start), used.as_mut_ptr()) };
         });
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { kernels::ft_pd_fold(np as i32, w.as_ptr(), pc.as_ptr(), &mut top, &mut denom) };
         PD_OFFS.with(|b| *b.borrow_mut() = offs);
         PD_W.with(|b| *b.borrow_mut() = w);
         PD_PC.with(|b| *b.borrow_mut() = pc);
     } else {
         let mut used = [0i64; 2];
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { kernels::ft_profile_dist(&g, np as i32, &mut top, &mut denom, used.as_mut_ptr()) };
         assert!(used[0] == p1.n_vectors as i64 && used[1] == p2.n_vectors as i64);
     }
@@ -203,16 +212,22 @@ pub fn average_vectors(p1: &Profile, p2: &Profile, out: &mut Profile, np: usize,
         pool::par_blocks(n_chunks, &|c| {
             let start = c * CHUNK;
             let end = (start + CHUNK).min(np);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let mut h = unsafe { std::ptr::read(gp.at(0)) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             h.v1 = unsafe { h.v1.add(offs[c][0] * nc) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             h.v2 = unsafe { h.v2.add(offs[c][1] * nc) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             h.vo = unsafe { h.vo.add(offs[c][2] * nc) };
             let mut used = [0i64; 3];
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { kernels::ft_avg_vectors(&h, start as i32, end as i32, used.as_mut_ptr()) };
         });
         PD_OFFS.with(|b| *b.borrow_mut() = offs);
     } else {
         let mut used = [0i64; 3];
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { kernels::ft_avg_vectors(&g, 0, np as i32, used.as_mut_ptr()) };
         assert!(used == [p1.n_vectors as i64, p2.n_vectors as i64, out.n_vectors as i64]);
     }

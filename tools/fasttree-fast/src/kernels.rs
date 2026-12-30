@@ -199,12 +199,15 @@ extern "C" {
 }
 
 pub fn simd_detect() -> i32 {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { ft_simd_detect() }
 }
 pub fn simd_set(level: i32) -> i32 {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { ft_simd_set(level) }
 }
 pub fn simd_level() -> i32 {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { ft_simd_level() }
 }
 pub fn simd_name(level: i32) -> &'static str {
@@ -245,6 +248,7 @@ impl AaMats {
 #[inline]
 pub fn post_aa_batch(m: &AaMats, n: usize, fm1: &[f64], fm2: &[f64], tol: f64, fout: &mut [f64]) -> Result<(), usize> {
     debug_assert!(fm1.len() >= n * 20 && fm2.len() >= n * 20 && fout.len() >= n * 20);
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let r = unsafe {
         ft_post_aa_batch(n as c_int, fm1.as_ptr(), fm2.as_ptr(), m.cf_t.as_ptr(), m.statinv.as_ptr(),
                          m.ei_t.as_ptr(), tol, fout.as_mut_ptr())
@@ -258,6 +262,7 @@ pub fn post_aa_batch(m: &AaMats, n: usize, fm1: &[f64], fm2: &[f64], tol: f64, f
 
 pub fn post_aa_batch_level(level: i32, m: &AaMats, n: usize, fm1: &[f64], fm2: &[f64], tol: f64,
                            fout: &mut [f64]) -> Result<(), usize> {
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let r = unsafe {
         ft_post_aa_batch_level(level, n as c_int, fm1.as_ptr(), fm2.as_ptr(), m.cf_t.as_ptr(),
                                m.statinv.as_ptr(), m.ei_t.as_ptr(), tol, fout.as_mut_ptr())

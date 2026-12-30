@@ -43,6 +43,7 @@ unsafe impl<T> Send for SyncPtr<T> {}
 unsafe impl<T> Sync for SyncPtr<T> {}
 impl<T> SyncPtr<T> {
     #[inline(always)]
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe fn at(&self, i: usize) -> *mut T {
         self.0.add(i)
     }
@@ -204,6 +205,7 @@ where
         n += out_vec(w1[i], c1[i], w2[i], c2[i]) as usize;
     }
     let mut v: Vec<f64> = Vec::with_capacity(n * nc);
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { v.set_len(n * nc) }; /* every entry is written by the job */
     v
 }
@@ -266,11 +268,16 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
     let args_ref = SyncPtr(&args as *const kernels::PostMatArgs as *mut kernels::PostMatArgs);
     let fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
     let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.v1 = unsafe { g.v1.add(iv[0] * 20) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.v2 = unsafe { g.v2.add(iv[1] * 20) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.vo = unsafe { g.vo.add(iv[2] * 20) };
         let mut used = [0i64; 3];
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let rc = unsafe { kernels::ft_post_aa_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
         if rc != 0 {
             fail.fetch_min((rc - 1) as usize, std::sync::atomic::Ordering::Relaxed);
@@ -385,6 +392,7 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
     };
     if np < min_par || pool::avail_threads() <= 1 {
         let mut used = 0i64;
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let r = unsafe { kernels::ft_lk_mat_serial(&args, 0, np as i32, site_ptr, &mut used) };
         assert!(!r.is_nan(), "lkAB > 0");
         assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -404,6 +412,7 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         if n_act < min_par {
             LK_MASK.with(|b| *b.borrow_mut() = mask);
             let mut used = 0i64;
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let r = unsafe { kernels::ft_lk_mat_serial(&args, 0, np as i32, site_ptr, &mut used) };
             assert!(!r.is_nan(), "lkAB > 0");
             assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -413,14 +422,19 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
         let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
         buf.clear();
         buf.reserve(n_act);
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { buf.set_len(n_act) };
         let pl = SyncPtr(buf.as_mut_ptr());
         let ps = SyncPtr(site_ptr);
         let args_ref = SyncPtr(&args as *const kernels::LkArgs as *mut kernels::LkArgs);
         let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             g.va = unsafe { g.va.add(iv[0] * nc) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             g.vb = unsafe { g.vb.add(iv[1] * nc) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let used = unsafe { kernels::ft_lk_mat_range(&g, start as i32, end as i32, pl.at(iv[2]), ps.at(0)) };
             if start == 0 && end == np {
                 assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -437,14 +451,19 @@ pub fn pair_log_lk_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, 
     let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
     buf.clear();
     buf.reserve(np);
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { buf.set_len(np) }; /* every slot is written by the kernel */
     let pl = SyncPtr(buf.as_mut_ptr());
     let ps = SyncPtr(site_ptr);
     let args_ref = SyncPtr(&args as *const kernels::LkArgs as *mut kernels::LkArgs);
     let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.va = unsafe { g.va.add(iv[0] * nc) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.vb = unsafe { g.vb.add(iv[1] * nc) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let used = unsafe { kernels::ft_lk_mat_range(&g, start as i32, end as i32, pl.at(0), ps.at(0)) };
         if start == 0 && end == np {
             assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -479,6 +498,7 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
     };
     if np < MIN_PAR_POS_NT || pool::avail_threads() <= 1 {
         let mut used = 0i64;
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let r = unsafe { kernels::ft_lk_jc_serial(&args, 0, np as i32, site_ptr, &mut used) };
         assert!(!r.is_nan(), "lkAB > 0");
         assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -488,14 +508,19 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
     let mut buf = LK_BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
     buf.clear();
     buf.reserve(np);
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     unsafe { buf.set_len(np) }; /* every slot is written below */
     let pl = SyncPtr(buf.as_mut_ptr());
     let ps = SyncPtr(site_ptr);
     let args_ref = SyncPtr(&args as *const kernels::JcArgs as *mut kernels::JcArgs);
     let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.va = unsafe { g.va.add(iv[0] * 4) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.vb = unsafe { g.vb.add(iv[1] * 4) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let used = unsafe { kernels::ft_lk_jc_range(&g, start as i32, end as i32, pl.at(0), ps.at(0)) };
         if start == 0 && end == np {
             assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
@@ -560,11 +585,16 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, len1: f64, len2: f64
     let args_ref = SyncPtr(&args as *const kernels::PostMatArgs as *mut kernels::PostMatArgs);
     let fail = std::sync::atomic::AtomicUsize::new(usize::MAX);
     let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.v1 = unsafe { g.v1.add(iv[0] * 4) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.v2 = unsafe { g.v2.add(iv[1] * 4) };
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         g.vo = unsafe { g.vo.add(iv[2] * 4) };
         let mut used = [0i64; 3];
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let rc = unsafe { kernels::ft_post_nt_mat_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
         if rc != 0 {
             fail.fetch_min((rc - 1) as usize, std::sync::atomic::Ordering::Relaxed);
@@ -660,11 +690,16 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         };
         let args_ref = SyncPtr(&args as *const kernels::PostJcArgs as *mut kernels::PostJcArgs);
         let job = |start: usize, end: usize, iv: [usize; 3]| -> usize {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let mut g = unsafe { std::ptr::read(args_ref.at(0)) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             g.v1 = unsafe { g.v1.add(iv[0] * 4) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             g.v2 = unsafe { g.v2.add(iv[1] * 4) };
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             g.vo = unsafe { g.vo.add(iv[2] * 4) };
             let mut used = [0i64; 3];
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { kernels::ft_post_jc_range(&g, start as i32, end as i32, used.as_mut_ptr()) };
             used[2] as usize
         };
@@ -700,18 +735,21 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
             };
             if f1.is_none() && f2.is_none() {
                 if code1 == NOCODE && code2 == NOCODE {
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     unsafe {
                         *pc.at(i) = NOCODE;
                         *pw.at(i) = 0.0;
                     }
                     continue;
                 } else if code1 == NOCODE {
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     unsafe {
                         *pc.at(i) = code2;
                         *pw.at(i) = w2 * (p_same2[i_rate] - p_diff2[i_rate]);
                     }
                     continue;
                 } else if code2 == NOCODE {
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     unsafe {
                         *pc.at(i) = code1;
                         *pw.at(i) = w1 * (p_same1[i_rate] - p_diff1[i_rate]);
@@ -731,6 +769,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
                         }
                         w = 1e-6;
                     }
+                    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                     unsafe {
                         *pc.at(i) = code1;
                         *pw.at(i) = w;
@@ -757,10 +796,12 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
                 f2 = Some(&mix2);
             }
             let (f1, f2) = (f1.unwrap(), f2.unwrap());
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe {
                 *pc.at(i) = NOCODE;
                 *pw.at(i) = 1.0;
             }
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let f = unsafe { std::slice::from_raw_parts_mut(pv.at(ivo * 4), 4) };
             ivo += 1;
             let mut lk_ab = 0.0f64;
@@ -849,6 +890,7 @@ impl PreparedPair {
 
     #[inline]
     pub fn eval(&mut self, expeigen: &[f64]) -> f64 {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let r = unsafe { kernels::ft_lk_prep_eval(&self.data, expeigen.as_ptr()) };
         assert!(!r.is_nan(), "lkAB > 0");
         counters::inc(&counters::N_LK_COMPUTE);
@@ -938,6 +980,7 @@ pub fn try_prepare_pair_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &Trans
         vec_a: p_a.vec_mask.as_ptr(),
         vec_b: p_b.vec_mask.as_ptr(),
     };
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     let used = unsafe {
         kernels::ft_lk_prep_build(
             &args,

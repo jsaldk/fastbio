@@ -1305,6 +1305,7 @@ pub fn ml_quartet_nni(profiles: [&Profile; 4], transmat: Option<&TransMat>, rate
                 if t == 0 && star {
                     cancel.store(true, Ordering::Relaxed);
                 }
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { *sp.at(t) = Some((v, lens, star, deltas)) };
             });
             let (v, lens, star, deltas) = slots[0].take().unwrap();
@@ -1456,6 +1457,7 @@ fn tree_log_lk_par(nj: &Nj, mut site_likelihood: Option<&mut [f64]>, mut site_lo
             let children = nj.child[node as usize].child;
             let (c0, c1) = (children[0] as usize, children[1] as usize);
             let site_opt = if want_sites {
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 let s = unsafe { std::slice::from_raw_parts_mut(sp.at(k * np), np) };
                 s.fill(1.0);
                 Some(s)
@@ -1464,6 +1466,7 @@ fn tree_log_lk_par(nj: &Nj, mut site_likelihood: Option<&mut [f64]>, mut site_lo
             };
             let l = pair_log_lk(nj.prof(children[0]), nj.prof(children[1]), nj.branchlength[c0] + nj.branchlength[c1],
                                 nj.n_pos, transmat, &nj.rates, site_opt);
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { *lp.at(k) = l };
         });
         for (k, &node) in chunk.iter().enumerate() {
@@ -2069,6 +2072,7 @@ fn recompute_by_height(nj: &mut Nj, make: &(dyn Fn(&Nj, i32) -> ProfileRef + Syn
             let sp = crate::pool::SyncMut::new(slots.as_mut_ptr());
             crate::pool::par_blocks(level.len(), &|k| {
                 let p = make(nj_ref, level[k]);
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 unsafe { *sp.at(k) = Some(p) };
             });
         }

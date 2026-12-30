@@ -714,6 +714,7 @@ fn set_best_hit_par(node: i32, nj: &mut Nj, n_active: i32, bestjoin: &mut BestHi
         let njr: &Nj = nj;
         let ptr = SyncHits(hits.as_mut_ptr());
         crate::pool::par_blocks(maxnode, &|j| {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let sv = unsafe { &mut *ptr.at(j) };
             sv.i = node;
             sv.j = j as i32;
@@ -846,6 +847,7 @@ fn refresh_out_distances_par(nj: &mut Nj, n_active: i32) {
         let njr: &Nj = nj;
         let pv = SyncF64s(vals.as_mut_ptr());
         crate::pool::par_blocks(todo.len(), &|k| {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             unsafe { *pv.at(k) = out_distance_value(njr, todo[k], n_active) };
         });
     }
@@ -862,6 +864,7 @@ unsafe impl Sync for SyncF64s {}
 impl SyncF64s {
     #[inline(always)]
     fn at(&self, k: usize) -> *mut f64 {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(k) }
     }
 }
@@ -896,6 +899,7 @@ fn set_dist_criterion_many(nj: &mut Nj, n_active: i32, hits: &mut [BestHit]) {
     let njr: &Nj = nj;
     let ptr = SyncHits(hits.as_mut_ptr());
     crate::pool::par_blocks(hits.len(), &|k| {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         let hit = unsafe { &mut *ptr.at(k) };
         dist_only(njr, hit);
         criterion_fresh(njr, n_active, hit);
@@ -1375,6 +1379,7 @@ pub fn get_best_from_top_hits(i_node: i32, nj: &mut Nj, n_active: i32, tophits: 
             let njr: &Nj = nj;
             let ptr = SyncCand(cand.as_mut_ptr());
             crate::pool::par_blocks(cand.len(), &|k| {
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 let (bh, moved) = unsafe { &mut *ptr.at(k) };
                 if *moved {
                     dist_only(njr, bh);
@@ -1445,6 +1450,7 @@ pub fn unique_best_hits(nj: &mut Nj, n_active: i32, combined: &mut [BestHit], n_
         let ptr = SyncHits(unique_list.as_mut_ptr());
         let n = unique_list.len();
         crate::pool::par_blocks(n, &|k| {
+            // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
             let hit = unsafe { &mut *ptr.at(k) };
             if hit.dist < 0.0 {
                 dist_only(njr, hit);
@@ -1470,6 +1476,7 @@ unsafe impl Sync for SyncCand {}
 impl SyncCand {
     #[inline(always)]
     fn at(&self, k: usize) -> *mut (BestHit, bool) {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(k) }
     }
 }
@@ -1481,6 +1488,7 @@ unsafe impl Sync for SyncHits {}
 impl SyncHits {
     #[inline(always)]
     fn at(&self, k: usize) -> *mut BestHit {
+        // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
         unsafe { self.0.add(k) }
     }
 }

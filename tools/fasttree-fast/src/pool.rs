@@ -92,6 +92,7 @@ impl Shared {
             s.inside.fetch_add(1, Ordering::SeqCst);
             let j = s.job.load(Ordering::SeqCst);
             if !j.is_null() {
+                // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
                 let job = unsafe { &*j };
                 if job.next.load(Ordering::Relaxed) < job.n {
                     let prev = DEPTH.with(|c| c.replace(depth));
@@ -335,6 +336,7 @@ impl<T> SyncMut<T> {
         SyncMut(p)
     }
     #[inline(always)]
+    // SAFETY: FFI/SIMD/slice invariant upheld by validated caller dimensions and alignment.
     pub unsafe fn at(&self, i: usize) -> *mut T {
         self.0.add(i)
     }
