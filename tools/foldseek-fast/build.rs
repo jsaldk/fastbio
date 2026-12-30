@@ -25,7 +25,7 @@ fn main() {
         "-ffile-prefix-map=.=.",
         "-fno-stack-protector",
     ];
-    let units: [(&str, &str, &[&str]); 4] = [
+    let units: [(&str, &str, &[&str]); 6] = [
         ("csrc/fs_3di.c", "fs_3di_fma.o", &["-mavx2", "-mfma", "-ffp-contract=fast", "-DFS_3DI_FMA"]),
         ("csrc/fs_3di.c", "fs_3di_nofma.o", &["-ffp-contract=fast"]),
         ("csrc/fs_sw_avx2.c", "fs_sw_avx2.o", &["-mavx2", "-mfma", "-mbmi2", "-mpopcnt"]),
@@ -33,6 +33,12 @@ fn main() {
             "csrc/fs_sw_avx512.c",
             "fs_sw_avx512.o",
             &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx2", "-mfma", "-mbmi2", "-mpopcnt"],
+        ),
+        ("csrc/fs_tm_avx2.c", "fs_tm_avx2.o", &["-mavx2", "-mno-fma", "-ffp-contract=off"]),
+        (
+            "csrc/fs_tm_avx512.c",
+            "fs_tm_avx512.o",
+            &["-mavx512f", "-mavx512vl", "-mavx2", "-mno-fma", "-ffp-contract=off"],
         ),
     ];
     let mut objs = Vec::new();
@@ -61,6 +67,8 @@ fn main() {
         "csrc/fs_3di.c",
         "csrc/fs_sw_avx2.c",
         "csrc/fs_sw_avx512.c",
+        "csrc/fs_tm_avx2.c",
+        "csrc/fs_tm_avx512.c",
     ] {
         println!("cargo:rerun-if-changed={f}");
     }

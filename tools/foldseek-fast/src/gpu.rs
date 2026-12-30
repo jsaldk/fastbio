@@ -1344,7 +1344,7 @@ pub fn gpu_align_stage2(
                     };
                     let fident = nident[li] as f32 / denom;
                     if fident >= p.min_seq_id
-                        && (p.need_struct_metrics || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || it.bits > 0)
+                        && (p.need_tm || p.need_lddt || p.tmscore_thr > 0.0 || p.lddt_thr > 0.0 || it.bits > 0)
                     {
                         met_indices.push(li);
                     }

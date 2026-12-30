@@ -99,11 +99,20 @@ impl OutCol {
         )
     }
 
+    pub fn needs_tm(self) -> bool {
+        matches!(self, OutCol::AlnTmScore | OutCol::QTmScore | OutCol::TTmScore | OutCol::Rmsd)
+    }
+
+    pub fn needs_tm_full(self) -> bool {
+        matches!(self, OutCol::QTmScore | OutCol::TTmScore | OutCol::Rmsd)
+    }
+
+    pub fn needs_lddt(self) -> bool {
+        matches!(self, OutCol::Lddt)
+    }
+
     pub fn needs_struct_metrics(self) -> bool {
-        matches!(
-            self,
-            OutCol::AlnTmScore | OutCol::QTmScore | OutCol::TTmScore | OutCol::Lddt | OutCol::Rmsd
-        )
+        self.needs_tm() || self.needs_lddt()
     }
 }
 

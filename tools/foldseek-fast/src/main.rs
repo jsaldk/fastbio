@@ -30,7 +30,8 @@ fn run() -> Result<(), String> {
         Command::EasySearch(mut cfg) => {
             let t0 = std::time::Instant::now();
             let threads = effective_threads(cfg.pref.threads);
-            let need_ca = cfg.align.need_struct_metrics
+            let need_ca = cfg.align.need_tm
+                || cfg.align.need_lddt
                 || cfg.align.sort_by_structure_bits
                 || cfg.align.tmscore_thr > 0.0
                 || cfg.align.lddt_thr > 0.0
@@ -94,7 +95,8 @@ fn run() -> Result<(), String> {
                 ));
             }
             let threads = effective_threads(cfg.pref.threads);
-            let need_ca = cfg.align.need_struct_metrics
+            let need_ca = cfg.align.need_tm
+                || cfg.align.need_lddt
                 || cfg.align.sort_by_structure_bits
                 || cfg.align.tmscore_thr > 0.0
                 || cfg.align.lddt_thr > 0.0

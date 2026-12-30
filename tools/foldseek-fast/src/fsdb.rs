@@ -102,6 +102,34 @@ impl StructDb {
         !self.ca.is_empty()
     }
 
+    /// Pre-decode all C-alpha coordinates in parallel into a flat residue buffer.
+    pub fn decode_all_ca(&self, threads: usize) -> Vec<[f32; 3]> {
+        let total = self.total_residues();
+        if !self.ca.is_empty() {
+            return self.ca.clone();
+        }
+        let mut out = vec![[f32::NAN; 3]; total];
+        if self.ca_slice.is_empty() {
+            return out;
+        }
+        let p_out = crate::util::SendPtr(out.as_mut_ptr());
+        let threads = crate::util::effective_threads(threads);
+        crate::util::par_for(self.n(), threads, 128, |_, i| {
+            let p_out = &p_out;
+            let l = self.len[i] as usize;
+            if l == 0 || i >= self.ca_slice.len() {
+                return;
+            }
+            let (co, cl) = self.ca_slice[i];
+            if cl == 0 {
+                return;
+            }
+            let dst = unsafe { std::slice::from_raw_parts_mut(p_out.0.add(self.off[i]), l) };
+            decode_ca_to_slice(&self.ca_raw[co..co + cl], dst);
+        });
+        out
+    }
+
     /// Decode C-alpha coordinates for entry `i` into `out` (works for both eager and lazy DBs).
     pub fn decode_ca_into(&self, i: usize, out: &mut Vec<[f32; 3]>) {
         let l = self.len[i] as usize;
@@ -314,7 +342,46 @@ pub fn read_raw(path: &str) -> Result<RawDb, String> {
     Ok(RawDb { data, index })
 }
 
-/// Decode Foldseek `_ca` entry into a reusable buffer (diff-encoded i32+i16*1000 or plain f32x3).
+/// Decode Foldseek `_ca` entry into a pre-sized slice in one pass (diff-encoded i32+i16*1000 or plain f32x3).
+pub fn decode_ca_to_slice(bytes: &[u8], dst: &mut [[f32; 3]]) {
+    let l = dst.len();
+    if l == 0 {
+        return;
+    }
+    let diff_bytes = 3 * (4 + 2 * (l - 1));
+    if bytes.len() == diff_bytes || bytes.len() == diff_bytes + 1 {
+        let stride = 4 + 2 * (l - 1);
+        let b1 = stride;
+        let b2 = 2 * stride;
+        let mut cx = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut cy = i32::from_le_bytes([bytes[b1], bytes[b1 + 1], bytes[b1 + 2], bytes[b1 + 3]]);
+        let mut cz = i32::from_le_bytes([bytes[b2], bytes[b2 + 1], bytes[b2 + 2], bytes[b2 + 3]]);
+        dst[0] = [cx as f32 * 0.001, cy as f32 * 0.001, cz as f32 * 0.001];
+        for (k, pt) in dst.iter_mut().enumerate().skip(1) {
+            let p = 4 + 2 * (k - 1);
+            cx += i16::from_le_bytes([bytes[p], bytes[p + 1]]) as i32;
+            cy += i16::from_le_bytes([bytes[b1 + p], bytes[b1 + p + 1]]) as i32;
+            cz += i16::from_le_bytes([bytes[b2 + p], bytes[b2 + p + 1]]) as i32;
+            *pt = [cx as f32 * 0.001, cy as f32 * 0.001, cz as f32 * 0.001];
+        }
+        return;
+    }
+    if bytes.len() >= 12 * l {
+        let b1 = l * 4;
+        let b2 = 2 * l * 4;
+        for (k, pt) in dst.iter_mut().enumerate() {
+            let p = k * 4;
+            let x = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+            let y = f32::from_le_bytes([bytes[b1 + p], bytes[b1 + p + 1], bytes[b1 + p + 2], bytes[b1 + p + 3]]);
+            let z = f32::from_le_bytes([bytes[b2 + p], bytes[b2 + p + 1], bytes[b2 + p + 2], bytes[b2 + p + 3]]);
+            *pt = [x, y, z];
+        }
+        return;
+    }
+    dst.fill([f32::NAN; 3]);
+}
+
+/// Decode Foldseek `_ca` entry into a reusable buffer without pre-zeroing.
 pub fn decode_ca_to_buf(bytes: &[u8], l: usize, out: &mut Vec<[f32; 3]>) {
     out.clear();
     if l == 0 {
@@ -322,29 +389,33 @@ pub fn decode_ca_to_buf(bytes: &[u8], l: usize, out: &mut Vec<[f32; 3]>) {
     }
     let diff_bytes = 3 * (4 + 2 * (l - 1));
     if bytes.len() == diff_bytes || bytes.len() == diff_bytes + 1 {
-        out.resize(l, [0.0f32; 3]);
         let stride = 4 + 2 * (l - 1);
-        for axis in 0..3 {
-            let base = axis * stride;
-            let mut cur = i32::from_le_bytes([bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]);
-            out[0][axis] = cur as f32 * 0.001;
-            for (k, pt) in out.iter_mut().enumerate().skip(1) {
-                let p = base + 4 + 2 * (k - 1);
-                let d = i16::from_le_bytes([bytes[p], bytes[p + 1]]) as i32;
-                cur += d;
-                pt[axis] = cur as f32 * 0.001;
-            }
+        let b1 = stride;
+        let b2 = 2 * stride;
+        out.reserve(l);
+        let mut cx = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut cy = i32::from_le_bytes([bytes[b1], bytes[b1 + 1], bytes[b1 + 2], bytes[b1 + 3]]);
+        let mut cz = i32::from_le_bytes([bytes[b2], bytes[b2 + 1], bytes[b2 + 2], bytes[b2 + 3]]);
+        out.push([cx as f32 * 0.001, cy as f32 * 0.001, cz as f32 * 0.001]);
+        for k in 1..l {
+            let p = 4 + 2 * (k - 1);
+            cx += i16::from_le_bytes([bytes[p], bytes[p + 1]]) as i32;
+            cy += i16::from_le_bytes([bytes[b1 + p], bytes[b1 + p + 1]]) as i32;
+            cz += i16::from_le_bytes([bytes[b2 + p], bytes[b2 + p + 1]]) as i32;
+            out.push([cx as f32 * 0.001, cy as f32 * 0.001, cz as f32 * 0.001]);
         }
         return;
     }
     if bytes.len() >= 12 * l {
-        out.resize(l, [0.0f32; 3]);
-        for axis in 0..3 {
-            let base = axis * l * 4;
-            for (k, pt) in out.iter_mut().enumerate() {
-                let p = base + k * 4;
-                pt[axis] = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
-            }
+        let b1 = l * 4;
+        let b2 = 2 * l * 4;
+        out.reserve(l);
+        for k in 0..l {
+            let p = k * 4;
+            let x = f32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+            let y = f32::from_le_bytes([bytes[b1 + p], bytes[b1 + p + 1], bytes[b1 + p + 2], bytes[b1 + p + 3]]);
+            let z = f32::from_le_bytes([bytes[b2 + p], bytes[b2 + p + 1], bytes[b2 + p + 2], bytes[b2 + p + 3]]);
+            out.push([x, y, z]);
         }
         return;
     }
