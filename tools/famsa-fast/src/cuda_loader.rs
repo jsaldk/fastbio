@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
+use std::sync::Mutex;
 
 type MstEdges = (Vec<u32>, Vec<u32>, Vec<f64>);
 
@@ -65,8 +66,16 @@ type AlignWaveBatchFn = unsafe extern "C" fn(
     *mut i64,
 ) -> c_int;
 
-type LastMstInfoFn = unsafe extern "C" fn(
-    *const c_void,
+type MstExFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const u8,
+    *const u64,
+    *const u32,
+    c_int,
+    *mut u32,
+    *mut u32,
+    *mut f64,
     *mut c_char,
     usize,
     *mut c_char,
@@ -85,7 +94,8 @@ pub struct CudaBackend {
     dist_mat_fn: DistMatFn,
     queries_lcs_fn: QueriesLcsFn,
     align_wave_fn: Option<AlignWaveBatchFn>,
-    last_mst_info_fn: Option<LastMstInfoFn>,
+    mst_ex_fn: Option<MstExFn>,
+    mst_lock: Mutex<()>,
 }
 
 unsafe impl Send for CudaBackend {}
@@ -168,7 +178,7 @@ impl CudaBackend {
                 let sym_dist = libc::dlsym(handle, c"famsa_cuda_dist_matrix_f32".as_ptr());
                 let sym_queries = libc::dlsym(handle, c"famsa_cuda_lcs_queries_vs_all".as_ptr());
                 let sym_wave = libc::dlsym(handle, c"famsa_cuda_align_wave_batch".as_ptr());
-                let sym_mst_info = libc::dlsym(handle, c"famsa_cuda_last_mst_info".as_ptr());
+                let sym_mst_ex = libc::dlsym(handle, c"famsa_cuda_mst_ex".as_ptr());
 
                 if sym_init.is_null()
                     || sym_destroy.is_null()
@@ -190,10 +200,10 @@ impl CudaBackend {
                 } else {
                     Some(std::mem::transmute::<*mut c_void, AlignWaveBatchFn>(sym_wave))
                 };
-                let last_mst_info_fn: Option<LastMstInfoFn> = if sym_mst_info.is_null() {
+                let mst_ex_fn: Option<MstExFn> = if sym_mst_ex.is_null() {
                     None
                 } else {
-                    Some(std::mem::transmute::<*mut c_void, LastMstInfoFn>(sym_mst_info))
+                    Some(std::mem::transmute::<*mut c_void, MstExFn>(sym_mst_ex))
                 };
 
                 let mut name_buf = [0u8; 256];
@@ -226,7 +236,8 @@ impl CudaBackend {
                     dist_mat_fn,
                     queries_lcs_fn,
                     align_wave_fn,
-                    last_mst_info_fn,
+                    mst_ex_fn,
+                    mst_lock: Mutex::new(()),
                 });
             }
         }
@@ -241,59 +252,82 @@ impl CudaBackend {
         lens: &[u32],
         dist_mode: i32,
     ) -> Result<MstEdges, i32> {
+        self.mst_with_info(n_seqs, seqs_flat, offsets, lens, dist_mode)
+            .map(|(edges, _, _)| edges)
+            .map_err(|(rc, _)| rc)
+    }
+
+    /// Thread-safe MST call returning `(edges, actual_backend, fallback_or_error_reason)` directly
+    /// from per-call caller-owned output buffers (serialized per `CudaBackend` to prevent
+    /// default-stream vs stream-capture contention across parallel medoid subtrees).
+    pub fn mst_with_info(
+        &self,
+        n_seqs: u32,
+        seqs_flat: &[u8],
+        offsets: &[u64],
+        lens: &[u32],
+        dist_mode: i32,
+    ) -> Result<(MstEdges, String, String), (i32, String)> {
+        let _guard = self.mst_lock.lock().unwrap_or_else(|e| e.into_inner());
         let m = (n_seqs as usize).saturating_sub(1);
         let mut out_u = vec![0u32; m];
         let mut out_v = vec![0u32; m];
         let mut out_d = vec![0.0f64; m];
-        let rc = unsafe {
-            (self.boruvka_fn)(
-                self.ctx,
-                n_seqs,
-                seqs_flat.as_ptr(),
-                offsets.as_ptr(),
-                lens.as_ptr(),
-                dist_mode as c_int,
-                out_u.as_mut_ptr(),
-                out_v.as_mut_ptr(),
-                out_d.as_mut_ptr(),
-            )
-        };
-        if rc == 0 {
-            Ok((out_u, out_v, out_d))
+        if let Some(f_ex) = self.mst_ex_fn {
+            let mut backend_buf = [0u8; 64];
+            let mut reason_buf = [0u8; 256];
+            let rc = unsafe {
+                f_ex(
+                    self.ctx,
+                    n_seqs,
+                    seqs_flat.as_ptr(),
+                    offsets.as_ptr(),
+                    lens.as_ptr(),
+                    dist_mode as c_int,
+                    out_u.as_mut_ptr(),
+                    out_v.as_mut_ptr(),
+                    out_d.as_mut_ptr(),
+                    backend_buf.as_mut_ptr() as *mut c_char,
+                    backend_buf.len(),
+                    reason_buf.as_mut_ptr() as *mut c_char,
+                    reason_buf.len(),
+                )
+            };
+            let backend = unsafe {
+                CStr::from_ptr(backend_buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let reason = unsafe {
+                CStr::from_ptr(reason_buf.as_ptr() as *const c_char)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if rc == 0 {
+                Ok(((out_u, out_v, out_d), backend, reason))
+            } else {
+                Err((rc, reason))
+            }
         } else {
-            Err(rc)
+            let rc = unsafe {
+                (self.boruvka_fn)(
+                    self.ctx,
+                    n_seqs,
+                    seqs_flat.as_ptr(),
+                    offsets.as_ptr(),
+                    lens.as_ptr(),
+                    dist_mode as c_int,
+                    out_u.as_mut_ptr(),
+                    out_v.as_mut_ptr(),
+                    out_d.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                Ok(((out_u, out_v, out_d), "cuda_mst_legacy".to_string(), String::new()))
+            } else {
+                Err((rc, String::new()))
+            }
         }
-    }
-
-    pub fn last_mst_info(&self) -> (String, String) {
-        let Some(f) = self.last_mst_info_fn else {
-            return ("cuda_mst_legacy".to_string(), String::new());
-        };
-        let mut backend_buf = [0u8; 64];
-        let mut reason_buf = [0u8; 256];
-        let rc = unsafe {
-            f(
-                self.ctx,
-                backend_buf.as_mut_ptr() as *mut c_char,
-                backend_buf.len(),
-                reason_buf.as_mut_ptr() as *mut c_char,
-                reason_buf.len(),
-            )
-        };
-        if rc != 0 {
-            return ("unknown".to_string(), String::new());
-        }
-        let backend = unsafe {
-            CStr::from_ptr(backend_buf.as_ptr() as *const c_char)
-                .to_string_lossy()
-                .into_owned()
-        };
-        let reason = unsafe {
-            CStr::from_ptr(reason_buf.as_ptr() as *const c_char)
-                .to_string_lossy()
-                .into_owned()
-        };
-        (backend, reason)
     }
 
     pub fn dist_matrix_f32(

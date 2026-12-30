@@ -12,7 +12,7 @@ use crate::cuda_loader::CudaBackend;
 use crate::lcs::cpu_isa_name;
 use crate::params::{DeviceMode, GuideTreeMethod, Params, RefineMode};
 use crate::profile::{
-    align_two_profiles, apply_path_to_gapped_seqs, run_progressive_alignment, stage2_backend_label,
+    align_two_profiles, apply_path_to_gapped_seqs, run_progressive_alignment_with_info,
     DpScratch, Profile,
 };
 use crate::refine::refine_alignment;
@@ -45,6 +45,9 @@ pub struct RunStats {
     pub stage1_backend: String,
     pub stage1_fallback_reason: Option<String>,
     pub stage2_backend: String,
+    pub stage2_gpu_waves: usize,
+    pub stage2_cpu_waves: usize,
+    pub stage2_gpu_fallbacks: usize,
 }
 
 pub fn init_backend(mode: DeviceMode, gpu_id: i32) -> Result<Option<CudaBackend>, String> {
@@ -146,6 +149,9 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
             stage1_backend: "none".to_string(),
             stage1_fallback_reason: None,
             stage2_backend: "cpu_profile_align".to_string(),
+            stage2_gpu_waves: 0,
+            stage2_cpu_waves: 0,
+            stage2_gpu_fallbacks: 0,
         });
     }
 
@@ -219,6 +225,9 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
             stage1_backend: if cuda.is_some() { "cuda_dist".to_string() } else { "cpu_dist".to_string() },
             stage1_fallback_reason: None,
             stage2_backend: "none".to_string(),
+            stage2_gpu_waves: 0,
+            stage2_cpu_waves: 0,
+            stage2_gpu_fallbacks: 0,
         });
     }
 
@@ -271,6 +280,9 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
             stage1_backend: "trivial".to_string(),
             stage1_fallback_reason: None,
             stage2_backend: "none".to_string(),
+            stage2_gpu_waves: 0,
+            stage2_cpu_waves: 0,
+            stage2_gpu_fallbacks: 0,
         });
     }
 
@@ -323,11 +335,19 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
             stage1_backend: stage1_info.backend,
             stage1_fallback_reason: stage1_info.fallback_reason,
             stage2_backend: "none".to_string(),
+            stage2_gpu_waves: 0,
+            stage2_cpu_waves: 0,
+            stage2_gpu_fallbacks: 0,
         });
     }
 
     // Stage 2: Progressive Alignment (Dynamic CPU SIMD Wavefront default; opt-in GPU Wave DP via FAMSA_GPU_WAVE_DP=1)
-    let stage2_backend = stage2_backend_label(cuda.as_ref()).to_string();
+    let t_aln = Instant::now();
+    let (mut aln_width, leaf_col_maps, root_prof, stage2_info) =
+        run_progressive_alignment_with_info(&unique_refs, &tree, &params, cuda.as_ref());
+    drop(root_prof);
+    let time_alignment = t_aln.elapsed().as_secs_f64();
+
     let backend_label = match &cuda {
         Some(g) => format!(
             "Hybrid CUDA ({}, CC {}.{}) [Stage1: {} | Stage2: {} ({})]",
@@ -335,21 +355,16 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
             g.cc_major,
             g.cc_minor,
             stage1_info.backend,
-            stage2_backend,
+            stage2_info.backend,
             cpu_isa_name()
         ),
         None => format!(
             "CPU ({}) [Stage1: {} | Stage2: {}]",
             cpu_isa_name(),
             stage1_info.backend,
-            stage2_backend
+            stage2_info.backend
         ),
     };
-    let t_aln = Instant::now();
-    let (mut aln_width, leaf_col_maps, root_prof) =
-        run_progressive_alignment(&unique_refs, &tree, &params, cuda.as_ref());
-    drop(root_prof);
-    let time_alignment = t_aln.elapsed().as_secs_f64();
 
     // Stage 3: Iterative Refinement (only materialize GappedSeqs when refinement actually runs!)
     let do_refine = match params.refinement_mode {
@@ -439,7 +454,10 @@ pub fn run_pipeline(mut params: Params) -> Result<RunStats, String> {
         backend_label,
         stage1_backend: stage1_info.backend,
         stage1_fallback_reason: stage1_info.fallback_reason,
-        stage2_backend,
+        stage2_backend: stage2_info.backend,
+        stage2_gpu_waves: stage2_info.gpu_waves,
+        stage2_cpu_waves: stage2_info.cpu_waves,
+        stage2_gpu_fallbacks: stage2_info.gpu_fallbacks,
     })
 }
 

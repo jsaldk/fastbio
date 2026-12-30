@@ -107,9 +107,9 @@ mod tests {
         let refs: Vec<_> = seqs.iter().collect();
         let mut params = Params::default();
         params.adjust_for_n_seqs(refs.len());
-        let (width, maps, root) = run_progressive_impl(&refs, &tree, &params, None, None);
+        let (width, maps, root, _) = run_progressive_impl(&refs, &tree, &params, None, None);
         for size in [1, 2, 3, 32] {
-            let (w, m, p) = run_progressive_impl(&refs, &tree, &params, None, Some(size));
+            let (w, m, p, _) = run_progressive_impl(&refs, &tree, &params, None, Some(size));
             assert_eq!(w, width);
             assert_eq!(m, maps);
             assert_eq!(p.n_seqs, root.n_seqs);

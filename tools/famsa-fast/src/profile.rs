@@ -1346,18 +1346,47 @@ pub fn apply_path_to_gapped_seqs(
     out
 }
 
-/// Return the active Stage 2 progressive alignment backend label.
-/// Default execution uses dynamic CPU SIMD wavefront even when CUDA is enabled
-/// (set `FAMSA_GPU_WAVE_DP=1` to opt into legacy GPU anti-diagonal wave DP).
-pub fn stage2_backend_label(cuda: Option<&CudaBackend>) -> &'static str {
-    let use_gpu_wave = std::env::var("FAMSA_GPU_WAVE_DP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if cuda.is_some() && use_gpu_wave {
-        "cuda_wave_dp"
-    } else {
-        "cpu_simd_wavefront"
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage2ExecInfo {
+    pub backend: String,
+    pub gpu_waves: usize,
+    pub cpu_waves: usize,
+    pub gpu_fallbacks: usize,
+}
+
+fn want_gpu_wave_dp(cuda: Option<&CudaBackend>) -> bool {
+    if cuda.is_none() {
+        return false;
     }
+    std::env::var("FAMSA_GPU_WAVE_DP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Progressive alignment returning `(root_width, leaf_col_maps, root_profile, actual_stage2_exec_info)`.
+/// Always reports the ACTUAL executed backend after alignment completes (never claiming `cuda_wave_dp`
+/// when waves fell below the 32,768-cell threshold or fell back to CPU).
+pub fn run_progressive_alignment_with_info(
+    unique_seqs: &[&Sequence],
+    tree: &TreeStructure,
+    params: &Params,
+    cuda: Option<&CudaBackend>,
+) -> (usize, Vec<Vec<u32>>, Profile, Stage2ExecInfo) {
+    if !want_gpu_wave_dp(cuda) {
+        let (w, cm, p) = wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
+        return (
+            w,
+            cm,
+            p,
+            Stage2ExecInfo {
+                backend: "cpu_simd_wavefront".to_string(),
+                gpu_waves: 0,
+                cpu_waves: 0,
+                gpu_fallbacks: 0,
+            },
+        );
+    }
+    run_progressive_impl(unique_seqs, tree, params, cuda, None)
 }
 
 /// Progressive alignment with Dynamic Critical-Path + Wavefront CPU SIMD Scheduling by default
@@ -1369,10 +1398,8 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
-    if stage2_backend_label(cuda) != "cuda_wave_dp" {
-        return wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
-    }
-    run_progressive_impl(unique_seqs, tree, params, cuda, None)
+    let (w, cm, p, _) = run_progressive_alignment_with_info(unique_seqs, tree, params, cuda);
+    (w, cm, p)
 }
 
 fn run_progressive_impl(
@@ -1381,12 +1408,22 @@ fn run_progressive_impl(
     params: &Params,
     cuda: Option<&CudaBackend>,
     batch_width: Option<usize>,
-) -> (usize, Vec<Vec<u32>>, Profile) {
+) -> (usize, Vec<Vec<u32>>, Profile, Stage2ExecInfo) {
     let n = unique_seqs.len();
     if n == 1 {
         let p = Profile::from_single_seq(unique_seqs[0], params);
         let cmap: Vec<u32> = (0..unique_seqs[0].data.len() as u32).collect();
-        return (unique_seqs[0].data.len(), vec![cmap], p);
+        return (
+            unique_seqs[0].data.len(),
+            vec![cmap],
+            p,
+            Stage2ExecInfo {
+                backend: "trivial".to_string(),
+                gpu_waves: 0,
+                cpu_waves: 0,
+                gpu_fallbacks: 0,
+            },
+        );
     }
 
     let n_nodes = tree.len(); // 2*n - 1
@@ -1413,6 +1450,9 @@ fn run_progressive_impl(
 
     let mut profiles: Vec<Option<Profile>> = (0..n_nodes).map(|_| None).collect();
     let mut node_ops: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), false); n_nodes];
+    let mut gpu_waves = 0usize;
+    let mut cpu_waves = 0usize;
+    let mut gpu_fallbacks = 0usize;
 
     let mut batches = batch_width.map(|width| batches::CriticalBatches::new(tree, n, width));
     loop {
@@ -1536,8 +1576,10 @@ fn run_progressive_impl(
                             (u, merged, path, swap_order)
                         })
                         .collect();
+                    gpu_waves += 1;
                     Some(res)
                 } else {
+                    gpu_fallbacks += 1;
                     None
                 }
             } else {
@@ -1549,25 +1591,28 @@ fn run_progressive_impl(
 
         let results: Vec<(usize, Profile, Vec<u8>, bool)> = if let Some(gr) = gpu_results {
             gr
-        } else if tasks.len() >= 2 {
-            tasks
-                .into_par_iter()
-                .map_init(DpScratch::default, |scratch, (u, p1, p2)| {
-                    let (merged, path, swapped) =
-                        align_two_profiles(&p1, &p2, params, None, None, scratch);
-                    (u, merged, path, swapped)
-                })
-                .collect()
         } else {
-            let mut scratch = DpScratch::default();
-            tasks
-                .into_iter()
-                .map(|(u, p1, p2)| {
-                    let (merged, path, swapped) =
-                        align_two_profiles(&p1, &p2, params, None, None, &mut scratch);
-                    (u, merged, path, swapped)
-                })
-                .collect()
+            cpu_waves += 1;
+            if tasks.len() >= 2 {
+                tasks
+                    .into_par_iter()
+                    .map_init(DpScratch::default, |scratch, (u, p1, p2)| {
+                        let (merged, path, swapped) =
+                            align_two_profiles(&p1, &p2, params, None, None, scratch);
+                        (u, merged, path, swapped)
+                    })
+                    .collect()
+            } else {
+                let mut scratch = DpScratch::default();
+                tasks
+                    .into_iter()
+                    .map(|(u, p1, p2)| {
+                        let (merged, path, swapped) =
+                            align_two_profiles(&p1, &p2, params, None, None, &mut scratch);
+                        (u, merged, path, swapped)
+                    })
+                    .collect()
+            }
         };
 
         let mut next_ready: Vec<usize> = Vec::new();
@@ -1623,5 +1668,24 @@ fn run_progressive_impl(
         stack.push((c2, map_c2));
     }
 
-    (root_width, leaf_col_maps, root_profile)
+    let backend = if gpu_waves > 0 && cpu_waves == 0 {
+        "cuda_wave_dp"
+    } else if gpu_waves > 0 {
+        "cuda_wave_dp_hybrid"
+    } else {
+        "cpu_wave_fallback"
+    }
+    .to_string();
+
+    (
+        root_width,
+        leaf_col_maps,
+        root_profile,
+        Stage2ExecInfo {
+            backend,
+            gpu_waves,
+            cpu_waves,
+            gpu_fallbacks,
+        },
+    )
 }

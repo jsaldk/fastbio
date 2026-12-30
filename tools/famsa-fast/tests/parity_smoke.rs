@@ -8,7 +8,7 @@ use famsa_fast::lcs::{
     famsa_cpu_lcs_one_vs_many, famsa_cpu_lcs_one_vs_many_pm, famsa_cpu_lcs_scalar,
 };
 use famsa_fast::params::{DistanceMeasure, GuideTreeHeuristic, GuideTreeMethod, MedoidParams, Params};
-use famsa_fast::profile::run_progressive_alignment;
+use famsa_fast::profile::{run_progressive_alignment, run_progressive_alignment_with_info};
 use famsa_fast::refine::refine_alignment;
 use famsa_fast::sequence::{sort_sequences, GappedSeq, Sequence};
 use famsa_fast::tree::{build_guide_tree, build_guide_tree_checked};
@@ -1066,6 +1066,108 @@ fn gpu_prim_vs_boruvka_vs_cpu_parity_and_boundaries() {
         assert_eq!(info_auto.backend, "cuda_boruvka");
         assert_eq!(info_auto.fallback_reason.as_deref(), Some("prim_unsupported_shape"));
         assert_eq!(t_auto, t_cpu);
+    }
+
+    // 4. MedoidTree forced-Prim fail-closed (threshold=2000, n=2000 with one len=2305 sequence)
+    //    plus concurrent multi-threaded GPU MST calls returning independent per-call diagnostics
+    //    plus small FAMSA_GPU_WAVE_DP=1 (< 32,768 cells) reporting cpu_wave_fallback, NOT cuda_wave_dp.
+    {
+        clear_env();
+        let mut med_seqs: Vec<Sequence> = (0..600usize)
+            .map(|i| {
+                let len = if i == 0 { 2305 } else { 24 + (i % 16) };
+                let raw: Vec<u8> = (0..len).map(|p| alph[(p * 3 + i) % alph.len()]).collect();
+                make_seq(&format!("m{i}"), &raw, i)
+            })
+            .collect();
+        sort_sequences(&mut med_seqs);
+        for (i, s) in med_seqs.iter_mut().enumerate() {
+            s.sequence_no = i;
+        }
+        let med_refs: Vec<&Sequence> = med_seqs.iter().collect();
+        let mut mp = MedoidParams::default();
+        mp.threshold = 600;
+        std::env::set_var("FAMSA_CUDA_MST", "prim");
+        let err = build_guide_tree_checked(
+            &med_refs,
+            GuideTreeMethod::Sl,
+            GuideTreeHeuristic::MedoidTree,
+            DistanceMeasure::Indel075DivLcs,
+            &mp,
+            Some(&gpu),
+        )
+        .expect_err("forced FAMSA_CUDA_MST=prim must fail closed in medoidtree on len=2305");
+        assert!(
+            err.contains("-20") || err.contains("prim_unsupported_shape"),
+            "unexpected medoidtree forced-prim error: {err}"
+        );
+
+        // Concurrent multi-threaded mst_with_info calls (no data race, independent diagnostics)
+        clear_env();
+        let short_seqs: Vec<Sequence> = (0..64usize)
+            .map(|i| {
+                let raw: Vec<u8> = (0..40).map(|p| alph[(p * 7 + i * 5) % alph.len()]).collect();
+                make_seq(&format!("cs{i}"), &raw, i)
+            })
+            .collect();
+        let long_seqs: Vec<Sequence> = (0..8usize)
+            .map(|i| {
+                let len = if i == 0 { 2305 } else { 40 };
+                let raw: Vec<u8> = (0..len).map(|p| alph[(p * 3 + i * 2) % alph.len()]).collect();
+                make_seq(&format!("cl{i}"), &raw, i)
+            })
+            .collect();
+        let short_refs: Vec<&Sequence> = short_seqs.iter().collect();
+        let long_refs: Vec<&Sequence> = long_seqs.iter().collect();
+        let (sf, so, sl) = famsa_fast::lcs::pack_seqs_flat(&short_refs);
+        let (lf, lo, ll) = famsa_fast::lcs::pack_seqs_flat(&long_refs);
+
+        let n_short = short_refs.len() as u32;
+        let n_long = long_refs.len() as u32;
+
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for tid in 0..6 {
+                let g = &gpu;
+                let (sf, so, sl) = (&sf, &so, &sl);
+                let (lf, lo, ll) = (&lf, &lo, &ll);
+                hs.push(s.spawn(move || {
+                    if tid % 2 == 0 {
+                        let ((_, _, _), backend, reason) = g
+                            .mst_with_info(n_short, sf, so, sl, 1)
+                            .expect("short MST must succeed");
+                        assert_eq!(backend, "cuda_prim", "concurrent short thread got wrong backend");
+                        assert!(reason.is_empty(), "concurrent short thread got spurious reason: {reason}");
+                    } else {
+                        let ((_, _, _), backend, reason) = g
+                            .mst_with_info(n_long, lf, lo, ll, 1)
+                            .expect("long auto MST must fall back to boruvka");
+                        assert_eq!(backend, "cuda_boruvka", "concurrent long thread got wrong backend");
+                        assert_eq!(reason, "prim_unsupported_shape");
+                    }
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        });
+
+        // Small 2-seq (100 aa, 10,000 cells < 32,768) under FAMSA_GPU_WAVE_DP=1 must report
+        // actual executed backend `cpu_wave_fallback` (gpu_waves == 0), never `cuda_wave_dp`.
+        clear_env();
+        std::env::set_var("FAMSA_GPU_WAVE_DP", "1");
+        let s_a = make_seq("wa", &(0..100).map(|i| alph[i % 20]).collect::<Vec<_>>(), 0);
+        let s_b = make_seq("wb", &(0..100).map(|i| alph[(i * 3 + 1) % 20]).collect::<Vec<_>>(), 1);
+        let wrefs = [&s_a, &s_b];
+        let wtree = vec![(-1, -1), (-1, -1), (0, 1)];
+        let mut wparams = Params::default();
+        wparams.adjust_for_n_seqs(2);
+        let (_, _, _, s2_info) =
+            run_progressive_alignment_with_info(&wrefs, &wtree, &wparams, Some(&gpu));
+        assert_eq!(s2_info.gpu_waves, 0);
+        assert_eq!(s2_info.cpu_waves, 1);
+        assert_eq!(s2_info.backend, "cpu_wave_fallback");
+        std::env::remove_var("FAMSA_GPU_WAVE_DP");
     }
 
     clear_env();

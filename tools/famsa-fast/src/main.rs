@@ -74,6 +74,11 @@ fn main() {
                     eprintln!("stage1.mst_fallback_reason={}", reason);
                 }
                 eprintln!("stage2.aln_backend={}", st.stage2_backend);
+                if st.stage2_gpu_waves > 0 || st.stage2_cpu_waves > 0 || st.stage2_gpu_fallbacks > 0 {
+                    eprintln!("stage2.gpu_waves={}", st.stage2_gpu_waves);
+                    eprintln!("stage2.cpu_waves={}", st.stage2_cpu_waves);
+                    eprintln!("stage2.gpu_fallbacks={}", st.stage2_gpu_fallbacks);
+                }
                 eprintln!();
                 eprintln!("Statistics:");
                 eprintln!("alignment.length={}", st.alignment_length);

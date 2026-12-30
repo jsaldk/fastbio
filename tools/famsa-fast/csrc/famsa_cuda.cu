@@ -17,14 +17,12 @@ struct FamsaCudaCtx {
     // Persistent scratch slab for Stage 2 GPU DP (zero per-wave cudaMalloc)
     void*  dp_slab;
     size_t dp_slab_bytes;
-    char   last_mst_backend[32];
-    char   last_mst_reason[128];
 };
 
-static void set_last_mst(FamsaCudaCtx* ctx, const char* backend, const char* reason) {
-    if (!ctx) return;
-    snprintf(ctx->last_mst_backend, sizeof(ctx->last_mst_backend), "%s", backend ? backend : "");
-    snprintf(ctx->last_mst_reason, sizeof(ctx->last_mst_reason), "%s", reason ? reason : "");
+static void write_diag(char* dst, size_t cap, const char* msg) {
+    if (dst && cap > 0) {
+        snprintf(dst, cap, "%s", msg ? msg : "");
+    }
 }
 
 static const char* prim_rc_reason(int rc) {
@@ -1348,8 +1346,6 @@ extern "C" FamsaCudaCtx* famsa_cuda_init(
     ctx->sm_count = prop.multiProcessorCount;
     ctx->dp_slab = nullptr;
     ctx->dp_slab_bytes = 0;
-    ctx->last_mst_backend[0] = '\0';
-    ctx->last_mst_reason[0] = '\0';
     return ctx;
 }
 
@@ -1359,24 +1355,7 @@ extern "C" void famsa_cuda_destroy(FamsaCudaCtx* ctx) {
     delete ctx;
 }
 
-extern "C" int famsa_cuda_last_mst_info(
-    const FamsaCudaCtx* ctx,
-    char* backend_buf,
-    size_t backend_cap,
-    char* reason_buf,
-    size_t reason_cap)
-{
-    if (!ctx) return -1;
-    if (backend_buf && backend_cap > 0) {
-        snprintf(backend_buf, backend_cap, "%s", ctx->last_mst_backend);
-    }
-    if (reason_buf && reason_cap > 0) {
-        snprintf(reason_buf, reason_cap, "%s", ctx->last_mst_reason);
-    }
-    return 0;
-}
-
-extern "C" int famsa_cuda_boruvka_mst(
+extern "C" int famsa_cuda_mst_ex(
     FamsaCudaCtx* ctx,
     uint32_t n_seqs,
     const uint8_t* seqs_flat,
@@ -1385,12 +1364,17 @@ extern "C" int famsa_cuda_boruvka_mst(
     int dist_mode,
     uint32_t* out_u,
     uint32_t* out_v,
-    double* out_dist)
+    double* out_dist,
+    char* out_backend,
+    size_t out_backend_cap,
+    char* out_reason,
+    size_t out_reason_cap)
 {
+    write_diag(out_backend, out_backend_cap, "none");
+    write_diag(out_reason, out_reason_cap, "");
     if (!ctx || n_seqs < 2) return -1;
-    set_last_mst(ctx, "none", "");
     if (cudaSetDevice(ctx->gpu_id) != cudaSuccess) {
-        set_last_mst(ctx, "none", "cuda_set_device_failed");
+        write_diag(out_reason, out_reason_cap, "cuda_set_device_failed");
         return -1;
     }
 
@@ -1406,7 +1390,7 @@ extern "C" int famsa_cuda_boruvka_mst(
         } else if (std::strcmp(mst_env, "boruvka") == 0) {
             mode = 2;
         } else {
-            set_last_mst(ctx, "none", "invalid_FAMSA_CUDA_MST");
+            write_diag(out_reason, out_reason_cap, "invalid_FAMSA_CUDA_MST");
             return -23;
         }
     }
@@ -1416,18 +1400,19 @@ extern "C" int famsa_cuda_boruvka_mst(
         int prc = famsa_prim::run_prim_mst(
             ctx->gpu_id, n_seqs, seqs_flat, offsets, lens, dist_mode, out_u, out_v, out_dist);
         if (prc == famsa_prim::kRcOk) {
-            set_last_mst(ctx, "cuda_prim", "");
+            write_diag(out_backend, out_backend_cap, "cuda_prim");
+            write_diag(out_reason, out_reason_cap, "");
             return 0;
         }
         const char* preason = prim_rc_reason(prc);
         if (mode == 1) {
             // Forced Prim: fail closed, never silently switch to Boruvka.
-            set_last_mst(ctx, "none", preason);
+            write_diag(out_reason, out_reason_cap, preason);
             return prc;
         }
         if (prc == famsa_prim::kRcInvariant) {
             // Invariant violation in Prim kernel: fail closed, never mask with fallback.
-            set_last_mst(ctx, "none", preason);
+            write_diag(out_reason, out_reason_cap, preason);
             return prc;
         }
         boruvka_reason = preason;
@@ -1594,13 +1579,34 @@ extern "C" int famsa_cuda_boruvka_mst(
                 ++n_edges; ++added;
             }
         }
-        if (added == 0) { cleanup(); set_last_mst(ctx, "none", "boruvka_no_progress"); return -6; }
+        if (added == 0) {
+            cleanup();
+            write_diag(out_reason, out_reason_cap, "boruvka_no_progress");
+            return -6;
+        }
         ++round;
     }
 
     cleanup();
-    set_last_mst(ctx, "cuda_boruvka", boruvka_reason);
+    write_diag(out_backend, out_backend_cap, "cuda_boruvka");
+    write_diag(out_reason, out_reason_cap, boruvka_reason);
     return 0;
+}
+
+extern "C" int famsa_cuda_boruvka_mst(
+    FamsaCudaCtx* ctx,
+    uint32_t n_seqs,
+    const uint8_t* seqs_flat,
+    const uint64_t* offsets,
+    const uint32_t* lens,
+    int dist_mode,
+    uint32_t* out_u,
+    uint32_t* out_v,
+    double* out_dist)
+{
+    return famsa_cuda_mst_ex(
+        ctx, n_seqs, seqs_flat, offsets, lens, dist_mode, out_u, out_v, out_dist,
+        nullptr, 0, nullptr, 0);
 }
 
 #define DISPATCH_DISTMAT(W_VAL) \
