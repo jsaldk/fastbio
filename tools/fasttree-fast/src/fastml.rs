@@ -219,7 +219,6 @@ fn exact(v: Vec<f64>, n: usize) -> Vec<f64> {
 /* ------------------------------------------------------------------------- */
 pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm: &TransMat, rates: &Rates,
                             n_pos: i32, n_constraints: i32, expeigen1: &[f64], expeigen2: &[f64]) -> ProfileRef {
-    let _ = (len1, len2);
     let np = n_pos as usize;
     let nw = Profile::mask_words(np);
     let use_mask = p1.active_mask.len() == nw
@@ -227,8 +226,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
         && p1.vec_mask.len() == nw
         && p2.vec_mask.len() == nw;
     let mats = aa_mats(tm);
-    let mut out_codes: Vec<u8> = vec![NOCODE; np];
-    let (mut out_weights, mut out_vectors, out_active, n_act) = if use_mask {
+    let (mut out_weights, mut out_codes, mut out_vectors, out_active, n_act) = if use_mask {
         let mut am = MaskBits::zeroed(nw);
         let mut n_act = 0usize;
         for w in 0..nw {
@@ -236,11 +234,10 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
             am[w] = m;
             n_act += m.count_ones() as usize;
         }
-        let mut v: Vec<f64> = Vec::with_capacity(n_act * 20);
-        unsafe { v.set_len(n_act * 20) };
-        (vec![0.0; np], v, am, n_act)
+        let (w, c, v) = Profile::take_recycled_bufs(np, n_act * 20, 0.0);
+        (w, c, v, am, n_act)
     } else {
-        (vec![1.0; np], out_buffer(p1, p2, np, 20, not_gapgap), MaskBits::empty(), 0)
+        (vec![1.0; np], vec![NOCODE; np], out_buffer(p1, p2, np, 20, not_gapgap), MaskBits::empty(), 0)
     };
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
@@ -309,6 +306,10 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
         n_off,
         vec_mask: if use_mask { out_active.clone() } else { MaskBits::empty() },
         active_mask: out_active,
+        codes_all_nocode: true,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src: Some((p1.id, p2.id, len1.to_bits(), len2.to_bits(), crate::ml::post_sig(tm, rates))),
     };
     if !use_mask {
         p.rebuild_masks();
@@ -511,16 +512,15 @@ pub fn pair_log_lk_jc(p_a: &Profile, p_b: &Profile, n_pos: i32, rates: &Rates, p
 /* ------------------------------------------------------------------------- */
 /* PosteriorProfile with a 4-state transition matrix (GTR)                    */
 /* ------------------------------------------------------------------------- */
-pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates: &Rates, n_pos: i32,
-                                n_constraints: i32, expeigen1: &[f64], expeigen2: &[f64]) -> ProfileRef {
+pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm: &TransMat, rates: &Rates,
+                                n_pos: i32, n_constraints: i32, expeigen1: &[f64], expeigen2: &[f64]) -> ProfileRef {
     let np = n_pos as usize;
     let nw = Profile::mask_words(np);
     let use_mask = p1.active_mask.len() == nw
         && p2.active_mask.len() == nw
         && p1.vec_mask.len() == nw
         && p2.vec_mask.len() == nw;
-    let mut out_codes: Vec<u8> = vec![NOCODE; np];
-    let (mut out_weights, mut out_vectors, out_active, n_act) = if use_mask {
+    let (mut out_weights, mut out_codes, mut out_vectors, out_active, n_act) = if use_mask {
         let mut am = MaskBits::zeroed(nw);
         let mut n_act = 0usize;
         for w in 0..nw {
@@ -528,11 +528,10 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
             am[w] = m;
             n_act += m.count_ones() as usize;
         }
-        let mut v: Vec<f64> = Vec::with_capacity(n_act * 4);
-        unsafe { v.set_len(n_act * 4) };
-        (vec![0.0; np], v, am, n_act)
+        let (w, c, v) = Profile::take_recycled_bufs(np, n_act * 4, 0.0);
+        (w, c, v, am, n_act)
     } else {
-        (vec![1.0; np], out_buffer(p1, p2, np, 4, not_gapgap), MaskBits::empty(), 0)
+        (vec![1.0; np], vec![NOCODE; np], out_buffer(p1, p2, np, 4, not_gapgap), MaskBits::empty(), 0)
     };
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
@@ -586,11 +585,13 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
     } else {
         None
     };
-    finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, masks)
+    let post_src = Some((p1.id, p2.id, len1.to_bits(), len2.to_bits(), crate::ml::post_sig(tm, rates)));
+    finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, masks, post_src)
 }
 
 fn finish_profile(p1: &Profile, p2: &Profile, np: usize, n_constraints: i32, codes: Vec<u8>, weights: Vec<f64>,
-                  vectors: Vec<f64>, n_vec: usize, masks: Option<(MaskBits, MaskBits)>) -> ProfileRef {
+                  vectors: Vec<f64>, n_vec: usize, masks: Option<(MaskBits, MaskBits)>,
+                  post_src: Option<(u64, u64, u64, u64, u64)>) -> ProfileRef {
     let mut n_on = Vec::new();
     let mut n_off = Vec::new();
     if n_constraints > 0 {
@@ -600,9 +601,9 @@ fn finish_profile(p1: &Profile, p2: &Profile, np: usize, n_constraints: i32, cod
     counters::add(&counters::N_PROFILE_FREQ_ALLOC, n_vec as i64);
     counters::add(&counters::N_PROFILE_FREQ_AVOID, (np - n_vec) as i64);
     counters::inc(&counters::N_POSTERIOR_COMPUTE);
-    let (active_mask, vec_mask, need_rebuild) = match masks {
-        Some((a, v)) => (a, v, false),
-        None => (MaskBits::empty(), MaskBits::empty(), true),
+    let (active_mask, vec_mask, need_rebuild, all_nocode) = match masks {
+        Some((a, v)) => (a, v, false, true),
+        None => (MaskBits::empty(), MaskBits::empty(), true, false),
     };
     let mut p = Profile {
         weights,
@@ -614,6 +615,10 @@ fn finish_profile(p1: &Profile, p2: &Profile, np: usize, n_constraints: i32, cod
         n_off,
         active_mask,
         vec_mask,
+        codes_all_nocode: all_nocode,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src,
     };
     if need_rebuild {
         p.rebuild_masks();
@@ -665,7 +670,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
         };
         let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, out_vec, job);
         let out_vectors = exact(out_vectors, n_vec_out * 4);
-        return finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, None);
+        return finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, None, None);
     }
     let pc = SyncPtr(out_codes.as_mut_ptr());
     let pw = SyncPtr(out_weights.as_mut_ptr());
@@ -773,7 +778,7 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
     };
     let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, out_vec, job);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
-    finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, None)
+    finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, None, None)
 }
 
 /* ------------------------------------------------------------------------- */

@@ -7,6 +7,28 @@ use std::os::raw::c_int;
 pub const LD: usize = 24;
 
 #[repr(C)]
+pub struct OutUpdArgs {
+    pub ow: *mut f64,
+    pub ov: *mut f64,
+    pub ocd: *mut f64,
+    pub w1: *const f64,
+    pub c1: *const u8,
+    pub v1: *const f64,
+    pub w2: *const f64,
+    pub c2: *const u8,
+    pub v2: *const f64,
+    pub wn: *const f64,
+    pub cn: *const u8,
+    pub vn: *const f64,
+    pub n_active_old: f64,
+    pub code_freq: *const f64,
+    pub eigentot: *const f64,
+    pub eigeninv: *const f64,
+    pub eigenval: *const f64,
+    pub tol: f64,
+}
+
+#[repr(C)]
 pub struct LkPrepData {
     pub nc: c_int,
     pub nr: c_int,
@@ -162,6 +184,11 @@ extern "C" {
     pub fn ft_post_aa_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
     pub fn ft_post_nt_mat_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
     pub fn ft_post_jc_range(g: *const PostJcArgs, start: c_int, end: c_int, used: *mut i64);
+    pub fn ft_set_code_dist_aa(v: *const f64, eigeninv: *const f64, eigenval: *const f64,
+                               code_dist: *mut f64, n: c_int);
+    pub fn ft_update_out_profile_aa(g: *const OutUpdArgs, start: c_int, end: c_int, used: *mut i64);
+    pub fn ft_sh_support(n_pos: c_int, n_boot: c_int, col: *const c_int, loglk: *const f64,
+                         site4: *const f64, delta: f64) -> c_int;
     fn ft_simd_detect() -> c_int;
     fn ft_simd_set(level: c_int) -> c_int;
     fn ft_simd_level() -> c_int;

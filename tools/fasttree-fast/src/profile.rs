@@ -557,9 +557,34 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
     let n = n_pos as usize;
 
     /* First, set codes and weights and see how big vectors will be */
-    let mut out = new_profile(n_pos, n_constraints);
     let fast = crate::accel::fast_paths() && o.verbose <= 10;
     let nw = Profile::mask_words(n);
+    let (mut out, recycled_v) = if fast {
+        let (weights, codes, rv) = Profile::take_recycled_wc(n);
+        let nc_c = n_constraints as usize;
+        (
+            Profile {
+                weights,
+                codes,
+                vectors: Vec::new(),
+                n_vectors: 0,
+                code_dist: Vec::new(),
+                n_on: if n_constraints == 0 { Vec::new() } else { vec![0; nc_c] },
+                n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc_c] },
+                active_mask: MaskBits::zeroed(nw),
+                vec_mask: MaskBits::zeroed(nw),
+                codes_all_nocode: false,
+                id: next_profile_id(),
+                avg_src: Some((p1.id, p2.id, bionj_weight.to_bits())),
+                post_src: None,
+            },
+            rv,
+        )
+    } else {
+        let mut p = new_profile(n_pos, n_constraints);
+        p.avg_src = Some((p1.id, p2.id, bionj_weight.to_bits()));
+        (p, Vec::new())
+    };
     if fast && p1.active_mask.len() == nw && p2.active_mask.len() == nw {
         let one_m_bw = 1.0 - bionj_weight;
         let (w1, c1, w2, c2) = (&p1.weights[..n], &p1.codes[..n], &p2.weights[..n], &p2.codes[..n]);
@@ -668,9 +693,9 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
     let nvec = n_codes * out.n_vectors as usize;
     if fast {
         /* every element is written by the kernel */
-        out.vectors = Vec::with_capacity(nvec);
-        unsafe { out.vectors.set_len(nvec) };
+        out.vectors = Profile::fit_recycled_vec(recycled_v, nvec);
     } else {
+        drop(recycled_v);
         out.vectors = vec![0.0; nvec];
     }
     counters::add(&counters::N_PROFILE_FREQ_ALLOC, out.n_vectors as i64);
@@ -780,6 +805,7 @@ pub fn out_profile(profiles: &[&Profile], n_pos: i32, n_constraints: i32, dmat: 
         out_profile_serial(profiles, &mut out, n, inweight, dmat, n_codes);
     }
     out.fill_all_ones_masks(n);
+    out.codes_all_nocode = true;
     if o.verbose > 10 {
         eprintln!("Average {} profiles", n_profiles);
     }
@@ -944,6 +970,75 @@ pub fn update_out_profile(out: &mut Profile, old1: &Profile, old2: &Profile, new
     let mut i_freq_new = 0usize;
     assert!(n_active_old > 0);
 
+    if crate::accel::fast_paths() && o.verbose <= 2 && n_codes == MAXCODES {
+        if let Some(dmat) = dmat {
+            if out.code_dist.is_empty() {
+                out.code_dist = vec![0.0; n * MAXCODES];
+            }
+            let nw = Profile::mask_words(n);
+            let have_masks = old1.vec_mask.len() == nw && old2.vec_mask.len() == nw && new.vec_mask.len() == nw;
+            let args = crate::kernels::OutUpdArgs {
+                ow: out.weights.as_mut_ptr(),
+                ov: out.vectors.as_mut_ptr(),
+                ocd: out.code_dist.as_mut_ptr(),
+                w1: old1.weights.as_ptr(),
+                c1: old1.codes.as_ptr(),
+                v1: old1.vectors.as_ptr(),
+                w2: old2.weights.as_ptr(),
+                c2: old2.codes.as_ptr(),
+                v2: old2.vectors.as_ptr(),
+                wn: new.weights.as_ptr(),
+                cn: new.codes.as_ptr(),
+                vn: new.vectors.as_ptr(),
+                n_active_old: n_active_old as f64,
+                code_freq: dmat.code_freq.as_ptr() as *const f64,
+                eigentot: dmat.eigentot.as_ptr(),
+                eigeninv: dmat.eigeninv.as_ptr() as *const f64,
+                eigenval: dmat.eigenval.as_ptr(),
+                tol: F_POST_TOTAL_TOLERANCE,
+            };
+            const OUT_CHUNK: usize = 512;
+            if have_masks && n >= 2048 && crate::pool::avail_threads() > 1 {
+                let n_chunks = (n + OUT_CHUNK - 1) / OUT_CHUNK;
+                let mut offs = Vec::with_capacity(n_chunks + 1);
+                let (mut a, mut b, mut c) = (0usize, 0usize, 0usize);
+                const WPC: usize = OUT_CHUNK / 64;
+                for ch in 0..n_chunks {
+                    offs.push([a, b, c]);
+                    let w0 = ch * WPC;
+                    let w1 = (w0 + WPC).min(nw);
+                    for w in w0..w1 {
+                        a += old1.vec_mask[w].count_ones() as usize;
+                        b += old2.vec_mask[w].count_ones() as usize;
+                        c += new.vec_mask[w].count_ones() as usize;
+                    }
+                }
+                offs.push([a, b, c]);
+                assert!(a == old1.n_vectors as usize && b == old2.n_vectors as usize && c == new.n_vectors as usize);
+                let gp = crate::pool::SyncMut::new(&args as *const crate::kernels::OutUpdArgs as *mut crate::kernels::OutUpdArgs);
+                crate::pool::par_blocks(n_chunks, &|ch| {
+                    let start = ch * OUT_CHUNK;
+                    let end = (start + OUT_CHUNK).min(n);
+                    let mut h = unsafe { std::ptr::read(gp.at(0)) };
+                    h.v1 = unsafe { h.v1.add(offs[ch][0] * MAXCODES) };
+                    h.v2 = unsafe { h.v2.add(offs[ch][1] * MAXCODES) };
+                    h.vn = unsafe { h.vn.add(offs[ch][2] * MAXCODES) };
+                    let mut used = [0i64; 3];
+                    unsafe { crate::kernels::ft_update_out_profile_aa(&h, start as i32, end as i32, used.as_mut_ptr()) };
+                });
+            } else {
+                let mut used = [0i64; 3];
+                unsafe { crate::kernels::ft_update_out_profile_aa(&args, 0, n as i32, used.as_mut_ptr()) };
+                assert!(used == [old1.n_vectors as i64, old2.n_vectors as i64, new.n_vectors as i64]);
+            }
+            for i in 0..n_constraints as usize {
+                out.n_on[i] += new.n_on[i] - old1.n_on[i] - old2.n_on[i];
+                out.n_off[i] += new.n_off[i] - old1.n_off[i] - old2.n_off[i];
+            }
+            return;
+        }
+    }
+
     {
         let Profile { weights: ow, codes: oc, vectors: ov, .. } = &mut *out;
         for i in 0..n {
@@ -1022,6 +1117,42 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
     if profile.code_dist.is_empty() {
         profile.code_dist = vec![0.0; n * n_codes];
     }
+    if crate::accel::fast_paths() && n_codes == MAXCODES && profile.n_vectors as usize == n && profile.codes_all_nocode {
+        if n >= 2048 && crate::pool::avail_threads() > 1 {
+            const CD_CHUNK: usize = 512;
+            let n_chunks = (n + CD_CHUNK - 1) / CD_CHUNK;
+            let vp = crate::pool::SyncMut::new(profile.vectors.as_ptr() as *mut f64);
+            let cp = crate::pool::SyncMut::new(profile.code_dist.as_mut_ptr());
+            let ei = dmat.eigeninv.as_ptr() as *const f64;
+            let ev = dmat.eigenval.as_ptr();
+            let eip = crate::pool::SyncMut::new(ei as *mut f64);
+            let evp = crate::pool::SyncMut::new(ev as *mut f64);
+            crate::pool::par_blocks(n_chunks, &|ch| {
+                let start = ch * CD_CHUNK;
+                let len = CD_CHUNK.min(n - start);
+                unsafe {
+                    crate::kernels::ft_set_code_dist_aa(
+                        vp.at(start * MAXCODES),
+                        eip.at(0),
+                        evp.at(0),
+                        cp.at(start * MAXCODES),
+                        len as i32,
+                    );
+                }
+            });
+        } else {
+            unsafe {
+                crate::kernels::ft_set_code_dist_aa(
+                    profile.vectors.as_ptr(),
+                    dmat.eigeninv.as_ptr() as *const f64,
+                    dmat.eigenval.as_ptr(),
+                    profile.code_dist.as_mut_ptr(),
+                    n_pos,
+                );
+            }
+        }
+        return;
+    }
     let mut i_freq = 0usize;
     let Profile { weights, codes, vectors, code_dist, .. } = &mut *profile;
     for i in 0..n {
@@ -1049,6 +1180,10 @@ pub fn new_profile(n_pos: i32, n_constraints: i32) -> Profile {
         n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
         active_mask: MaskBits::zeroed(nw),
         vec_mask: MaskBits::zeroed(nw),
+        codes_all_nocode: false,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src: None,
     }
 }
 

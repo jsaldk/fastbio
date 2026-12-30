@@ -185,6 +185,7 @@ pub fn alloc_rate_categories(rates: &mut Rates, n_rate_categories: i32, n_pos: i
     rates.rates = Vec::new();
     rates.ratecat = Vec::new();
     rates.n_rate_categories = n_rate_categories;
+    rates.gen = next_profile_id();
     if rates.n_rate_categories > 0 {
         rates.rates = vec![1.0; n_rate_categories as usize];
         rates.ratecat = vec![0; n_pos as usize];

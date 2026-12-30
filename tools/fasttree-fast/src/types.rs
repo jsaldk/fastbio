@@ -7,7 +7,33 @@
 //! * `profile_t *` == [`ProfileRef`] (`Arc<Profile>`), `NULL` == `None`.
 //! * An empty `Vec` stands in for a C `NULL` array pointer inside [`Profile`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static NEXT_PROFILE_ID_BLOCK: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_ID_CUR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LOCAL_ID_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Strictly unique non-zero monotonic profile/generation ID (amortized 1 atomic / 4096 IDs).
+#[inline]
+pub fn next_profile_id() -> u64 {
+    LOCAL_ID_CUR.with(|cur| {
+        let v = cur.get();
+        let end = LOCAL_ID_END.with(|e| e.get());
+        if v < end {
+            cur.set(v + 1);
+            v
+        } else {
+            let base = NEXT_PROFILE_ID_BLOCK.fetch_add(4096, Ordering::Relaxed);
+            cur.set(base + 1);
+            LOCAL_ID_END.with(|e| e.set(base + 4096));
+            base
+        }
+    })
+}
 
 pub const MAXCODES: usize = 20;
 pub const NOCODE: u8 = 127;
@@ -113,9 +139,155 @@ pub struct Profile {
     pub active_mask: MaskBits,
     /// Bit i = 1 iff weights[i] > 0.0 && codes[i] == NOCODE. Tail bits >= n_pos are 0.
     pub vec_mask: MaskBits,
+    /// True when every byte of `codes` is guaranteed to equal `NOCODE` (skips refill on reuse).
+    pub(crate) codes_all_nocode: bool,
+    /// Unique profile identity for provenance memoization in ME-NNI / SPR / ML-NNI.
+    pub(crate) id: u64,
+    /// Provenance when created by `average_profile(p1, p2, bw)`: `(p1.id, p2.id, bw.to_bits())`.
+    pub(crate) avg_src: Option<(u64, u64, u64)>,
+    /// Provenance when created by exact `posterior_profile`: `(p1.id, p2.id, l1_bits, l2_bits, sig)`.
+    pub(crate) post_src: Option<(u64, u64, u64, u64, u64)>,
+}
+
+struct RecycledProfileBufs {
+    weights: Vec<f64>,
+    codes: Vec<u8>,
+    vectors: Vec<f64>,
+    all_nocode: bool,
+}
+
+const MAX_RECYCLE_SLOTS: usize = 4;
+const MAX_RECYCLE_ELEMS: usize = 1 << 20;
+
+thread_local! {
+    static PROFILE_POOL: std::cell::RefCell<Vec<RecycledProfileBufs>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        if self.weights.capacity() == 0
+            || self.weights.capacity() > MAX_RECYCLE_ELEMS
+            || self.vectors.capacity() > MAX_RECYCLE_ELEMS
+        {
+            return;
+        }
+        let _ = PROFILE_POOL.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                if pool.len() < MAX_RECYCLE_SLOTS {
+                    pool.push(RecycledProfileBufs {
+                        weights: std::mem::take(&mut self.weights),
+                        codes: std::mem::take(&mut self.codes),
+                        vectors: std::mem::take(&mut self.vectors),
+                        all_nocode: self.codes_all_nocode,
+                    });
+                }
+            }
+        });
+    }
 }
 
 impl Profile {
+    /// Take recycled `(weights, codes, vectors)` buffers from the calling thread's
+    /// pool, initializing `weights` to `init_w`, `codes` to all `NOCODE`, and
+    /// `vectors` to length `vec_len` (uninitialized elements overwritten by kernel).
+    pub(crate) fn take_recycled_bufs(np: usize, vec_len: usize, init_w: f64) -> (Vec<f64>, Vec<u8>, Vec<f64>) {
+        let max_vcap = vec_len.saturating_add(vec_len >> 3).saturating_add(160);
+        let popped = PROFILE_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.is_empty() {
+                return None;
+            }
+            let mut best_fit: Option<(usize, usize)> = None;
+            let mut any_np: Option<usize> = None;
+            for (idx, b) in pool.iter().enumerate() {
+                if b.weights.capacity() >= np
+                    && b.weights.capacity() <= np + 64
+                    && b.codes.capacity() >= np
+                    && b.codes.capacity() <= np + 64
+                {
+                    if any_np.is_none() {
+                        any_np = Some(idx);
+                    }
+                    let vc = b.vectors.capacity();
+                    if vc >= vec_len && vc <= max_vcap {
+                        if best_fit.map_or(true, |(_, cap)| vc < cap) {
+                            best_fit = Some((idx, vc));
+                        }
+                    }
+                }
+            }
+            best_fit.map(|(i, _)| i).or(any_np).map(|i| pool.swap_remove(i))
+        });
+        if let Some(mut b) = popped {
+            b.weights.clear();
+            b.weights.resize(np, init_w);
+            if !(b.all_nocode && b.codes.len() == np) {
+                b.codes.clear();
+                b.codes.resize(np, NOCODE);
+            }
+            let vc = b.vectors.capacity();
+            let vectors = if vec_len == 0 {
+                Vec::new()
+            } else if vc >= vec_len && vc <= max_vcap {
+                b.vectors.clear();
+                unsafe { b.vectors.set_len(vec_len) };
+                b.vectors
+            } else {
+                let mut v = Vec::with_capacity(vec_len);
+                unsafe { v.set_len(vec_len) };
+                v
+            };
+            (b.weights, b.codes, vectors)
+        } else {
+            let mut v = Vec::with_capacity(vec_len);
+            unsafe { v.set_len(vec_len) };
+            (vec![init_w; np], vec![NOCODE; np], v)
+        }
+    }
+
+    /// Take recycled `(weights, codes, candidate_vectors)` when `vec_len` is not yet known.
+    pub(crate) fn take_recycled_wc(np: usize) -> (Vec<f64>, Vec<u8>, Vec<f64>) {
+        let popped = PROFILE_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let pos = pool.iter().position(|b| {
+                b.weights.capacity() >= np
+                    && b.weights.capacity() <= np + 64
+                    && b.codes.capacity() >= np
+                    && b.codes.capacity() <= np + 64
+            });
+            pos.map(|i| pool.swap_remove(i))
+        });
+        if let Some(mut b) = popped {
+            b.weights.clear();
+            b.weights.resize(np, 0.0);
+            if !(b.all_nocode && b.codes.len() == np) {
+                b.codes.clear();
+                b.codes.resize(np, NOCODE);
+            }
+            (b.weights, b.codes, b.vectors)
+        } else {
+            (vec![0.0; np], vec![NOCODE; np], Vec::new())
+        }
+    }
+
+    /// Fit a candidate recycled vector buffer to exact `vec_len` (uninit, written by kernel).
+    #[inline]
+    pub(crate) fn fit_recycled_vec(mut v: Vec<f64>, vec_len: usize) -> Vec<f64> {
+        if vec_len == 0 {
+            return Vec::new();
+        }
+        let max_vcap = vec_len.saturating_add(vec_len >> 3).saturating_add(160);
+        if v.capacity() >= vec_len && v.capacity() <= max_vcap {
+            v.clear();
+            unsafe { v.set_len(vec_len) };
+            v
+        } else {
+            let mut fresh = Vec::with_capacity(vec_len);
+            unsafe { fresh.set_len(vec_len) };
+            fresh
+        }
+    }
+
     #[inline]
     pub fn mask_words(n_pos: usize) -> usize {
         (n_pos + 63) >> 6
@@ -230,6 +402,7 @@ pub struct Rates {
     pub n_rate_categories: i32,
     pub rates: Vec<f64>,
     pub ratecat: Vec<u32>,
+    pub(crate) gen: u64,
 }
 
 /// `NJ_t`. (`seqs` is not stored: upstream only reads it inside InitNJ.)

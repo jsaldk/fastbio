@@ -174,8 +174,8 @@ pub fn get_up_profile(up: &mut UpProfiles, nj: &Nj, outnode: i32, use_ml: bool) 
                     eprintln!("Compute upprofile of {} from {} and parents (vs. children {} {}) with weight {:.3}",
                               node, node_abcd[2], node_abcd[0], node_abcd[1], weight);
                 }
-                up[node as usize] = Some(crate::profile::average_profile(p2, p3, nj.n_pos, nj.n_constraints,
-                                                                         nj.distance_matrix.as_ref(), weight));
+                up[node as usize] = Some(crate::nni::average_profile_memo(p2, p3, nj.n_pos, nj.n_constraints,
+                                                                          nj.distance_matrix.as_ref(), weight));
             }
         }
         i -= 1;

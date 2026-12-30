@@ -16,6 +16,112 @@ const ABVSCD: usize = Nni::ABvsCD as usize;
 const ACVSBD: usize = Nni::ACvsBD as usize;
 const ADVSBC: usize = Nni::ADvsBC as usize;
 
+/// Per-node SPR average_profile memo (active only inside `spr()` for balanced ME).
+/// Stores up to 64 `(p1.id, p2.id, bw_bits) -> ProfileRef` entries per SPR pivot
+/// node so unwound swaps and repeated up-profile builds hit in O(1) while preserving
+/// bit-identical profiles and exact operation counters.
+const SPR_CACHE_CAP: usize = 64;
+
+struct SprAvgCache {
+    active: bool,
+    next: usize,
+    entries: Vec<((u64, u64, u64), ProfileRef)>,
+}
+
+impl SprAvgCache {
+    const fn new() -> Self {
+        SprAvgCache { active: false, next: 0, entries: Vec::new() }
+    }
+
+    fn lookup(&self, key: (u64, u64, u64)) -> Option<ProfileRef> {
+        if !self.active {
+            return None;
+        }
+        for (k, p) in self.entries.iter().rev() {
+            if *k == key {
+                return Some(p.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: (u64, u64, u64), p: ProfileRef) {
+        if !self.active {
+            return;
+        }
+        for (k, slot) in self.entries.iter_mut() {
+            if *k == key {
+                *slot = p;
+                return;
+            }
+        }
+        if self.entries.len() < SPR_CACHE_CAP {
+            self.entries.push((key, p));
+        } else {
+            self.entries[self.next] = (key, p);
+            self.next = (self.next + 1) % SPR_CACHE_CAP;
+        }
+    }
+}
+
+thread_local! {
+    static SPR_AVG_CACHE: std::cell::RefCell<SprAvgCache> = const { std::cell::RefCell::new(SprAvgCache::new()) };
+}
+
+struct SprAvgScope(bool);
+
+impl SprAvgScope {
+    fn enter(enable: bool) -> Self {
+        if enable {
+            SPR_AVG_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                c.entries.clear();
+                c.next = 0;
+                c.active = true;
+            });
+        }
+        SprAvgScope(enable)
+    }
+}
+
+impl Drop for SprAvgScope {
+    fn drop(&mut self) {
+        if self.0 {
+            SPR_AVG_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                c.active = false;
+                c.entries.clear();
+                c.next = 0;
+            });
+        }
+    }
+}
+
+#[inline]
+fn count_avg_hit(p: &Profile, n_pos: i32) {
+    counters::add(&counters::N_PROFILE_FREQ_ALLOC, p.n_vectors as i64);
+    counters::add(&counters::N_PROFILE_FREQ_AVOID, (n_pos - p.n_vectors) as i64);
+    counters::inc(&counters::PROFILE_AVG_OPS);
+}
+
+#[inline]
+pub(crate) fn average_profile_memo(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i32,
+                                   dmat: Option<&DistanceMatrix>, weight1: f64) -> ProfileRef {
+    let bw = if weight1 < 0.0 { 0.5 } else { weight1 };
+    let key = (p1.id, p2.id, bw.to_bits());
+    if p1.id != 0 && p2.id != 0 {
+        if let Some(hit) = SPR_AVG_CACHE.with(|c| c.borrow().lookup(key)) {
+            count_avg_hit(&hit, n_pos);
+            return hit;
+        }
+    }
+    let out = average_profile(p1, p2, n_pos, n_constraints, dmat, weight1);
+    if p1.id != 0 && p2.id != 0 {
+        SPR_AVG_CACHE.with(|c| c.borrow_mut().insert(key, out.clone()));
+    }
+    out
+}
+
 /// Borrow the 4 Arc'd profiles filled in by setup_abcd.
 #[inline]
 fn refs4(p: &[Option<ProfileRef>; 4]) -> [&Profile; 4] {
@@ -527,6 +633,7 @@ pub fn spr(nj: &mut Nj, max_spr_length: i32, i_round: i32, n_rounds: i32) {
         if node == nj.root {
             continue; /* nothing to do for root */
         }
+        let _spr_scope = SprAvgScope::enter(crate::accel::fast_paths() && !o.bionj && !o.slow && o.verbose <= 10);
         /* The nodes to NNI around */
         let mut node_around = [nj.parent[node as usize], sibling(nj, node)];
         if nj.parent[node as usize] == nj.root {
@@ -644,14 +751,52 @@ pub fn recompute_profile(nj: &mut Nj, up: &mut UpProfiles, node: i32, use_ml: bo
             eprintln!("Recompute {} from {} {} weight {:.3}", node, c0, c1, weight);
         }
     }
-    nj.profiles[node as usize] = None;
     let p0 = profs[0].as_deref().expect("missing child profile");
     let p1 = profs[1].as_deref().expect("missing child profile");
+    if crate::accel::fast_paths() && p0.id != 0 && p1.id != 0 {
+        if !use_ml && !o.bionj && o.verbose <= 10 {
+            let bw = if weight < 0.0 { 0.5 } else { weight };
+            let key = (p0.id, p1.id, bw.to_bits());
+            if let Some(cur) = nj.profiles[node as usize].as_ref() {
+                if cur.avg_src == Some(key) {
+                    count_avg_hit(cur, nj.n_pos);
+                    return;
+                }
+                if let Some(old_key) = cur.avg_src {
+                    SPR_AVG_CACHE.with(|c| c.borrow_mut().insert(old_key, cur.clone()));
+                }
+            }
+            if let Some(hit) = SPR_AVG_CACHE.with(|c| c.borrow().lookup(key)) {
+                count_avg_hit(&hit, nj.n_pos);
+                nj.profiles[node as usize] = Some(hit);
+                return;
+            }
+        } else if use_ml && o.exact_ml && o.verbose <= 1 {
+            if let Some(tm) = nj.transmat.as_deref() {
+                let l1 = nj.branchlength[c0 as usize].max(ML_MIN_BRANCH_LENGTH);
+                let l2 = nj.branchlength[c1 as usize].max(ML_MIN_BRANCH_LENGTH);
+                let sig = crate::ml::post_sig(tm, &nj.rates);
+                let key = (p0.id, p1.id, l1.to_bits(), l2.to_bits(), sig);
+                if let Some(cur) = nj.profiles[node as usize].as_ref() {
+                    if cur.post_src == Some(key) {
+                        if o.n_codes == 20 {
+                            counters::add(&counters::N_AA_POSTERIOR_EXACT, cur.n_vectors as i64);
+                        }
+                        counters::add(&counters::N_PROFILE_FREQ_ALLOC, cur.n_vectors as i64);
+                        counters::add(&counters::N_PROFILE_FREQ_AVOID, (nj.n_pos - cur.n_vectors) as i64);
+                        counters::inc(&counters::N_POSTERIOR_COMPUTE);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    nj.profiles[node as usize] = None;
     let newp = if use_ml {
         posterior_profile(p0, p1, nj.branchlength[c0 as usize], nj.branchlength[c1 as usize],
                           nj.transmat.as_deref(), &nj.rates, nj.n_pos, nj.n_constraints)
     } else {
-        average_profile(p0, p1, nj.n_pos, nj.n_constraints, nj.distance_matrix.as_ref(), weight)
+        average_profile_memo(p0, p1, nj.n_pos, nj.n_constraints, nj.distance_matrix.as_ref(), weight)
     };
     nj.profiles[node as usize] = Some(newp);
 }
@@ -722,6 +867,89 @@ pub fn update_branch_lengths(nj: &mut Nj) {
     let mut up = up_profiles(nj);
     let mut traversal = init_traversal(nj);
     let mut node = nj.root;
+
+    if crate::accel::fast_paths() && crate::pool::n_threads() > 1 && nj.maxnode >= 64 {
+        enum BlTask {
+            Leaf(i32, [ProfileRef; 3]),
+            Internal(i32, [ProfileRef; 4]),
+        }
+        let batch = (4 * crate::pool::n_threads()).max(16);
+        let mut finished = false;
+        while !finished {
+            let mut tasks: Vec<BlTask> = Vec::with_capacity(batch);
+            while tasks.len() < batch {
+                node = traverse_postorder(node, nj, &mut traversal, None);
+                if node < 0 {
+                    finished = true;
+                    break;
+                }
+                if node == nj.root {
+                    continue;
+                }
+                if node < nj.n_seq {
+                    let profile_a = nj.profiles[node as usize].clone().expect("missing profile");
+                    let (profile_b, profile_c) = {
+                        let sib = sibling(nj, node);
+                        if sib == -1 {
+                            let mut sibs = [0i32; 2];
+                            root_siblings(nj, node, &mut sibs);
+                            (
+                                nj.profiles[sibs[0] as usize].clone().expect("missing profile"),
+                                nj.profiles[sibs[1] as usize].clone().expect("missing profile"),
+                            )
+                        } else {
+                            (
+                                nj.profiles[sib as usize].clone().expect("missing profile"),
+                                get_up_profile(&mut up, nj, nj.parent[node as usize], false),
+                            )
+                        }
+                    };
+                    tasks.push(BlTask::Leaf(node, [profile_a, profile_b, profile_c]));
+                } else {
+                    let mut profs = empty4();
+                    let mut node_abcd = [0i32; 4];
+                    setup_abcd(nj, node, Some(&mut profs), Some(&mut up), &mut node_abcd, false);
+                    let [p0, p1, p2, p3] = profs;
+                    tasks.push(BlTask::Internal(node, [p0.unwrap(), p1.unwrap(), p2.unwrap(), p3.unwrap()]));
+                    delete_up_profile(&mut up, nj, node_abcd[0]);
+                    delete_up_profile(&mut up, nj, node_abcd[1]);
+                }
+            }
+            if tasks.is_empty() {
+                break;
+            }
+            let mut bls = vec![0.0f64; tasks.len()];
+            let dmat = nj.distance_matrix.as_ref();
+            let n_pos = nj.n_pos;
+            let bp = crate::pool::SyncMut::new(bls.as_mut_ptr());
+            crate::pool::par_chunks(tasks.len(), &|k| {
+                let len = match &tasks[k] {
+                    BlTask::Leaf(_, p) => {
+                        let profiles: [&Profile; 3] = [&p[0], &p[1], &p[2]];
+                        let mut d = [0.0f64; 3];
+                        corrected_pair_distances(&profiles, dmat, n_pos, &mut d);
+                        (d[0] + d[1] - d[2]) / 2.0
+                    }
+                    BlTask::Internal(_, p) => {
+                        let profiles: [&Profile; 4] = [&p[0], &p[1], &p[2], &p[3]];
+                        let mut d = [0.0f64; 6];
+                        corrected_pair_distances(&profiles, dmat, n_pos, &mut d);
+                        (d[Q_AC] + d[Q_AD] + d[Q_BC] + d[Q_BD]) / 4.0 - (d[Q_AB] + d[Q_CD]) / 2.0
+                    }
+                };
+                unsafe { *bp.at(k) = len };
+            });
+            for (k, t) in tasks.iter().enumerate() {
+                let n = match t {
+                    BlTask::Leaf(n, _) | BlTask::Internal(n, _) => *n,
+                };
+                nj.branchlength[n as usize] = bls[k];
+            }
+        }
+        drop(traversal);
+        free_up_profiles(up, nj);
+        return;
+    }
 
     loop {
         node = traverse_postorder(node, nj, &mut traversal, None);
@@ -1306,6 +1534,19 @@ pub fn sh_support(n_pos: i32, n_bootstrap: i32, col: &[i32], loglk: &[f64; 3], s
     let delta1 = loglk[0] - loglk[1];
     let delta2 = loglk[0] - loglk[2];
     let delta = if delta1 < delta2 { delta1 } else { delta2 };
+
+    if crate::accel::fast_paths() {
+        let mut site4 = vec![0.0f64; np * 4];
+        for j in 0..np {
+            site4[j * 4] = site_likelihoods[0][j].ln();
+            site4[j * 4 + 1] = site_likelihoods[1][j].ln();
+            site4[j * 4 + 2] = site_likelihoods[2][j].ln();
+        }
+        let n_support = unsafe {
+            crate::kernels::ft_sh_support(n_pos, n_bootstrap, col.as_ptr(), loglk.as_ptr(), site4.as_ptr(), delta)
+        };
+        return n_support as f64 / n_bootstrap as f64;
+    }
 
     let siteloglk: [Vec<f64>; 3] =
         std::array::from_fn(|i| (0..np).map(|j| site_likelihoods[i][j].ln()).collect());

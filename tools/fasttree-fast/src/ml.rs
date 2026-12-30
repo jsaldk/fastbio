@@ -134,7 +134,7 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
             Some(tm) if n_codes == 4 => {
                 fill_exp_eigen_cached(len1, tm, rates, 4, &mut ee1[..4 * nr]);
                 fill_exp_eigen_cached(len2, tm, rates, 4, &mut ee2[..4 * nr]);
-                return crate::fastml::posterior_profile_nt_mat(p1, p2, tm, rates, n_pos, n_constraints,
+                return crate::fastml::posterior_profile_nt_mat(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
                                                                &ee1[..4 * nr], &ee2[..4 * nr]);
             }
             None => {
@@ -162,7 +162,7 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
                                                            &expeigen_rates1, &expeigen_rates2);
             }
             Some(tm) if n_codes == 4 => {
-                return crate::fastml::posterior_profile_nt_mat(p1, p2, tm, rates, n_pos, n_constraints,
+                return crate::fastml::posterior_profile_nt_mat(p1, p2, len1, len2, tm, rates, n_pos, n_constraints,
                                                                &expeigen_rates1, &expeigen_rates2);
             }
             None => {
@@ -514,6 +514,10 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         n_off,
         active_mask: MaskBits::empty(),
         vec_mask: MaskBits::empty(),
+        codes_all_nocode: false,
+        id: next_profile_id(),
+        avg_src: None,
+        post_src: None,
     };
     p.rebuild_masks();
     Arc::new(p)
@@ -529,19 +533,11 @@ fn fill_p_same_diff(length: f64, rates: &Rates, p_same: &mut [f64], p_diff: &mut
     }
 }
 
-#[inline(always)]
-fn fill_exp_eigen_rates(length: f64, transmat: &TransMat, rates: &Rates, n_codes: usize, expeigen: &mut [f64]) {
-    let n = rates.n_rate_categories as usize;
-    for i_rate in 0..n {
-        let mut rel_len = length * rates.rates[i_rate];
-        if rel_len < ML_MIN_REL_BRANCH_LENGTH {
-            rel_len = ML_MIN_REL_BRANCH_LENGTH;
-        }
-        let row = &mut expeigen[i_rate * n_codes..i_rate * n_codes + n_codes];
-        for j in 0..n_codes {
-            row[j] = (rel_len * transmat.eigenval[j]).exp();
-        }
-    }
+/// Model+rates provenance signature for posterior profile memoization.
+#[inline]
+pub(crate) fn post_sig(tm: &TransMat, rates: &Rates) -> u64 {
+    let (addr, h) = ExpEigenCache::tm_sig(tm);
+    h ^ (addr as u64).rotate_left(17) ^ rates.gen.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
 /* Exact-bit TLS cache of exp(rel_len * eigenval) tables:
@@ -1714,6 +1710,7 @@ fn site_likelihoods_by_rate_loop(nj: &mut Nj, rates: &[f64], n_rate_categories: 
         for i in 0..nj.rates.n_rate_categories as usize {
             nj.rates.rates[i] = rates[i_rate];
         }
+        nj.rates.gen = next_profile_id();
         recompute_ml_profiles(nj);
         let loglk = tree_log_lk(nj, Some(&mut site_loglk[np * i_rate..np * (i_rate + 1)]));
         crate::io::progress_report("Site likelihoods with rate category %d of %d", (i_rate + 1) as i64,
@@ -1739,6 +1736,7 @@ pub fn ml_site_likelihoods_by_rate_mut(nj: &mut Nj, rates: &[f64], n_rate_catego
     site_likelihoods_by_rate_loop(nj, rates, n_rate_categories, &mut site_loglk);
     /* restore original rates and profiles */
     nj.rates.rates = old_rates;
+    nj.rates.gen = next_profile_id();
     recompute_ml_profiles(nj);
     site_loglk
 }
@@ -1757,6 +1755,7 @@ pub fn ml_site_likelihoods_by_rate(nj: &Nj, rates: &[f64], n_rate_categories: i3
     site_likelihoods_by_rate_loop(&mut work, rates, n_rate_categories, &mut site_loglk);
     /* restore original rates and profiles (on the copy: keeps the upstream work and op counters) */
     work.rates.rates = nj.rates.rates.clone();
+    work.rates.gen = next_profile_id();
     recompute_ml_profiles(&mut work);
     site_loglk
 }
@@ -1806,6 +1805,7 @@ pub fn set_ml_rates(nj: &mut Nj, n_rate_categories: i32) {
     /* Save the rates */
     nj.rates.rates = rates;
     nj.rates.n_rate_categories = n_rate_categories;
+    nj.rates.gen = next_profile_id();
 
     /* Update profiles based on rates */
     recompute_ml_profiles(nj);
@@ -2168,7 +2168,9 @@ mod tests {
             }
         }
         fn mkprof(&mut self, n_pos: usize, n_codes: usize) -> Profile {
-            let mut p = Profile { weights: vec![0.0; n_pos], codes: vec![0; n_pos], ..Default::default() };
+            let mut p = Profile::default();
+            p.weights = vec![0.0; n_pos];
+            p.codes = vec![0; n_pos];
             let mut v = vec![0.0f64; n_codes * n_pos];
             let mut nv = 0usize;
             for i in 0..n_pos {
@@ -2228,7 +2230,7 @@ mod tests {
             t
         }
         fn run(&mut self, n_pos: usize, n_codes: usize, tm: Option<&TransMat>) {
-            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos] };
+            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos], gen: 0 };
             for i in 0..n_pos {
                 rates.ratecat[i] = (self.rnd() * 3.0) as u32;
             }
@@ -2261,7 +2263,7 @@ mod tests {
             }
         }
         fn run2(&mut self, n_pos: usize, n_codes: usize, tm: Option<&TransMat>) {
-            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos] };
+            let mut rates = Rates { n_rate_categories: 3, rates: vec![0.3, 1.0, 2.7], ratecat: vec![0; n_pos], gen: 0 };
             for i in 0..n_pos {
                 rates.ratecat[i] = (self.rnd() * 3.0) as u32;
             }
@@ -2374,7 +2376,7 @@ mod tests {
         let r = ml_site_rates(20);
         assert_eq!(r.len(), 20);
         assert!((r[0] - 0.05).abs() < 1e-12 && (r[19] - 20.0).abs() < 1e-9);
-        let rates = Rates { n_rate_categories: 1, rates: vec![1.0], ratecat: vec![0] };
+        let rates = Rates { n_rate_categories: 1, rates: vec![1.0], ratecat: vec![0], gen: 0 };
         let ps = p_same_vector(0.1, &rates);
         let pd = p_diff_vector(&ps, &rates);
         assert_eq!(ps[0], 0.25 + 0.75 * ((-4.0 / 3.0) * 0.1f64).exp());
