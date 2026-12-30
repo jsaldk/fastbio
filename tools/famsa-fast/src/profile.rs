@@ -1346,8 +1346,22 @@ pub fn apply_path_to_gapped_seqs(
     out
 }
 
-/// Progressive alignment with Wave-Parallel GPU / Dynamic Critical-Path + Wavefront CPU Scheduling
-/// and Lazy Tree-Op Gap Materialization.
+/// Return the active Stage 2 progressive alignment backend label.
+/// Default execution uses dynamic CPU SIMD wavefront even when CUDA is enabled
+/// (set `FAMSA_GPU_WAVE_DP=1` to opt into legacy GPU anti-diagonal wave DP).
+pub fn stage2_backend_label(cuda: Option<&CudaBackend>) -> &'static str {
+    let use_gpu_wave = std::env::var("FAMSA_GPU_WAVE_DP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if cuda.is_some() && use_gpu_wave {
+        "cuda_wave_dp"
+    } else {
+        "cpu_simd_wavefront"
+    }
+}
+
+/// Progressive alignment with Dynamic Critical-Path + Wavefront CPU SIMD Scheduling by default
+/// (or opt-in legacy Wave-Parallel GPU DP via `FAMSA_GPU_WAVE_DP=1`) and Lazy Tree-Op Gap Materialization.
 /// Returns (root_width, unique_leaf_col_maps[0..n_unique-1], root_profile).
 pub fn run_progressive_alignment(
     unique_seqs: &[&Sequence],
@@ -1355,12 +1369,7 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
-    // Dynamic SIMD CPU wavefront alignment is 15-25x faster and uses ~10x less RAM than the
-    // legacy anti-diagonal GPU wave-batch DP; keep GPU for Stage 1 MST and allow opt-in wave DP.
-    let use_gpu_wave = std::env::var("FAMSA_GPU_WAVE_DP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if cuda.is_none() || !use_gpu_wave {
+    if stage2_backend_label(cuda) != "cuda_wave_dp" {
         return wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
     }
     run_progressive_impl(unique_seqs, tree, params, cuda, None)

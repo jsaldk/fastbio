@@ -1,8 +1,6 @@
 #include "famsa_kernels.h"
 #include <immintrin.h>
-#include <limits.h>
 #include <stdint.h>
-#include <string.h>
 
 static inline __m256i avx2_step_word0(__m256i v, __m256i u, __m256i* out_carry) {
     __m256i t = _mm256_and_si256(v, u);
@@ -796,38 +794,6 @@ static inline __m256i avx2_shift_left1_qword(__m256i prev, __m256i cur) {
     return _mm256_alignr_epi8(cur, cross, 8);
 }
 
-// Shift-right-by-2-qwords across 256-bit lane boundary: returns [lo[2], lo[3], cur[0], cur[1]].
-static inline __m256i avx2_shift_left2_qword(__m256i lo, __m256i cur) {
-    return _mm256_permute2x128_si256(lo, cur, 0x21);
-}
-
-static inline __m256i avx2_max_i64(__m256i a, __m256i b) {
-    return _mm256_blendv_epi8(b, a, _mm256_cmpgt_epi64(a, b));
-}
-
-// Register-only 4-lane inclusive prefix-sum: [c0, c0+c1, c0+c1+c2, c0+c1+c2+c3].
-static inline __m256i avx2_prefix_sum_i64(__m256i ch, __m256i v_zero) {
-    __m256i s1 = _mm256_add_epi64(ch, avx2_shift_left1_qword(v_zero, ch));
-    return _mm256_add_epi64(s1, avx2_shift_left2_qword(v_zero, s1));
-}
-
-// Register-only 4-lane inclusive prefix-max (adapted from WarpMSA GPL-3.0-only simd.hpp):
-// [v0, max(v0,v1), max(v0..v2), max(v0..v3)].
-static inline __m256i avx2_inclusive_max_i64(__m256i v, __m256i v_min) {
-    __m256i m1 = avx2_max_i64(v, avx2_shift_left1_qword(v_min, v));
-    return avx2_max_i64(m1, avx2_shift_left2_qword(v_min, m1));
-}
-
-// Pack lowest byte of each 64-bit lane into 4 contiguous dp_row bytes with zero scalar loop.
-static inline void avx2_store4_lowbytes(uint8_t* dst, __m256i code) {
-    const __m128i sh_lo = _mm_setr_epi8(0, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    const __m128i sh_hi = _mm_setr_epi8(-1, -1, 0, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-    __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(code), sh_lo);
-    __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(code, 1), sh_hi);
-    uint32_t packed = (uint32_t)_mm_cvtsi128_si32(_mm_or_si128(lo, hi));
-    memcpy(dst, &packed, 4);
-}
-
 void famsa_cpu_dp_dot_row_avx2(
     const int64_t* s2_soa, uint32_t stride_j,
     const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
@@ -906,16 +872,10 @@ void famsa_cpu_dp_row_seqseq_avx2(
     if (j_start > j_end) return;
 
     __m256i prev_cd = _mm256_set1_epi64x(curr_d[j_start - 1]);
-    __m256i v_hprev = _mm256_set1_epi64x(curr_h[j_start - 1]);
+    int64_t h_prev = curr_h[j_start - 1];
     __m256i v_hgo = _mm256_set1_epi64x(h_go);
-    __m256i v_s   = _mm256_setr_epi64x(h_ge, 2 * h_ge, 3 * h_ge, 4 * h_ge);
     __m256i v_vgo = _mm256_set1_epi64x(v_go);
     __m256i v_vge = _mm256_set1_epi64x(v_ge);
-    __m256i v_min = _mm256_set1_epi64x(INT64_MIN);
-    __m256i v_1   = _mm256_set1_epi64x(1);
-    __m256i v_2   = _mm256_set1_epi64x(2);
-    __m256i v_4   = _mm256_set1_epi64x(4);
-    __m256i v_32  = _mm256_set1_epi64x(32);
 
     uint32_t j = j_start;
     for (; j + 4 <= j_end + 1; j += 4) {
@@ -935,26 +895,31 @@ void famsa_cpu_dp_row_seqseq_avx2(
         __m256i cd = _mm256_add_epi64(_mm256_blendv_epi8(best_hv, pd, m_d), vt);
         _mm256_storeu_si256((__m256i*)(curr_d + j), cd);
 
+        int md_vh = _mm256_movemask_pd(_mm256_castsi256_pd(m_vh));
+        int md_d  = _mm256_movemask_pd(_mm256_castsi256_pd(m_d));
+
         __m256i vd = _mm256_add_epi64(_mm256_loadu_si256((const __m256i*)(prev_d + j)), v_vgo);
         __m256i vv = _mm256_add_epi64(_mm256_loadu_si256((const __m256i*)(prev_v + j)), v_vge);
         __m256i m_v = _mm256_cmpgt_epi64(vd, vv);
         _mm256_storeu_si256((__m256i*)(curr_v + j), _mm256_blendv_epi8(vv, vd, m_v));
+        int mv_d = _mm256_movemask_pd(_mm256_castsi256_pd(m_v));
 
-        // Register-only inclusive prefix-max H recurrence (zero stack spill / scalar loop)
         __m256i ld = avx2_shift_left1_qword(prev_cd, cd);
         prev_cd = cd;
-        __m256i cand  = _mm256_sub_epi64(_mm256_add_epi64(ld, v_hgo), v_s);
-        __m256i best  = avx2_max_i64(v_hprev, avx2_inclusive_max_i64(cand, v_min));
-        __m256i prior = avx2_shift_left1_qword(v_hprev, best);
-        __m256i m_open = _mm256_cmpgt_epi64(cand, prior);
-        __m256i ch_out = _mm256_add_epi64(best, v_s);
-        _mm256_storeu_si256((__m256i*)(curr_h + j), ch_out);
-        v_hprev = _mm256_permute4x64_epi64(ch_out, 0xFF);
+        int64_t hd_arr[4];
+        _mm256_storeu_si256((__m256i*)hd_arr, _mm256_add_epi64(ld, v_hgo));
 
-        __m256i code_d = _mm256_andnot_si256(m_d, _mm256_blendv_epi8(v_1, v_2, m_vh));
-        __m256i code_h = _mm256_andnot_si256(m_open, v_4);
-        __m256i code_v = _mm256_andnot_si256(m_v, v_32);
-        avx2_store4_lowbytes(dp_row + j, _mm256_or_si256(_mm256_or_si256(code_d, code_h), code_v));
+        for (int k = 0; k < 4; ++k) {
+            int64_t hd = hd_arr[k];
+            int64_t hh = h_prev + h_ge;
+            uint8_t dir_h = (hd > hh) ? 0u : 1u;
+            h_prev = (hd > hh) ? hd : hh;
+            curr_h[j + k] = h_prev;
+
+            uint8_t dir_d = ((md_d >> k) & 1) ? 0u : (((md_vh >> k) & 1) ? 2u : 1u);
+            uint8_t dir_v = ((mv_d >> k) & 1) ? 0u : 2u;
+            dp_row[j + k] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+        }
     }
 
     if (j <= j_end) {
@@ -981,15 +946,7 @@ void famsa_cpu_dp_row_seqprof_avx2(
 
     __m256i prev_cd = _mm256_set1_epi64x(curr_d[j_start - 1]);
     __m256i prev_cv = _mm256_set1_epi64x(curr_v[j_start - 1]);
-    __m256i v_hprev = _mm256_set1_epi64x(curr_h[j_start - 1]);
-    __m256i v_zero  = _mm256_setzero_si256();
-    __m256i v_min   = _mm256_set1_epi64x(INT64_MIN);
-    __m256i v_1     = _mm256_set1_epi64x(1);
-    __m256i v_2     = _mm256_set1_epi64x(2);
-    __m256i v_4     = _mm256_set1_epi64x(4);
-    __m256i v_8     = _mm256_set1_epi64x(8);
-    __m256i v_16    = _mm256_set1_epi64x(16);
-    __m256i v_32    = _mm256_set1_epi64x(32);
+    int64_t h_prev = curr_h[j_start - 1];
 
     uint32_t j = j_start;
     for (; j + 4 <= j_end + 1; j += 4) {
@@ -1007,6 +964,9 @@ void famsa_cpu_dp_row_seqprof_avx2(
         __m256i cd = _mm256_add_epi64(_mm256_blendv_epi8(best_hv, pd, m_d), vt);
         _mm256_storeu_si256((__m256i*)(curr_d + j), cd);
 
+        int md_hv = _mm256_movemask_pd(_mm256_castsi256_pd(m_hv));
+        int md_d  = _mm256_movemask_pd(_mm256_castsi256_pd(m_d));
+
         // V state: compare max(ud, uh) + v_start vs uv + v_cont
         __m256i ud = _mm256_loadu_si256((const __m256i*)(prev_d + j));
         __m256i uh = _mm256_loadu_si256((const __m256i*)(prev_h + j));
@@ -1020,7 +980,10 @@ void famsa_cpu_dp_row_seqprof_avx2(
         __m256i cv = _mm256_blendv_epi8(vv, v_dh, m_v);
         _mm256_storeu_si256((__m256i*)(curr_v + j), cv);
 
-        // H state: register-only 4-lane prefix-sum + inclusive prefix-max
+        int mv_dh = _mm256_movemask_pd(_mm256_castsi256_pd(m_dh));
+        int mv_v  = _mm256_movemask_pd(_mm256_castsi256_pd(m_v));
+
+        // H state: precompute max(left_d, left_v) + h_start in AVX2, resolve 4-step carry in GPR
         __m256i ld = avx2_shift_left1_qword(prev_cd, cd);
         __m256i lv = avx2_shift_left1_qword(prev_cv, cv);
         prev_cd = cd;
@@ -1030,20 +993,23 @@ void famsa_cpu_dp_row_seqprof_avx2(
         __m256i h_dv = _mm256_add_epi64(
             _mm256_blendv_epi8(lv, ld, m_dv),
             _mm256_loadu_si256((const __m256i*)(h_start + j)));
-        __m256i ch_vec = _mm256_loadu_si256((const __m256i*)(h_cont + j));
-        __m256i s      = avx2_prefix_sum_i64(ch_vec, v_zero);
-        __m256i cand   = _mm256_sub_epi64(h_dv, s);
-        __m256i best   = avx2_max_i64(v_hprev, avx2_inclusive_max_i64(cand, v_min));
-        __m256i prior  = avx2_shift_left1_qword(v_hprev, best);
-        __m256i m_open = _mm256_cmpgt_epi64(cand, prior);
-        __m256i ch_out = _mm256_add_epi64(best, s);
-        _mm256_storeu_si256((__m256i*)(curr_h + j), ch_out);
-        v_hprev = _mm256_permute4x64_epi64(ch_out, 0xFF);
+        int mh_dv = _mm256_movemask_pd(_mm256_castsi256_pd(m_dv));
 
-        __m256i code_d = _mm256_andnot_si256(m_d, _mm256_blendv_epi8(v_2, v_1, m_hv));
-        __m256i code_h = _mm256_blendv_epi8(v_4, _mm256_andnot_si256(m_dv, v_8), m_open);
-        __m256i code_v = _mm256_blendv_epi8(v_32, _mm256_andnot_si256(m_dh, v_16), m_v);
-        avx2_store4_lowbytes(dp_row + j, _mm256_or_si256(_mm256_or_si256(code_d, code_h), code_v));
+        int64_t h_dv_arr[4];
+        _mm256_storeu_si256((__m256i*)h_dv_arr, h_dv);
+
+        for (int k = 0; k < 4; ++k) {
+            int64_t cand = h_dv_arr[k];
+            int64_t hh = h_prev + h_cont[j + k];
+            uint8_t cand_dir = ((mh_dv >> k) & 1) ? 0u : 2u;
+            uint8_t dir_h = (cand > hh) ? cand_dir : 1u;
+            h_prev = (cand > hh) ? cand : hh;
+            curr_h[j + k] = h_prev;
+
+            uint8_t dir_d = ((md_d >> k) & 1) ? 0u : (((md_hv >> k) & 1) ? 1u : 2u);
+            uint8_t dir_v = ((mv_v >> k) & 1) ? (((mv_dh >> k) & 1) ? 0u : 1u) : 2u;
+            dp_row[j + k] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+        }
     }
 
     if (j <= j_end) {
@@ -1074,20 +1040,12 @@ void famsa_cpu_dp_row_profprof_avx2(
 
     __m256i prev_cd = _mm256_set1_epi64x(curr_d[j_start - 1]);
     __m256i prev_cv = _mm256_set1_epi64x(curr_v[j_start - 1]);
-    __m256i v_hprev = _mm256_set1_epi64x(curr_h[j_start - 1]);
+    int64_t h_prev = curr_h[j_start - 1];
 
-    __m256i v_c1   = _mm256_set1_epi64x(col1_n_non_gaps);
-    __m256i v_dt   = _mm256_set1_epi64x(row_delta_t);
-    __m256i v_hs   = _mm256_set1_epi64x(row_h_start);
-    __m256i v_hc   = _mm256_set1_epi64x(row_h_cont);
-    __m256i v_zero = _mm256_setzero_si256();
-    __m256i v_min  = _mm256_set1_epi64x(INT64_MIN);
-    __m256i v_1    = _mm256_set1_epi64x(1);
-    __m256i v_2    = _mm256_set1_epi64x(2);
-    __m256i v_4    = _mm256_set1_epi64x(4);
-    __m256i v_8    = _mm256_set1_epi64x(8);
-    __m256i v_16   = _mm256_set1_epi64x(16);
-    __m256i v_32   = _mm256_set1_epi64x(32);
+    __m256i v_c1 = _mm256_set1_epi64x(col1_n_non_gaps);
+    __m256i v_dt = _mm256_set1_epi64x(row_delta_t);
+    __m256i v_hs = _mm256_set1_epi64x(row_h_start);
+    __m256i v_hc = _mm256_set1_epi64x(row_h_cont);
     int has_dt = (row_delta_t != 0);
 
     uint32_t j = j_start;
@@ -1109,6 +1067,9 @@ void famsa_cpu_dp_row_profprof_avx2(
         __m256i cd = _mm256_add_epi64(_mm256_blendv_epi8(best_hv, pd, m_d), vt);
         _mm256_storeu_si256((__m256i*)(curr_d + j), cd);
 
+        int md_hv = _mm256_movemask_pd(_mm256_castsi256_pd(m_hv));
+        int md_d  = _mm256_movemask_pd(_mm256_castsi256_pd(m_d));
+
         // V state
         __m256i ud = _mm256_loadu_si256((const __m256i*)(prev_d + j));
         __m256i uh = _mm256_loadu_si256((const __m256i*)(prev_h + j));
@@ -1122,29 +1083,38 @@ void famsa_cpu_dp_row_profprof_avx2(
         __m256i cv = _mm256_blendv_epi8(vv, v_dh, m_v);
         _mm256_storeu_si256((__m256i*)(curr_v + j), cv);
 
-        // H state: register-only 4-lane prefix-sum + inclusive prefix-max
+        int mv_dh = _mm256_movemask_pd(_mm256_castsi256_pd(m_dh));
+        int mv_v  = _mm256_movemask_pd(_mm256_castsi256_pd(m_v));
+
+        // H state
         __m256i ld = avx2_shift_left1_qword(prev_cd, cd);
         __m256i lv = avx2_shift_left1_qword(prev_cv, cv);
         prev_cd = cd;
         prev_cv = cv;
 
-        __m256i m_dv   = _mm256_cmpgt_epi64(ld, lv);
-        __m256i gh     = avx2_mullo_i64_u32(v_hs, n2);
-        __m256i ch_vec = avx2_mullo_i64_u32(v_hc, n2);
-        __m256i h_dv   = _mm256_add_epi64(_mm256_blendv_epi8(lv, ld, m_dv), gh);
-        __m256i s      = avx2_prefix_sum_i64(ch_vec, v_zero);
-        __m256i cand   = _mm256_sub_epi64(h_dv, s);
-        __m256i best   = avx2_max_i64(v_hprev, avx2_inclusive_max_i64(cand, v_min));
-        __m256i prior  = avx2_shift_left1_qword(v_hprev, best);
-        __m256i m_open = _mm256_cmpgt_epi64(cand, prior);
-        __m256i ch_out = _mm256_add_epi64(best, s);
-        _mm256_storeu_si256((__m256i*)(curr_h + j), ch_out);
-        v_hprev = _mm256_permute4x64_epi64(ch_out, 0xFF);
+        __m256i m_dv = _mm256_cmpgt_epi64(ld, lv);
+        __m256i gh = avx2_mullo_i64_u32(v_hs, n2);
+        __m256i ch = avx2_mullo_i64_u32(v_hc, n2);
+        __m256i h_dv = _mm256_add_epi64(_mm256_blendv_epi8(lv, ld, m_dv), gh);
+        int mh_dv = _mm256_movemask_pd(_mm256_castsi256_pd(m_dv));
 
-        __m256i code_d = _mm256_andnot_si256(m_d, _mm256_blendv_epi8(v_2, v_1, m_hv));
-        __m256i code_h = _mm256_blendv_epi8(v_4, _mm256_andnot_si256(m_dv, v_8), m_open);
-        __m256i code_v = _mm256_blendv_epi8(v_32, _mm256_andnot_si256(m_dh, v_16), m_v);
-        avx2_store4_lowbytes(dp_row + j, _mm256_or_si256(_mm256_or_si256(code_d, code_h), code_v));
+        int64_t h_dv_arr[4];
+        int64_t ch_arr[4];
+        _mm256_storeu_si256((__m256i*)h_dv_arr, h_dv);
+        _mm256_storeu_si256((__m256i*)ch_arr, ch);
+
+        for (int k = 0; k < 4; ++k) {
+            int64_t cand = h_dv_arr[k];
+            int64_t hh = h_prev + ch_arr[k];
+            uint8_t cand_dir = ((mh_dv >> k) & 1) ? 0u : 2u;
+            uint8_t dir_h = (cand > hh) ? cand_dir : 1u;
+            h_prev = (cand > hh) ? cand : hh;
+            curr_h[j + k] = h_prev;
+
+            uint8_t dir_d = ((md_d >> k) & 1) ? 0u : (((md_hv >> k) & 1) ? 1u : 2u);
+            uint8_t dir_v = ((mv_v >> k) & 1) ? (((mv_dh >> k) & 1) ? 0u : 1u) : 2u;
+            dp_row[j + k] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+        }
     }
 
     if (j <= j_end) {

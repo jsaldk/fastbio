@@ -69,6 +69,11 @@ fn main() {
             if verbose {
                 eprintln!("famsa-fast {}", VERSION);
                 eprintln!("Backend: {}", st.backend_label);
+                eprintln!("stage1.mst_backend={}", st.stage1_backend);
+                if let Some(ref reason) = st.stage1_fallback_reason {
+                    eprintln!("stage1.mst_fallback_reason={}", reason);
+                }
+                eprintln!("stage2.aln_backend={}", st.stage2_backend);
                 eprintln!();
                 eprintln!("Statistics:");
                 eprintln!("alignment.length={}", st.alignment_length);

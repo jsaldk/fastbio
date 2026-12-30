@@ -40,6 +40,15 @@ int famsa_cuda_boruvka_mst(
     uint32_t* out_v,
     double* out_dist);
 
+// Query the actual MST backend ("cuda_prim", "cuda_boruvka", or "none") and any fallback/error
+// reason from the most recent famsa_cuda_boruvka_mst call on ctx. Returns 0 on success.
+int famsa_cuda_last_mst_info(
+    const FamsaCudaCtx* ctx,
+    char* backend_buf,
+    size_t backend_cap,
+    char* reason_buf,
+    size_t reason_cap);
+
 // GPU 2D-tiled pairwise distance / PID matrix computation.
 int famsa_cuda_dist_matrix_f32(
     FamsaCudaCtx* ctx,

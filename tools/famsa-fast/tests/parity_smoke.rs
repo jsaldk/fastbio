@@ -1,14 +1,20 @@
+use famsa_fast::cuda_loader::CudaBackend;
 use famsa_fast::lcs::{
     calc_dist_f64, calc_pid_f32, famsa_cpu_build_bitmasks_u64, famsa_cpu_build_pair_masks_u128,
-    famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_profprof_scalar, famsa_cpu_dp_row_seqprof,
-    famsa_cpu_dp_row_seqprof_scalar, famsa_cpu_dp_row_seqseq, famsa_cpu_dp_row_seqseq_scalar,
+    famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_profprof_avx2, famsa_cpu_dp_row_profprof_avx512,
+    famsa_cpu_dp_row_profprof_scalar, famsa_cpu_dp_row_seqprof, famsa_cpu_dp_row_seqprof_avx2,
+    famsa_cpu_dp_row_seqprof_avx512, famsa_cpu_dp_row_seqprof_scalar, famsa_cpu_dp_row_seqseq,
+    famsa_cpu_dp_row_seqseq_avx2, famsa_cpu_dp_row_seqseq_avx512, famsa_cpu_dp_row_seqseq_scalar,
     famsa_cpu_lcs_one_vs_many, famsa_cpu_lcs_one_vs_many_pm, famsa_cpu_lcs_scalar,
 };
 use famsa_fast::params::{DistanceMeasure, GuideTreeHeuristic, GuideTreeMethod, MedoidParams, Params};
 use famsa_fast::profile::run_progressive_alignment;
 use famsa_fast::refine::refine_alignment;
-use famsa_fast::sequence::{GappedSeq, Sequence};
-use famsa_fast::tree::build_guide_tree;
+use famsa_fast::sequence::{sort_sequences, GappedSeq, Sequence};
+use famsa_fast::tree::{build_guide_tree, build_guide_tree_checked};
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_seq(id: &str, raw: &[u8], idx: usize) -> Sequence {
     let mut data = Vec::with_capacity(raw.len());
@@ -266,6 +272,7 @@ fn distance_and_pid_exact() {
 
 #[test]
 fn end_to_end_mst_progressive_and_refine() {
+    let _g = ENV_LOCK.lock().unwrap();
     let seqs = [
         make_seq("s0", b"LWTTPDTSPNCRIDQDKDSKLSLVLTKCGSQILANVSLIVV", 0),
         make_seq("s1", b"LWTTPDTSPNCRIDQDKDSKLSLVLTKCGSQILANVSLIV", 1),
@@ -309,6 +316,7 @@ fn end_to_end_mst_progressive_and_refine() {
 
 #[test]
 fn single_linkage_tied_ids_and_child_order() {
+    let _g = ENV_LOCK.lock().unwrap();
     // An all-equal matrix chooses the greatest pair first, then joins
     // successively smaller leaves. Keep repeats as in -keep_duplicates.
     for n in [4usize, 64, 256] {
@@ -632,4 +640,433 @@ fn upstream_ordered_trees() {
         assert!(result.status.success());
         assert!(result.stdout == expected, "guide tree mismatch for {method}");
     }
+}
+
+fn host_has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn host_has_avx512_famsa() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vpopcntdq")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[test]
+fn dp_row_forced_isa_matches_scalar_all_types_ties_and_boundaries() {
+    let n = 73usize;
+    let mut prev_d = vec![0i64; n];
+    let mut prev_h = vec![0i64; n];
+    let mut prev_v = vec![0i64; n];
+    let mut t_row = vec![0i64; n];
+    let mut g2 = vec![0i64; n];
+    let mut p2_n = vec![0i64; n];
+    let mut h_s = vec![0i64; n];
+    let mut h_c = vec![0i64; n];
+    let mut v_s = vec![0i64; n];
+    let mut v_c = vec![0i64; n];
+
+    let mut st = 0xfeed_face_cafe_beefu64;
+    let mut next_i64 = || -> i64 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 33) as i64) - (1i64 << 30)
+    };
+    for j in 0..n {
+        if j % 4 == 0 {
+            let v = (next_i64() % 500) * 100;
+            prev_d[j] = v;
+            prev_h[j] = v;
+            prev_v[j] = v;
+        } else {
+            prev_d[j] = (next_i64() % 2000) * 100;
+            prev_h[j] = (next_i64() % 2000) * 100;
+            prev_v[j] = (next_i64() % 2000) * 100;
+        }
+        t_row[j] = (next_i64() % 1000) * 100;
+        g2[j] = if j % 3 == 0 { 0 } else { (next_i64() % 40) * 100 };
+        p2_n[j] = ((j as i64) * 5 + 1) % 29;
+        h_s[j] = -14850 * p2_n[j];
+        h_c[j] = -1250 * p2_n[j];
+        v_s[j] = -14850 * ((j as i64 % 4) + 1);
+        v_c[j] = -1250 * ((j as i64 % 4) + 1);
+    }
+
+    let score_row: [i64; 24] = famsa_fast::matrices::PFASUM43[3];
+    let seq2_syms: Vec<u8> = (0..n).map(|j| ((j * 3 + 1) % 24) as u8).collect();
+
+    // Cover exact vector boundaries: 1, 3, 4, 5 (AVX2=4), 7, 8, 9, 15, 16, 17 (AVX-512=8), and long tail 65
+    for &(j_start, j_end) in &[
+        (2u32, 2u32), (2, 4), (2, 5), (2, 6), (2, 8), (2, 9), (2, 10),
+        (2, 16), (2, 17), (2, 18), (5, 70),
+    ] {
+        // Large left seed on curr_h[j_start-1] forces horizontal carry across multiple vector chunks
+        for &seed_h in &[-50_000i64, 50_000_000i64] {
+            let init_row = || {
+                let mut cd = vec![0i64; n];
+                let mut ch = vec![0i64; n];
+                let mut cv = vec![0i64; n];
+                let dp = vec![0xAAu8; n];
+                cd[(j_start - 1) as usize] = 10_000;
+                ch[(j_start - 1) as usize] = seed_h;
+                cv[(j_start - 1) as usize] = 10_000;
+                (cd, ch, cv, dp)
+            };
+
+            // 1. seqseq
+            let (mut cd_s, mut ch_s, mut cv_s, mut dp_s) = init_row();
+            unsafe {
+                famsa_cpu_dp_row_seqseq_scalar(
+                    prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                    cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                    score_row.as_ptr(), seq2_syms.as_ptr(),
+                    -14850, -1250, -14850, -1250, j_start, j_end, dp_s.as_mut_ptr(),
+                );
+            }
+            if host_has_avx2() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_seqseq_avx2(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        score_row.as_ptr(), seq2_syms.as_ptr(),
+                        -14850, -1250, -14850, -1250, j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s.clone(), ch_s.clone(), cv_s.clone(), dp_s.clone()),
+                    "seqseq AVX2 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+            if host_has_avx512_famsa() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_seqseq_avx512(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        score_row.as_ptr(), seq2_syms.as_ptr(),
+                        -14850, -1250, -14850, -1250, j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s, ch_s, cv_s, dp_s),
+                    "seqseq AVX512 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+
+            // 2. seqprof
+            let (mut cd_s, mut ch_s, mut cv_s, mut dp_s) = init_row();
+            unsafe {
+                famsa_cpu_dp_row_seqprof_scalar(
+                    prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                    cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                    t_row.as_ptr(), g2.as_ptr(), h_s.as_ptr(), h_c.as_ptr(),
+                    v_s.as_ptr(), v_c.as_ptr(), j_start, j_end, dp_s.as_mut_ptr(),
+                );
+            }
+            if host_has_avx2() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_seqprof_avx2(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        t_row.as_ptr(), g2.as_ptr(), h_s.as_ptr(), h_c.as_ptr(),
+                        v_s.as_ptr(), v_c.as_ptr(), j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s.clone(), ch_s.clone(), cv_s.clone(), dp_s.clone()),
+                    "seqprof AVX2 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+            if host_has_avx512_famsa() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_seqprof_avx512(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        t_row.as_ptr(), g2.as_ptr(), h_s.as_ptr(), h_c.as_ptr(),
+                        v_s.as_ptr(), v_c.as_ptr(), j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s, ch_s, cv_s, dp_s),
+                    "seqprof AVX512 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+
+            // 3. profprof
+            let (mut cd_s, mut ch_s, mut cv_s, mut dp_s) = init_row();
+            unsafe {
+                famsa_cpu_dp_row_profprof_scalar(
+                    prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                    cd_s.as_mut_ptr(), ch_s.as_mut_ptr(), cv_s.as_mut_ptr(),
+                    t_row.as_ptr(), g2.as_ptr(), p2_n.as_ptr(), v_s.as_ptr(), v_c.as_ptr(),
+                    17, 13600 * 3, -14850 * 11, -1250 * 17, j_start, j_end, dp_s.as_mut_ptr(),
+                );
+            }
+            if host_has_avx2() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_profprof_avx2(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        t_row.as_ptr(), g2.as_ptr(), p2_n.as_ptr(), v_s.as_ptr(), v_c.as_ptr(),
+                        17, 13600 * 3, -14850 * 11, -1250 * 17, j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s.clone(), ch_s.clone(), cv_s.clone(), dp_s.clone()),
+                    "profprof AVX2 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+            if host_has_avx512_famsa() {
+                let (mut cd, mut ch, mut cv, mut dp) = init_row();
+                unsafe {
+                    famsa_cpu_dp_row_profprof_avx512(
+                        prev_d.as_ptr(), prev_h.as_ptr(), prev_v.as_ptr(),
+                        cd.as_mut_ptr(), ch.as_mut_ptr(), cv.as_mut_ptr(),
+                        t_row.as_ptr(), g2.as_ptr(), p2_n.as_ptr(), v_s.as_ptr(), v_c.as_ptr(),
+                        17, 13600 * 3, -14850 * 11, -1250 * 17, j_start, j_end, dp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!((cd, ch, cv, dp), (cd_s, ch_s, cv_s, dp_s),
+                    "profprof AVX512 mismatch j={j_start}..={j_end} seed={seed_h}");
+            }
+        }
+    }
+}
+
+/// Deterministic fixture that discriminates `Indel075DivLcs` (pow075) from `IndelDivLcs` (linear),
+/// plus exact duplicates, equal-distance ties, and zero-common-symbol sequences (lcs == 0).
+fn make_dist_mode_regression_fixture() -> Vec<Sequence> {
+    let mut seqs = vec![
+        // Pair 1 (alphabet {A,R,N,D}, len=4, lcs=2, indel=4):
+        //   IndelDivLcs = 4/2 = 2.000, Indel075DivLcs = 4^0.75/2 = 1.4142
+        make_seq("a1", b"AARR", 0),
+        make_seq("a2", b"AANN", 1),
+        // Equal-distance tie with (a1, a2)
+        make_seq("a3", b"AADD", 2),
+        // Pair 2 (disjoint alphabet {C,E,G,H,I,L,K,M,F,P,S}, len=20, lcs=9, indel=22):
+        //   IndelDivLcs = 22/9 = 2.4444 (> 2.0), Indel075DivLcs = 22^0.75/9 = 1.1286 (< 1.4142)
+        //   -> merges AFTER Pair 1 under IndelDivLcs, BEFORE Pair 1 under Indel075DivLcs!
+        make_seq("b1", b"CEGHILKMFPPPPPPPPPPP", 3),
+        make_seq("b2", b"CEGHILKMFSSSSSSSSSSS", 4),
+        // Exact duplicate of b1 (zero-distance r == 0)
+        make_seq("b1_dup", b"CEGHILKMFPPPPPPPPPPP", 5),
+        // Completely disjoint singleton (lcs == 0 against every other sequence -> nextafter(DBL_MAX, 0))
+        make_seq("z_disjoint", b"WWWWWW", 6),
+    ];
+    sort_sequences(&mut seqs);
+    for (i, s) in seqs.iter_mut().enumerate() {
+        s.sequence_no = i;
+    }
+    seqs
+}
+
+#[test]
+fn dist_mode_indel075_vs_indel_regression_fixture_and_fail_closed() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let seqs = make_dist_mode_regression_fixture();
+    let refs: Vec<&Sequence> = seqs.iter().collect();
+
+    std::env::remove_var("FAMSA_CUDA_MST");
+    let (tree_075, w_075, info_075) = build_guide_tree_checked(
+        &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+        DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
+    ).expect("cpu Indel075DivLcs must succeed");
+    let (tree_lin, w_lin, info_lin) = build_guide_tree_checked(
+        &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+        DistanceMeasure::IndelDivLcs, &MedoidParams::default(), None,
+    ).expect("cpu IndelDivLcs must succeed");
+
+    assert_eq!(info_075.backend, "cpu");
+    assert_eq!(info_lin.backend, "cpu");
+    assert!(info_075.fallback_reason.is_none());
+    assert!(w_075.unwrap() > 0.0 && w_lin.unwrap() > 0.0);
+    // Prove the fixture actually distinguishes Indel075DivLcs from IndelDivLcs (the p450 bug!)
+    assert_ne!(
+        tree_075, tree_lin,
+        "regression fixture must induce distinct trees under Indel075DivLcs vs IndelDivLcs"
+    );
+
+    // Forced GPU MST backends must fail closed when CUDA is unavailable, and invalid env fails closed
+    for bad in ["prim", "boruvka", "bogus_backend"] {
+        std::env::set_var("FAMSA_CUDA_MST", bad);
+        let res = build_guide_tree_checked(
+            &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
+        );
+        assert!(res.is_err(), "FAMSA_CUDA_MST={bad} without CUDA must fail closed");
+    }
+    std::env::remove_var("FAMSA_CUDA_MST");
+}
+
+#[test]
+fn gpu_prim_vs_boruvka_vs_cpu_parity_and_boundaries() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let Some(gpu) = CudaBackend::try_load(0) else {
+        eprintln!("skipping GPU Prim parity test (no CUDA runtime/device visible)");
+        return;
+    };
+
+    let clear_env = || {
+        for k in [
+            "FAMSA_CUDA_MST",
+            "FAMSA_PRIM_FORCE_NOCACHE",
+            "FAMSA_PRIM_FORCE_NODIRECT",
+            "FAMSA_PRIM_FORCE_TRI",
+        ] {
+            std::env::remove_var(k);
+        }
+    };
+    clear_env();
+
+    // 1. Regression fixture across BOTH distance modes, duplicates, ties, zero LCS, and internal Prim modes
+    let seqs = make_dist_mode_regression_fixture();
+    let refs: Vec<&Sequence> = seqs.iter().collect();
+    let mut params = Params::default();
+    params.adjust_for_n_seqs(seqs.len());
+
+    for measure in [DistanceMeasure::Indel075DivLcs, DistanceMeasure::IndelDivLcs] {
+        clear_env();
+        let (t_cpu, w_cpu, _) = build_guide_tree_checked(
+            &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None, measure, &MedoidParams::default(), None,
+        ).unwrap();
+        let (w_aln_cpu, cm_cpu, _) = run_progressive_alignment(&refs, &t_cpu, &params, None);
+
+        // Forced Boruvka
+        std::env::set_var("FAMSA_CUDA_MST", "boruvka");
+        let (t_bor, w_bor, info_bor) = build_guide_tree_checked(
+            &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None, measure, &MedoidParams::default(), Some(&gpu),
+        ).unwrap();
+        assert_eq!(info_bor.backend, "cuda_boruvka");
+        assert_eq!(t_bor, t_cpu, "Boruvka tree mismatch ({measure:?})");
+        assert!(
+            w_bor.unwrap() == w_cpu.unwrap() || (w_bor.unwrap() - w_cpu.unwrap()).abs() <= 1e-9,
+            "Boruvka weight mismatch: {:?} vs {:?}", w_bor, w_cpu
+        );
+
+        // Forced Prim across default direct, !direct, !cache, and tri modes
+        for (mode_name, env_k) in [
+            ("direct", None),
+            ("nodirect", Some("FAMSA_PRIM_FORCE_NODIRECT")),
+            ("nocache", Some("FAMSA_PRIM_FORCE_NOCACHE")),
+            ("tri", Some("FAMSA_PRIM_FORCE_TRI")),
+        ] {
+            clear_env();
+            std::env::set_var("FAMSA_CUDA_MST", "prim");
+            if let Some(k) = env_k {
+                std::env::set_var(k, "1");
+            }
+            let (t_prim, w_prim, info_prim) = build_guide_tree_checked(
+                &refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None, measure, &MedoidParams::default(), Some(&gpu),
+            ).unwrap_or_else(|e| panic!("Prim {mode_name} ({measure:?}) failed: {e}"));
+            assert_eq!(info_prim.backend, "cuda_prim");
+            assert!(info_prim.fallback_reason.is_none());
+            assert_eq!(t_prim, t_cpu, "Prim {mode_name} tree mismatch ({measure:?})");
+            assert!(
+                w_prim.unwrap() == w_cpu.unwrap() || (w_prim.unwrap() - w_cpu.unwrap()).abs() <= 1e-9,
+                "Prim {mode_name} weight mismatch: {:?} vs {:?}", w_prim, w_cpu
+            );
+            let (w_aln_p, cm_p, _) = run_progressive_alignment(&refs, &t_prim, &params, Some(&gpu));
+            assert_eq!((w_aln_p, &cm_p), (w_aln_cpu, &cm_cpu), "alignment mismatch ({mode_name}, {measure:?})");
+        }
+    }
+
+    // 2. 128-step CUDA graph capture boundary (n = 132 > kBatch = 128) + MaxW=24 tier (len = 300)
+    clear_env();
+    let alph = b"ARNDCQEGHILKMFPSTWYV";
+    let mut batch_seqs: Vec<Sequence> = (0..132usize)
+        .map(|i| {
+            let len = if i == 0 { 300 } else { 20 + (i * 7) % 280 };
+            let raw: Vec<u8> = (0..len).map(|p| alph[(p * 5 + i * 3) % alph.len()]).collect();
+            make_seq(&format!("b{i}"), &raw, i)
+        })
+        .collect();
+    sort_sequences(&mut batch_seqs);
+    for (i, s) in batch_seqs.iter_mut().enumerate() {
+        s.sequence_no = i;
+    }
+    let batch_refs: Vec<&Sequence> = batch_seqs.iter().collect();
+    let (t_b_cpu, _, _) = build_guide_tree_checked(
+        &batch_refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+        DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
+    ).unwrap();
+    for env_k in [None, Some("FAMSA_PRIM_FORCE_NODIRECT"), Some("FAMSA_PRIM_FORCE_NOCACHE")] {
+        clear_env();
+        std::env::set_var("FAMSA_CUDA_MST", "prim");
+        if let Some(k) = env_k {
+            std::env::set_var(k, "1");
+        }
+        let (t_b_prim, _, info) = build_guide_tree_checked(
+            &batch_refs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), Some(&gpu),
+        ).unwrap();
+        assert_eq!(info.backend, "cuda_prim");
+        assert_eq!(t_b_prim, t_b_cpu, "kBatch=128 / MaxW=24 Prim tree mismatch ({env_k:?})");
+    }
+
+    // 3. Length boundaries: 2303 & 2304 succeed on Prim; 2305 fails closed under forced prim and falls back cleanly under auto
+    for len in [2303usize, 2304] {
+        clear_env();
+        std::env::set_var("FAMSA_CUDA_MST", "prim");
+        let s0: Vec<u8> = (0..len).map(|p| alph[p % 20]).collect();
+        let s1: Vec<u8> = (0..len).map(|p| alph[(p + 1) % 20]).collect();
+        let s2: Vec<u8> = (0..(len - 5)).map(|p| alph[(p * 3) % 20]).collect();
+        let mut lseqs = vec![make_seq("l0", &s0, 0), make_seq("l1", &s1, 1), make_seq("l2", &s2, 2)];
+        sort_sequences(&mut lseqs);
+        for (i, s) in lseqs.iter_mut().enumerate() { s.sequence_no = i; }
+        let lrefs: Vec<&Sequence> = lseqs.iter().collect();
+        let (t_cpu, _, _) = build_guide_tree_checked(
+            &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
+        ).unwrap();
+        let (t_prim, _, info) = build_guide_tree_checked(
+            &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), Some(&gpu),
+        ).unwrap();
+        assert_eq!(info.backend, "cuda_prim");
+        assert_eq!(t_prim, t_cpu, "Prim failed parity at len={len}");
+    }
+
+    {
+        let len = 2305usize;
+        let s0: Vec<u8> = (0..len).map(|p| alph[p % 20]).collect();
+        let s1: Vec<u8> = (0..len).map(|p| alph[(p + 1) % 20]).collect();
+        let s2: Vec<u8> = (0..(len - 5)).map(|p| alph[(p * 3) % 20]).collect();
+        let mut lseqs = vec![make_seq("l0", &s0, 0), make_seq("l1", &s1, 1), make_seq("l2", &s2, 2)];
+        sort_sequences(&mut lseqs);
+        for (i, s) in lseqs.iter_mut().enumerate() { s.sequence_no = i; }
+        let lrefs: Vec<&Sequence> = lseqs.iter().collect();
+
+        // Forced prim MUST fail closed (unsupported length > 2304, rc=-20)
+        clear_env();
+        std::env::set_var("FAMSA_CUDA_MST", "prim");
+        let err = build_guide_tree_checked(
+            &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), Some(&gpu),
+        ).expect_err("forced prim must fail closed at maxlen=2305");
+        assert!(err.contains("-20") || err.contains("prim_unsupported_shape"), "unexpected error: {err}");
+
+        // Auto mode falls back to cuda_boruvka with explicit fallback_reason and exact parity
+        clear_env();
+        let (t_cpu, _, _) = build_guide_tree_checked(
+            &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
+        ).unwrap();
+        let (t_auto, _, info_auto) = build_guide_tree_checked(
+            &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
+            DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), Some(&gpu),
+        ).unwrap();
+        assert_eq!(info_auto.backend, "cuda_boruvka");
+        assert_eq!(info_auto.fallback_reason.as_deref(), Some("prim_unsupported_shape"));
+        assert_eq!(t_auto, t_cpu);
+    }
+
+    clear_env();
 }

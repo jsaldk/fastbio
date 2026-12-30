@@ -67,12 +67,68 @@ __host__ __device__ inline PairNumber unpackkey(Key k, int n, bool tri) {
     return {kTop21 - int((k >> 21) & kTop21), kTop21 - int(k & kTop21), unsigned(k >> 42)};
 }
 
+struct CudaErr : std::runtime_error {
+    cudaError_t code;
+    CudaErr(cudaError_t c, const char* what)
+        : std::runtime_error(std::string(what) + ": " + cudaGetErrorString(c)), code(c) {}
+};
+
 inline void ck(cudaError_t code, const char* what) {
     if (code != cudaSuccess) {
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(code));
+        throw CudaErr(code, what);
     }
 }
 #define FAMSA_PRIM_TRY(x) ::famsa_prim::ck((x), #x)
+
+// Distinctive return codes for caller triage (unsupported shape / OOM vs invariant violation):
+constexpr int kRcOk          = 0;
+constexpr int kRcInvariant   = -11;
+constexpr int kRcUnsupported = -20;
+constexpr int kRcOom         = -21;
+constexpr int kRcRuntime     = -22;
+
+struct CaptureGuard {
+    cudaStream_t s = nullptr;
+    bool active = false;
+    void begin(cudaStream_t stream) {
+        FAMSA_PRIM_TRY(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        s = stream;
+        active = true;
+    }
+    void end(cudaGraph_t* out_graph) {
+        active = false;
+        FAMSA_PRIM_TRY(cudaStreamEndCapture(s, out_graph));
+    }
+    ~CaptureGuard() {
+        if (active && s) {
+            cudaGraph_t abandoned = nullptr;
+            if (cudaStreamEndCapture(s, &abandoned) == cudaSuccess && abandoned) {
+                cudaGraphDestroy(abandoned);
+            }
+            cudaGetLastError();
+        }
+    }
+};
+
+struct StreamSyncGuard {
+    cudaStream_t s = nullptr;
+    explicit StreamSyncGuard(cudaStream_t stream) : s(stream) {}
+    void disarm() { s = nullptr; }
+    ~StreamSyncGuard() {
+        if (s) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st == cudaStreamCaptureStatusNone) {
+                cudaStreamSynchronize(s);
+            }
+            cudaGetLastError();
+        }
+    }
+};
+
+static inline bool env_flag_set(const char* name) {
+    const char* v = std::getenv(name);
+    return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T');
+}
 
 template <class T>
 struct DevBuf {
@@ -363,17 +419,17 @@ inline int run_prim_mst(
     uint32_t* out_v,
     double* out_dist)
 {
-    if (n_seqs < 2 || n_seqs > 2000000u) return -10;
+    if (n_seqs < 2 || n_seqs > 2000000u) return kRcUnsupported;
     if (dist_mode != FAMSA_DIST_INDEL_DIV_LCS && dist_mode != FAMSA_DIST_INDEL075_DIV_LCS) {
-        return -10;
+        return kRcUnsupported;
     }
     const bool use_pow075 = (dist_mode == FAMSA_DIST_INDEL075_DIV_LCS);
     uint32_t max_len = 0;
     for (uint32_t i = 0; i < n_seqs; ++i) {
-        if (lens[i] == 0) return -10;
+        if (lens[i] == 0) return kRcUnsupported;
         if (lens[i] > max_len) max_len = lens[i];
     }
-    if (max_len > (uint32_t)kMaxLen) return -10;
+    if (max_len > (uint32_t)kMaxLen) return kRcUnsupported;
 
     try {
         FAMSA_PRIM_TRY(cudaSetDevice(gpu_id));
@@ -414,8 +470,9 @@ inline int run_prim_mst(
             h_ranks[kv.second] = unsigned(h_values.size() - 1);
         }
 
-        const bool tri = (n > kTop21) || (h_values.size() >= (1u << 22));
-        if (h_values.empty() || h_values.size() > (~Key(0) - 1) / pairs_of(n)) return -10;
+        const bool force_tri = env_flag_set("FAMSA_PRIM_FORCE_TRI");
+        const bool tri = force_tri || (n > kTop21) || (h_values.size() >= (1u << 22));
+        if (h_values.empty() || h_values.size() > (~Key(0) - 1) / pairs_of(n)) return kRcUnsupported;
 
         const int nb = (n + 127) / 128;
         std::vector<Word> h_slab(nb + 1, 0);
@@ -429,7 +486,7 @@ inline int run_prim_mst(
             Word step = v;
             v = Word(words);
             words += step;
-            if (words >= 2100000000ull) return -10;
+            if (words >= 2100000000ull) return kRcUnsupported;
         }
         std::vector<Word> h_cols(words, 0x16161616u);
         std::vector<Word> h_maskoff;
@@ -464,21 +521,26 @@ inline int run_prim_mst(
         FAMSA_PRIM_TRY(cudaMemGetInfo(&avail, &total));
         size_t need = (h_lens.size() + h_cols.size() + h_ranks.size() + h_slab.size() + h_maskoff.size()) * sizeof(Word)
                     + size_t(n) * 24 + (1u << 20);
-        bool cache = !h_maskoff.empty() &&
+        const bool force_nocache = env_flag_set("FAMSA_PRIM_FORCE_NOCACHE");
+        const bool force_nodirect = env_flag_set("FAMSA_PRIM_FORCE_NODIRECT");
+        bool cache = !force_nocache && !h_maskoff.empty() &&
             need + (size_t(512) << 20) + sizeof(Word) * (size_t(h_maskoff.back()) + h_cols.size() + n) < avail;
         if (cache) need += sizeof(Word) * size_t(h_maskoff.back());
-        if (need + (size_t(256) << 20) > avail) return -10;
+        if (need + (size_t(256) << 20) > avail) return kRcOom;
 
         int blocks = (n + kBlock - 1) / kBlock;
         const bool compact = (n >= 24576) &&
             (need + h_cols.size() * sizeof(Word) + size_t(n) * sizeof(int) + (size_t(256) << 20) < avail);
         const bool fuse = cache;
-        const bool direct = fuse && !tri && h_values.size() < (1u << 21);
+        const bool direct = !force_nodirect && fuse && !tri && h_values.size() < (1u << 21);
 
         size_t alloc_bytes = 0;
         DevBuf<Word> d_len, d_col, d_ranks, d_mask, d_packed, d_slab, d_offset, d_visited;
         DevBuf<int>  d_live, d_info;
         DevBuf<Key>  d_best, d_partial, d_edges;
+        // Declared after DevBufs so on unwind the stream synchronizes before async-uploaded host
+        // vectors or device buffers are freed.
+        StreamSyncGuard sync_guard(stream);
         if (compact) { d_packed.alloc(h_cols.size(), alloc_bytes); d_live.alloc(n, alloc_bytes); }
         d_len.upload(h_lens, alloc_bytes, stream);
         d_col.upload(h_cols, alloc_bytes, stream);
@@ -509,17 +571,20 @@ inline int run_prim_mst(
         auto step = [&](int off) {
             if (fuse) {
                 if (direct) {
-                    if (tiny)       relax<8, true, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
+                    if (tiny)        relax<8, true, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
                     else if (m<=768) relax<24, true, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
-                    else            relax<72, true, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
+                    else             relax<72, true, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
                 } else if (tiny) {
                     relax<8, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
+                } else if (m <= 768) {
+                    relax<24, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
                 } else {
                     relax<72, true><<<a.blocks, kBlock, 0, stream>>>(a, off);
                 }
             } else {
-                if (tiny) relax<8, false><<<a.blocks, kBlock, 0, stream>>>(a, 0);
-                else      relax<72, false><<<a.blocks, kBlock, 0, stream>>>(a, 0);
+                if (tiny)        relax<8, false><<<a.blocks, kBlock, 0, stream>>>(a, 0);
+                else if (m<=768) relax<24, false><<<a.blocks, kBlock, 0, stream>>>(a, 0);
+                else             relax<72, false><<<a.blocks, kBlock, 0, stream>>>(a, 0);
                 advance<<<1, kChoices, 0, stream>>>(a);
             }
         };
@@ -539,10 +604,13 @@ inline int run_prim_mst(
                 end = k + std::max(4096, ((n - k) / 6 / kBatch) * kBatch);
             }
             if (end - k >= kBatch) {
-                FAMSA_PRIM_TRY(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-                for (int i = 0; i < kBatch; ++i) step(i);
-                if (fuse) commit<<<1, 1, 0, stream>>>(a, kBatch);
-                FAMSA_PRIM_TRY(cudaStreamEndCapture(stream, &ctl.graph));
+                {
+                    CaptureGuard cap_guard;
+                    cap_guard.begin(stream);
+                    for (int i = 0; i < kBatch; ++i) step(i);
+                    if (fuse) commit<<<1, 1, 0, stream>>>(a, kBatch);
+                    cap_guard.end(&ctl.graph);
+                }
                 FAMSA_PRIM_TRY(cudaGraphInstantiate(&ctl.exe, ctl.graph, 0));
                 for (; k + kBatch <= end; k += kBatch) {
                     FAMSA_PRIM_TRY(cudaGraphLaunch(ctl.exe, stream));
@@ -567,40 +635,62 @@ inline int run_prim_mst(
         FAMSA_PRIM_TRY(cudaMemcpyAsync(state, d_info.p, sizeof(state), cudaMemcpyDeviceToHost, stream));
         FAMSA_PRIM_TRY(cudaMemcpyAsync(h_edges.data(), d_edges.p, sizeof(Key) * (n - 1), cudaMemcpyDeviceToHost, stream));
         FAMSA_PRIM_TRY(cudaStreamSynchronize(stream));
-        if (state[0] != n - 1 || state[2] != 0) return -11;
-
-        if (std::getenv("FAMSA_PRIM_STATS")) {
-            float gpu_ms = 0.0f;
-            cudaEventElapsedTime(&gpu_ms, ctl.start, ctl.stop);
-            std::fprintf(stderr,
-                "FAMSA_PRIM_STATS n=%d maxlen=%d ranks=%zu alloc_bytes=%zu kernel_ms=%.3f direct=%d compact=%d cache=%d\n",
-                n, m, h_values.size(), alloc_bytes, (double)gpu_ms, int(direct), int(compact), int(cache));
-        }
+        sync_guard.disarm();
+        if (state[0] != n - 1 || state[2] != 0) return kRcInvariant;
 
         if (direct) {
             std::vector<unsigned char> used(n, 0);
             used[0] = 1;
             for (Key& ek : h_edges) {
-                if (!ek || ek == kInf) return -11;
+                if (!ek || ek == kInf) return kRcInvariant;
                 PairNumber e = unpackkey(ek >> 1, n, false);
                 int v = (ek & 1) ? e.b : e.a;
                 int u = (ek & 1) ? e.a : e.b;
-                if (e.a < 0 || e.a >= e.b || e.b >= n || used[v] || !used[u]) return -11;
+                if (e.a < 0 || e.a >= e.b || e.b >= n || used[v] || !used[u]) return kRcInvariant;
                 used[v] = 1;
                 ek >>= 1;
+            }
+        } else {
+            // Verify spanning-tree connectivity (acyclic n-1 edges across 0..n-1)
+            std::vector<int> par(n);
+            for (int i = 0; i < n; ++i) par[i] = i;
+            auto find_root = [&](int x) {
+                while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; }
+                return x;
+            };
+            for (int i = 0; i < n - 1; ++i) {
+                if ((tri && h_edges[i] == 0) || h_edges[i] == kInf) return kRcInvariant;
+                PairNumber e = unpackkey(h_edges[i], n, tri);
+                if (e.a < 0 || e.a >= e.b || e.b >= n || e.r >= h_values.size()) return kRcInvariant;
+                int ra = find_root(e.a), rb = find_root(e.b);
+                if (ra == rb) return kRcInvariant;
+                par[ra] = rb;
             }
         }
 
         for (int i = 0; i < n - 1; ++i) {
             PairNumber e = unpackkey(h_edges[i], n, tri);
-            if (e.a < 0 || e.a >= e.b || e.b >= n || e.r >= h_values.size()) return -11;
+            if (e.a < 0 || e.a >= e.b || e.b >= n || e.r >= h_values.size()) return kRcInvariant;
             out_u[i] = (uint32_t)e.a;
             out_v[i] = (uint32_t)e.b;
             out_dist[i] = h_values[e.r];
         }
-        return 0;
+
+        // Emit FAMSA_PRIM_STATS strictly AFTER all endpoint, spanning-tree, and rank validations pass.
+        if (std::getenv("FAMSA_PRIM_STATS")) {
+            float gpu_ms = 0.0f;
+            cudaEventElapsedTime(&gpu_ms, ctl.start, ctl.stop);
+            std::fprintf(stderr,
+                "FAMSA_PRIM_STATS n=%d maxlen=%d ranks=%zu alloc_bytes=%zu kernel_ms=%.3f direct=%d compact=%d cache=%d tri=%d\n",
+                n, m, h_values.size(), alloc_bytes, (double)gpu_ms, int(direct), int(compact), int(cache), int(tri));
+        }
+        return kRcOk;
+    } catch (const CudaErr& e) {
+        cudaGetLastError();
+        return (e.code == cudaErrorMemoryAllocation) ? kRcOom : kRcRuntime;
     } catch (...) {
-        return -10;
+        cudaGetLastError();
+        return kRcRuntime;
     }
 }
 

@@ -1557,6 +1557,184 @@ fn build_medoid_step(
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MstBackendInfo {
+    pub backend: String,
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MstPreference {
+    Auto,
+    ForcedPrim,
+    ForcedBoruvka,
+}
+
+fn parse_mst_preference() -> Result<MstPreference, String> {
+    match std::env::var("FAMSA_CUDA_MST") {
+        Err(_) => Ok(MstPreference::Auto),
+        Ok(val) => {
+            let v = val.trim();
+            if v.is_empty() || v == "auto" {
+                Ok(MstPreference::Auto)
+            } else if v == "prim" {
+                Ok(MstPreference::ForcedPrim)
+            } else if v == "boruvka" {
+                Ok(MstPreference::ForcedBoruvka)
+            } else {
+                Err(format!(
+                    "Invalid FAMSA_CUDA_MST='{v}' (expected auto, prim, or boruvka)"
+                ))
+            }
+        }
+    }
+}
+
+/// Top-level guide tree builder for unique sequences (returns tree of length 2*n_unique - 1),
+/// optional MST total weight, and actual executed Stage 1 backend + fallback reason.
+/// Fails closed if `FAMSA_CUDA_MST=prim|boruvka` is explicitly forced and cannot run, or if
+/// the GPU Prim kernel reports an invariant violation (`rc == -11`).
+pub fn build_guide_tree_checked(
+    unique_seqs: &[&Sequence],
+    method: GuideTreeMethod,
+    heuristic: GuideTreeHeuristic,
+    measure: DistanceMeasure,
+    medoid: &MedoidParams,
+    cuda: Option<&CudaBackend>,
+) -> Result<(TreeStructure, Option<f64>, MstBackendInfo), String> {
+    let n = unique_seqs.len();
+    if n < 2 {
+        return Ok((
+            vec![(-1, -1); n],
+            Some(0.0),
+            MstBackendInfo {
+                backend: "trivial".to_string(),
+                fallback_reason: None,
+            },
+        ));
+    }
+
+    if heuristic != GuideTreeHeuristic::None && n >= medoid.threshold {
+        let use_clarans = heuristic == GuideTreeHeuristic::MedoidTree;
+        let internal = build_medoid_step(unique_seqs, method, measure, use_clarans, medoid, n, cuda);
+        let mut tree = vec![(-1, -1); n];
+        tree.extend(internal);
+        let backend = if cuda.is_some() { "cuda_medoid" } else { "cpu_medoid" }.to_string();
+        return Ok((tree, None, MstBackendInfo { backend, fallback_reason: None }));
+    }
+
+    match method {
+        GuideTreeMethod::Sl | GuideTreeMethod::Slink => {
+            let pref = parse_mst_preference()?;
+            if cuda.is_none() && pref != MstPreference::Auto {
+                return Err(
+                    "FAMSA_CUDA_MST=prim|boruvka was explicitly requested, but CUDA backend is unavailable"
+                        .to_string(),
+                );
+            }
+            let (edges, info) = if let Some(gpu) = cuda {
+                let (flat, offsets, lens) = pack_seqs_flat(unique_seqs);
+                match gpu.boruvka_mst(n as u32, &flat, &offsets, &lens, measure.c_mode()) {
+                    Ok((us, vs, ds)) => {
+                        let (actual_backend, reason) = gpu.last_mst_info();
+                        if pref == MstPreference::ForcedPrim && actual_backend != "cuda_prim" {
+                            return Err(format!(
+                                "FAMSA_CUDA_MST=prim was forced, but executed backend reported '{actual_backend}' (reason='{reason}')"
+                            ));
+                        }
+                        if pref == MstPreference::ForcedBoruvka && actual_backend != "cuda_boruvka" {
+                            return Err(format!(
+                                "FAMSA_CUDA_MST=boruvka was forced, but executed backend reported '{actual_backend}' (reason='{reason}')"
+                            ));
+                        }
+                        let edges = us
+                            .into_iter()
+                            .zip(vs)
+                            .zip(ds)
+                            .map(|((u, v), dist)| MstEdge { u, v, dist })
+                            .collect();
+                        let fallback_reason = if reason.is_empty() || reason == "forced_boruvka" {
+                            None
+                        } else {
+                            Some(reason)
+                        };
+                        (
+                            edges,
+                            MstBackendInfo {
+                                backend: actual_backend,
+                                fallback_reason,
+                            },
+                        )
+                    }
+                    Err(rc) => {
+                        let (_, reason) = gpu.last_mst_info();
+                        if pref != MstPreference::Auto || rc == -11 || rc == -23 {
+                            return Err(format!(
+                                "CUDA MST failed (rc={rc}, reason='{reason}'); refusing silent CPU fallback"
+                            ));
+                        }
+                        let edges = cpu_boruvka_mst(unique_seqs, measure);
+                        let fb = if reason.is_empty() {
+                            format!("cuda_mst_rc={rc}")
+                        } else {
+                            format!("cuda_mst_rc={rc} ({reason})")
+                        };
+                        (
+                            edges,
+                            MstBackendInfo {
+                                backend: "cpu".to_string(),
+                                fallback_reason: Some(fb),
+                            },
+                        )
+                    }
+                }
+            } else {
+                (
+                    cpu_boruvka_mst(unique_seqs, measure),
+                    MstBackendInfo {
+                        backend: "cpu".to_string(),
+                        fallback_reason: None,
+                    },
+                )
+            };
+            let total_w: f64 = edges.iter().map(|e| e.dist).sum();
+            Ok((
+                linkage_tree(n, edges, method == GuideTreeMethod::Slink),
+                Some(total_w),
+                info,
+            ))
+        }
+        GuideTreeMethod::Upgma => {
+            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
+            let backend = if cuda.is_some() { "cuda_upgma" } else { "cpu_upgma" }.to_string();
+            Ok((
+                build_upgma_tree_from_dist(d, n, false),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::UpgmaModified => {
+            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
+            let backend = if cuda.is_some() { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
+            Ok((
+                build_upgma_tree_from_dist(d, n, true),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::Nj => {
+            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
+            let backend = if cuda.is_some() { "cuda_nj" } else { "cpu_nj" }.to_string();
+            Ok((
+                build_nj_tree_from_dist(d, n),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::Imported => unreachable!(),
+    }
+}
+
 /// Top-level guide tree builder for unique sequences (returns tree of length 2*n_unique - 1).
 /// Also returns Option<f64> MST total edge weight when SL/Boruvka is used.
 pub fn build_guide_tree(
@@ -1567,52 +1745,10 @@ pub fn build_guide_tree(
     medoid: &MedoidParams,
     cuda: Option<&CudaBackend>,
 ) -> (TreeStructure, Option<f64>) {
-    let n = unique_seqs.len();
-    if n < 2 {
-        return (vec![(-1, -1); n], Some(0.0));
-    }
-
-    if heuristic != GuideTreeHeuristic::None && n >= medoid.threshold {
-        let use_clarans = heuristic == GuideTreeHeuristic::MedoidTree;
-        let internal = build_medoid_step(unique_seqs, method, measure, use_clarans, medoid, n, cuda);
-        let mut tree = vec![(-1, -1); n];
-        tree.extend(internal);
-        return (tree, None);
-    }
-
-    match method {
-        GuideTreeMethod::Sl | GuideTreeMethod::Slink => {
-            let edges = if let Some(gpu) = cuda {
-                let (flat, offsets, lens) = pack_seqs_flat(unique_seqs);
-                gpu.boruvka_mst(n as u32, &flat, &offsets, &lens, measure.c_mode())
-                    .map(|(us, vs, ds)| {
-                        us.into_iter()
-                            .zip(vs)
-                            .zip(ds)
-                            .map(|((u, v), dist)| MstEdge { u, v, dist })
-                            .collect()
-                    })
-                    .unwrap_or_else(|_| cpu_boruvka_mst(unique_seqs, measure))
-            } else {
-                cpu_boruvka_mst(unique_seqs, measure)
-            };
-            let total_w: f64 = edges.iter().map(|e| e.dist).sum();
-            (linkage_tree(n, edges, method == GuideTreeMethod::Slink), Some(total_w))
-        }
-        GuideTreeMethod::Upgma => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_upgma_tree_from_dist(d, n, false), None)
-        }
-        GuideTreeMethod::UpgmaModified => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_upgma_tree_from_dist(d, n, true), None)
-        }
-        GuideTreeMethod::Nj => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_nj_tree_from_dist(d, n), None)
-        }
-        GuideTreeMethod::Imported => unreachable!(),
-    }
+    let (tree, w, _) =
+        build_guide_tree_checked(unique_seqs, method, heuristic, measure, medoid, cuda)
+            .expect("guide tree build failed");
+    (tree, w)
 }
 
 /// Parse Newick tree file into TreeStructure indexed by `sorted_seqs`.
