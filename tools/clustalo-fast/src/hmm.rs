@@ -2,8 +2,9 @@
 //! driven by Clustal Omega (Alignment::Transfer, Compress(M=2), Filter2, FrequenciesAndTransitions,
 //! AddTransitionPseudocounts, PreparePseudocounts, AddAminoAcidPseudocounts, Log2LinTransitionProbs).
 
-use crate::ftw::{column_task, Profile, TaskOut, NCOLMIN};
+use crate::ftw::{build_compact_tables, column_task_into, Profile};
 use crate::hhmath::*;
+use crate::simd::{has_avx512bw, level, Level};
 use rayon::prelude::*;
 
 pub const M2M: usize = 0;
@@ -110,40 +111,16 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
     let mut nres = vec![0i32; n];
     for k in 0..n {
         let mut nr = 0;
+        let row = &mut x[k * lw..(k + 1) * lw];
+        let sk = &seq[k];
         for l in 1..=l0 {
-            let v = aa2i(seq[k][l]);
-            x[k * lw + l] = v;
+            let v = aa2i(sk[l]);
+            row[l] = v;
             if v < 20 {
                 nr += 1;
             }
         }
         nres[k] = nr;
-    }
-    let mut wg = vec![0f32; n];
-    for l in 1..=l0 {
-        let mut nl = [0i32; 23];
-        for k in 0..n {
-            nl[x[k * lw + l] as usize] += 1;
-        }
-        let mut naa = 0;
-        for a in 0..20 {
-            if nl[a] != 0 {
-                naa += 1;
-            }
-        }
-        if naa == 0 {
-            naa = 1;
-        }
-        for k in 0..n {
-            let v = x[k * lw + l];
-            if v < 20 {
-                let den = ((nl[v as usize] * naa) as f64 * (nres[k] as f64 + 30.0)) as f32;
-                wg[k] = (wg[k] as f64 + 1.0 / den as f64) as f32;
-            }
-        }
-    }
-    for k in 0..n {
-        let row = &mut x[k * lw..(k + 1) * lw];
         let mut i = 1;
         while i <= l0 && row[i] == GAP {
             row[i] = ENDGAP;
@@ -155,24 +132,13 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
             i -= 1;
         }
     }
-    // percent gaps -> match columns
+    // Match-column test: with par.M == 2 (threshold 100%, 101% at telomeres), pg <= thr holds
+    // whenever res + gap > 0, and fails (NaN) iff every sequence with wg[k] > 0 (i.e. nres[k] > 0)
+    // has ENDGAP in column l. This avoids the O(n * l0) first wg pass bit-for-bit.
     let mut is_match = vec![true; l0 + 1];
     let mut any_insert = false;
     for l in 1..=l0 {
-        let mut res = 0f32;
-        let mut gap = 0f32;
-        for k in 0..n {
-            let v = x[k * lw + l];
-            if v < GAP {
-                res += wg[k];
-            } else if v != ENDGAP {
-                gap += wg[k];
-            }
-        }
-        let pg = (100.0f64 * gap as f64 / (res + gap) as f64) as f32;
-        let telomere = l < 10 || l0 - l < 10;
-        let thr: f64 = if telomere { 101.0 } else { 100.0 };
-        if !((pg as f64) <= thr) {
+        if !(0..n).any(|k| nres[k] > 0 && x[k * lw + l] != ENDGAP) {
             is_match[l] = false;
             any_insert = true;
         }
@@ -180,7 +146,6 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
     let mut ins = vec![0u16; if any_insert { n * lw } else { 0 }];
     let mut lm = l0;
     if any_insert {
-        // general path with insert states
         let mut h = vec![1usize; n];
         for k in 0..n {
             seq[k][0] = b'-';
@@ -235,56 +200,73 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
     let mut neff_i = vec![0f32; l + 2];
     let mut neff_d = vec![0f32; l + 2];
     let neff_hmm: f32;
-    let inn = &keep;
     if nfilt > 1 {
-        let mut wg = vec![0f32; n];
-        for i in 1..=l {
-            let mut ni = [0i32; 23];
-            for k in 0..n {
-                if inn[k] != 0 {
-                    ni[x[k * lw + i] as usize] += 1;
+        // Compact the nfilt surviving rows into dense row-major xf and padded column-major xft.
+        let lfw = l + 2;
+        let mut xf = vec![ENDGAP; nfilt * lfw];
+        let mut nres_f = Vec::with_capacity(nfilt);
+        let mut ins_f = if any_insert {
+            vec![0u16; nfilt * lfw]
+        } else {
+            Vec::new()
+        };
+        let mut r = 0usize;
+        for k in 0..n {
+            if keep[k] != 0 {
+                xf[r * lfw + 1..r * lfw + l + 1]
+                    .copy_from_slice(&x[k * lw + 1..k * lw + l + 1]);
+                nres_f.push(nres[k]);
+                if any_insert {
+                    ins_f[r * lfw + 1..r * lfw + l + 1]
+                        .copy_from_slice(&ins[k * lw + 1..k * lw + l + 1]);
                 }
+                r += 1;
             }
-            let mut naa = 0;
-            for a in 0..20 {
-                if ni[a] != 0 {
+        }
+        drop(x);
+        drop(ins);
+
+        let ct = build_compact_tables(&xf, lfw, l, nfilt);
+        let mut wg = vec![0f32; nfilt];
+        for i in 1..=l {
+            let ni = &ct.ca_all[i];
+            let mut naa = 0i32;
+            for &cnt in ni {
+                if cnt != 0 {
                     naa += 1;
                 }
             }
             if naa == 0 {
                 naa = 1;
             }
-            for k in 0..n {
-                let v = x[k * lw + i];
-                if inn[k] != 0 && v < 20 {
-                    let den = (ni[v as usize] * naa * (nres[k] + 30)) as f32;
-                    wg[k] = (wg[k] as f64 + 1.0 / den as f64) as f32;
+            let col = &ct.xft[i * ct.npad..i * ct.npad + nfilt];
+            for r in 0..nfilt {
+                let v = col[r];
+                if v < 20 {
+                    let den = (ni[v as usize] * naa * (nres_f[r] + 30)) as f32;
+                    wg[r] = (wg[r] as f64 + 1.0 / den as f64) as f32;
                 }
             }
         }
-        normalize_to1(&mut wg, n, None);
-        for k in 0..n {
-            x[k * lw] = ENDGAP;
-            x[k * lw + l + 1] = ENDGAP;
-        }
+        normalize_to1(&mut wg, nfilt, None);
         let ctx = FtCtx {
-            lw,
+            lfw,
             l,
-            n,
-            inn,
-            ins: if any_insert { Some(&ins) } else { None },
+            n: nfilt,
+            ins: if any_insert { Some(&ins_f) } else { None },
         };
-        let xt = crate::ftw::transpose(&x, lw, n);
-        let (first, last) = crate::ftw::row_spans(&x, lw, l, n);
         let prof = Profile {
-            x: &x,
-            xt: &xt,
-            lw,
+            x: &xf,
+            xft: &ct.xft,
+            lfw,
             l,
-            n,
+            n: nfilt,
+            npad: ct.npad,
             wg: &wg,
-            first: &first,
-            last: &last,
+            first: &ct.first,
+            last: &ct.last,
+            ca_all: &ct.ca_all,
+            endgap_all: &ct.endgap_all,
         };
         let t_m = crate::pacc::now();
         neff_hmm = m_state(&ctx, &prof, &mut f, &mut tr, &mut neff_m, &sm.pb);
@@ -336,6 +318,7 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
             par.gapb, par.gapd, par.gape, par.gapf, par.gapg, par.gaph, par.gapi,
         );
         if gapb > 0.0 {
+            let tab = lg2tab();
             let p_m2d = (gapd as f64 * 0.0286) as f32;
             let p_m2i = p_m2d;
             let p_m2m = 1.0f32 - p_m2d - p_m2i;
@@ -353,22 +336,22 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
                     p2 = 0.0;
                 }
                 let sum = p0 + p1 + p2 + f32::MIN_POSITIVE;
-                t[M2M] = fast_log2(p0 / sum);
-                t[M2D] = fast_log2(p1 / sum) * gapf;
-                t[M2I] = fast_log2(p2 / sum) * gapg;
+                t[M2M] = fast_log2_with(tab, p0 / sum);
+                t[M2D] = fast_log2_with(tab, p1 / sum) * gapf;
+                t[M2I] = fast_log2_with(tab, p2 / sum) * gapg;
                 p0 = neff_i[i] * fpow2(t[I2M]) + gapb * p_i2m;
                 p1 = neff_i[i] * fpow2(t[I2I]) + gapb * p_i2i;
                 let sum = p0 + p1 + f32::MIN_POSITIVE;
-                t[I2M] = fast_log2(p0 / sum);
-                t[I2I] = fast_log2(p1 / sum) * gapi;
+                t[I2M] = fast_log2_with(tab, p0 / sum);
+                t[I2I] = fast_log2_with(tab, p1 / sum) * gapi;
                 p0 = neff_d[i] * fpow2(t[D2M]) + gapb * p_d2m;
                 p1 = neff_d[i] * fpow2(t[D2D]) + gapb * p_d2d;
                 if i == l {
                     p1 = 0.0;
                 }
                 let sum = p0 + p1 + f32::MIN_POSITIVE;
-                t[D2M] = fast_log2(p0 / sum);
-                t[D2D] = fast_log2(p1 / sum) * gaph;
+                t[D2M] = fast_log2_with(tab, p0 / sum);
+                t[D2D] = fast_log2_with(tab, p1 / sum) * gaph;
             }
         }
     }
@@ -423,83 +406,117 @@ pub fn build_hmm(prof: &[&[u8]], par: &HhParams) -> Hmm {
 }
 
 struct FtCtx<'a> {
-    lw: usize,
+    lfw: usize,
     l: usize,
     n: usize,
-    inn: &'a [u8],
     ins: Option<&'a [u16]>,
 }
 
 impl<'a> FtCtx<'a> {
     #[inline]
-    fn ik(&self, k: usize, i: usize) -> u16 {
+    fn ik(&self, r: usize, i: usize) -> u16 {
         match self.ins {
-            Some(v) => v[k * self.lw + i],
+            Some(v) => v[r * self.lfw + i],
             None => 0,
         }
     }
 }
 
-/// Run the column tasks (local weights + Neff), deduplicating identical member sets (since
-/// `column_task` is a pure function of `members` for a given `init` and `wg_rule`). Runs unique
-/// tasks in parallel when the total work is large.
-fn run_tasks(p: &Profile, tasks: &[(usize, Vec<usize>)], init: f32, rule_ge: bool) -> Vec<TaskOut> {
-    if tasks.is_empty() {
-        return Vec::new();
+/// Flat list of column tasks: `(col, members_start, members_len)` indexing `members_pool`.
+struct TaskList {
+    tasks: Vec<(usize, usize, usize)>,
+    members_pool: Vec<u32>,
+}
+
+impl TaskList {
+    fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            members_pool: Vec::new(),
+        }
     }
-    let mut map: std::collections::HashMap<&[usize], usize> =
-        std::collections::HashMap::with_capacity(tasks.len());
-    let mut unique: Vec<&[usize]> = Vec::with_capacity(tasks.len());
-    let mut remap: Vec<usize> = Vec::with_capacity(tasks.len());
-    for t in tasks {
-        let key = t.1.as_slice();
+    #[inline]
+    fn members(&self, ti: usize) -> &[u32] {
+        let (_, st, len) = self.tasks[ti];
+        &self.members_pool[st..st + len]
+    }
+}
+
+/// Deduplicated flat-pool outputs for a `TaskList` (zero cloning of `w` slices).
+struct TaskBatch {
+    w_pool: Vec<f32>,
+    meta: Vec<(usize, usize, f32, bool)>,
+    remap: Vec<usize>,
+}
+
+impl TaskBatch {
+    #[inline]
+    fn get(&self, ti: usize) -> (&[f32], f32, bool) {
+        let (off, len, neff, used_wg) = self.meta[self.remap[ti]];
+        (&self.w_pool[off..off + len], neff, used_wg)
+    }
+}
+
+/// Run the column tasks (local weights + Neff), deduplicating identical member sets into a single
+/// flat `w_pool` with zero per-task `Vec<f32>` allocations or clones.
+fn run_tasks(p: &Profile, list: &TaskList, init: f32, rule_ge: bool) -> TaskBatch {
+    if list.tasks.is_empty() {
+        return TaskBatch {
+            w_pool: Vec::new(),
+            meta: Vec::new(),
+            remap: Vec::new(),
+        };
+    }
+    let mut map: std::collections::HashMap<&[u32], usize> =
+        std::collections::HashMap::with_capacity(list.tasks.len());
+    let mut unique: Vec<&[u32]> = Vec::with_capacity(list.tasks.len());
+    let mut offsets: Vec<usize> = Vec::with_capacity(list.tasks.len());
+    let mut remap: Vec<usize> = Vec::with_capacity(list.tasks.len());
+    let mut total_w = 0usize;
+    for &(_, st, len) in &list.tasks {
+        let key = &list.members_pool[st..st + len];
         if let Some(&ui) = map.get(key) {
             remap.push(ui);
         } else {
             let ui = unique.len();
             map.insert(key, ui);
             unique.push(key);
+            offsets.push(total_w);
+            total_w += len;
             remap.push(ui);
         }
     }
-    let work: usize = unique.iter().map(|m| m.len()).sum::<usize>() * p.l;
-    let f = |members: &&[usize]| {
-        column_task(p, members, init, |ncol| {
-            if rule_ge {
-                ncol >= NCOLMIN
-            } else {
-                ncol < NCOLMIN
-            }
-        })
-    };
-    let unique_outs: Vec<TaskOut> = if work > 1 << 18 && unique.len() > 1 {
-        unique.par_iter().map(f).collect()
+    let mut w_pool = vec![0.0f32; total_w];
+    let mut rem = w_pool.as_mut_slice();
+    let mut slots: Vec<(&[u32], &mut [f32])> = Vec::with_capacity(unique.len());
+    for &mem in &unique {
+        let (dst, rest) = rem.split_at_mut(mem.len());
+        rem = rest;
+        slots.push((mem, dst));
+    }
+    let work: usize = total_w * p.l;
+    let res: Vec<(f32, bool)> = if work > 1 << 18 && slots.len() > 1 {
+        slots
+            .into_par_iter()
+            .map(|(mem, dst)| column_task_into(p, mem, init, rule_ge, dst))
+            .collect()
     } else {
-        unique.iter().map(f).collect()
+        slots
+            .into_iter()
+            .map(|(mem, dst)| column_task_into(p, mem, init, rule_ge, dst))
+            .collect()
     };
-    if unique_outs.len() == tasks.len() {
-        return unique_outs;
+    let meta: Vec<(usize, usize, f32, bool)> = unique
+        .iter()
+        .zip(offsets)
+        .zip(res)
+        .map(|((mem, off), (neff, used_wg))| (off, mem.len(), neff, used_wg))
+        .collect();
+    TaskBatch {
+        w_pool,
+        meta,
+        remap,
     }
-    let mut slots: Vec<Option<TaskOut>> = unique_outs.into_iter().map(Some).collect();
-    let mut refcnt = vec![0usize; slots.len()];
-    for &ui in &remap {
-        refcnt[ui] += 1;
-    }
-    let mut out = Vec::with_capacity(remap.len());
-    for ui in remap {
-        refcnt[ui] -= 1;
-        if refcnt[ui] == 0 {
-            out.push(slots[ui].take().unwrap());
-        } else {
-            let o = slots[ui].as_ref().unwrap();
-            out.push(TaskOut {
-                w: o.w.clone(),
-                neff: o.neff,
-                used_wg: o.used_wg,
-            });
-        }
-    }
-    out
 }
 
 fn m_state(
@@ -512,60 +529,58 @@ fn m_state(
 ) -> f32 {
     let l = c.l;
     let n = c.n;
-    let xt = p.xt;
-    // columns where the set {k : X[k][i] < ANY} changes, with their member lists
-    let mut tasks: Vec<(usize, Vec<usize>)> = Vec::new();
+    let npad = p.npad;
+    let xft = p.xft;
+    let mut list = TaskList::new();
     for i in 1..=l {
-        let (pc, cc) = (&xt[(i - 1) * n..i * n], &xt[i * n..(i + 1) * n]);
-        let change = (0..n).any(|k| c.inn[k] != 0 && ((pc[k] >= ANY) != (cc[k] >= ANY)));
+        let pc = &xft[(i - 1) * npad..(i - 1) * npad + n];
+        let cc = &xft[i * npad..i * npad + n];
+        let change = (0..n).any(|r| (pc[r] >= ANY) != (cc[r] >= ANY));
         if change {
-            tasks.push((
-                i,
-                (0..n).filter(|&k| c.inn[k] != 0 && cc[k] < ANY).collect(),
-            ));
+            let st = list.members_pool.len();
+            for r in 0..n {
+                if cc[r] < ANY {
+                    list.members_pool.push(r as u32);
+                }
+            }
+            let len = list.members_pool.len() - st;
+            list.tasks.push((i, st, len));
         }
     }
-    let outs = run_tasks(p, &tasks, 1E-8, false);
+    let batch = run_tasks(p, &list, 1E-8, false);
     let mut wi = vec![0f32; n];
     let mut neff = vec![0f32; l + 1];
     let mut neff_hmm = 0f32;
     let mut ti = 0;
     for i in 1..=l {
-        if ti < tasks.len() && tasks[ti].0 == i {
-            let o = &outs[ti];
-            wi.fill(if o.used_wg { 0.0 } else { 1E-8 });
-            for (r, &k) in tasks[ti].1.iter().enumerate() {
-                wi[k] = o.w[r];
+        if ti < list.tasks.len() && list.tasks[ti].0 == i {
+            let (w_slice, o_neff, used_wg) = batch.get(ti);
+            wi.fill(if used_wg { 0.0 } else { 1E-8 });
+            for (&r, &wv) in list.members(ti).iter().zip(w_slice) {
+                wi[r as usize] = wv;
             }
-            neff[i] = o.neff;
+            neff[i] = o_neff;
             ti += 1;
         } else {
             neff[i] = neff[i - 1];
         }
         let fi = &mut f[i];
-        for a in 0..23 {
-            fi[a] = 0.0;
-        }
-        let col = &xt[i * n..(i + 1) * n];
-        for k in 0..n {
-            if c.inn[k] != 0 {
-                fi[col[k] as usize] += wi[k];
-            }
+        fi.fill(0.0);
+        let col = &xft[i * npad..i * npad + n];
+        for r in 0..n {
+            fi[col[r] as usize] += wi[r];
         }
         normalize_to1(&mut fi[..], 20, Some(&pb[..]));
         let (mut mm, mut mi, mut md) = (0f32, 0f32, 0f32);
-        let next = &xt[(i + 1) * n..(i + 2) * n];
-        for k in 0..n {
-            if c.inn[k] == 0 {
-                continue;
-            }
-            if col[k] < ANY {
-                if c.ik(k, i) != 0 {
-                    mi += wi[k];
-                } else if next[k] <= ANY {
-                    mm += wi[k];
-                } else if next[k] == GAP {
-                    md += wi[k];
+        let next = &xft[(i + 1) * npad..(i + 1) * npad + n];
+        for r in 0..n {
+            if col[r] < ANY {
+                if c.ik(r, i) != 0 {
+                    mi += wi[r];
+                } else if next[r] <= ANY {
+                    mm += wi[r];
+                } else if next[r] == GAP {
+                    md += wi[r];
                 }
             }
         }
@@ -601,25 +616,29 @@ fn i_state(c: &FtCtx, p: &Profile, tr: &mut [[f32; NTR]], neff_i: &mut [f32]) {
     let n = c.n;
     let mut neff = vec![0f32; l + 1];
     if c.ins.is_some() {
-        let mut tasks: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut list = TaskList::new();
         for i in 1..=l {
-            let members: Vec<usize> = (0..n)
-                .filter(|&k| c.inn[k] != 0 && c.ik(k, i) > 0)
-                .collect();
-            if !members.is_empty() {
-                tasks.push((i, members));
+            let st = list.members_pool.len();
+            for r in 0..n {
+                if c.ik(r, i) > 0 {
+                    list.members_pool.push(r as u32);
+                }
+            }
+            let len = list.members_pool.len() - st;
+            if len > 0 {
+                list.tasks.push((i, st, len));
             }
         }
-        let outs = run_tasks(p, &tasks, 0.0, true);
+        let batch = run_tasks(p, &list, 0.0, true);
         let mut ti = 0;
         for i in 1..=l {
-            if ti < tasks.len() && tasks[ti].0 == i {
-                let o = &outs[ti];
-                neff[i] = o.neff;
+            if ti < list.tasks.len() && list.tasks[ti].0 == i {
+                let (w_slice, o_neff, _) = batch.get(ti);
+                neff[i] = o_neff;
                 let (mut a, mut b) = (0f32, 0f32);
-                for (r, &k) in tasks[ti].1.iter().enumerate() {
-                    a += o.w[r];
-                    b += o.w[r] * (c.ik(k, i) as i32 - 1) as f32;
+                for (&r, &wv) in list.members(ti).iter().zip(w_slice) {
+                    a += wv;
+                    b += wv * (c.ik(r as usize, i) as i32 - 1) as f32;
                 }
                 let sum = a + b;
                 tr[i][I2M] = log2_hh(a / sum);
@@ -651,34 +670,36 @@ fn i_state(c: &FtCtx, p: &Profile, tr: &mut [[f32; NTR]], neff_i: &mut [f32]) {
 fn d_state(c: &FtCtx, p: &Profile, tr: &mut [[f32; NTR]], neff_d: &mut [f32]) {
     let l = c.l;
     let n = c.n;
-    let xt = p.xt;
-    // columns where {k : X[k][i] == GAP} changes and is non-empty
-    let mut tasks: Vec<(usize, Vec<usize>)> = Vec::new();
+    let npad = p.npad;
+    let xft = p.xft;
+    let mut list = TaskList::new();
     let mut present = vec![false; l + 1];
     for i in 1..=l {
-        let (pc, cc) = (&xt[(i - 1) * n..i * n], &xt[i * n..(i + 1) * n]);
+        let pc = &xft[(i - 1) * npad..(i - 1) * npad + n];
+        let cc = &xft[i * npad..i * npad + n];
         let mut change = false;
         let mut any = false;
-        for k in 0..n {
-            if c.inn[k] == 0 {
-                continue;
-            }
-            if (pc[k] == GAP) != (cc[k] == GAP) {
+        for r in 0..n {
+            if (pc[r] == GAP) != (cc[r] == GAP) {
                 change = true;
             }
-            if cc[k] == GAP {
+            if cc[r] == GAP {
                 any = true;
             }
         }
         present[i] = any;
         if any && change {
-            tasks.push((
-                i,
-                (0..n).filter(|&k| c.inn[k] != 0 && cc[k] == GAP).collect(),
-            ));
+            let st = list.members_pool.len();
+            for r in 0..n {
+                if cc[r] == GAP {
+                    list.members_pool.push(r as u32);
+                }
+            }
+            let len = list.members_pool.len() - st;
+            list.tasks.push((i, st, len));
         }
     }
-    let outs = run_tasks(p, &tasks, 0.0, false);
+    let batch = run_tasks(p, &list, 0.0, false);
     let mut wi = vec![0f32; n];
     let mut neff = vec![0f32; l + 1];
     let mut ti = 0;
@@ -689,25 +710,26 @@ fn d_state(c: &FtCtx, p: &Profile, tr: &mut [[f32; NTR]], neff_d: &mut [f32]) {
             tr[i][D2D] = -100000.0;
             continue;
         }
-        if ti < tasks.len() && tasks[ti].0 == i {
-            let o = &outs[ti];
+        if ti < list.tasks.len() && list.tasks[ti].0 == i {
+            let (w_slice, o_neff, _) = batch.get(ti);
             wi.fill(0.0);
-            for (r, &k) in tasks[ti].1.iter().enumerate() {
-                wi[k] = o.w[r];
+            for (&r, &wv) in list.members(ti).iter().zip(w_slice) {
+                wi[r as usize] = wv;
             }
-            neff[i] = o.neff;
+            neff[i] = o_neff;
             ti += 1;
         } else {
             neff[i] = neff[i - 1];
         }
-        let (cc, nx) = (&xt[i * n..(i + 1) * n], &xt[(i + 1) * n..(i + 2) * n]);
+        let cc = &xft[i * npad..i * npad + n];
+        let nx = &xft[(i + 1) * npad..(i + 1) * npad + n];
         let (mut dm, mut dd) = (0f32, 0f32);
-        for k in 0..n {
-            if c.inn[k] != 0 && cc[k] == GAP {
-                if nx[k] == GAP {
-                    dd += wi[k];
-                } else if nx[k] <= ANY {
-                    dm += wi[k];
+        for r in 0..n {
+            if cc[r] == GAP {
+                if nx[r] == GAP {
+                    dd += wi[r];
+                } else if nx[r] <= ANY {
+                    dm += wi[r];
                 }
             }
         }
@@ -761,6 +783,111 @@ impl<T> SyncPtr<T> {
     }
 }
 
+#[inline]
+fn diff_cov_scalar(a: &[u8], b: &[u8]) -> (u32, u32) {
+    let (mut gaps, mut diff) = (0u32, 0u32);
+    for (ca, cb) in a.chunks(255).zip(b.chunks(255)) {
+        let (mut g8, mut d8) = (0u8, 0u8);
+        for (&p, &q) in ca.iter().zip(cb) {
+            let g = (p >= 20) | (q >= 20);
+            g8 += g as u8;
+            d8 += ((p != q) & !g) as u8;
+        }
+        gaps += g8 as u32;
+        diff += d8 as u32;
+    }
+    (gaps, diff)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_cov_avx2(a: &[u8], b: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let v20 = _mm256_set1_epi8(20);
+    let zero = _mm256_setzero_si256();
+    let mut gaps = 0u32;
+    let mut not_diff = 0u32;
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 32 <= len {
+        let mut ag = zero;
+        let mut and = zero;
+        let mut it = 0usize;
+        while it < 255 && i + 32 <= len {
+            let vp = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let vq = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            let mx = _mm256_max_epu8(vp, vq);
+            let is_gap = _mm256_cmpeq_epi8(_mm256_max_epu8(mx, v20), mx);
+            let is_eq = _mm256_cmpeq_epi8(vp, vq);
+            let nd = _mm256_or_si256(is_gap, is_eq);
+            ag = _mm256_sub_epi8(ag, is_gap);
+            and = _mm256_sub_epi8(and, nd);
+            i += 32;
+            it += 1;
+        }
+        let sg = _mm256_sad_epu8(ag, zero);
+        let sn = _mm256_sad_epu8(and, zero);
+        let mut tg = [0u64; 4];
+        let mut tn = [0u64; 4];
+        _mm256_storeu_si256(tg.as_mut_ptr() as *mut __m256i, sg);
+        _mm256_storeu_si256(tn.as_mut_ptr() as *mut __m256i, sn);
+        gaps += (tg[0] + tg[1] + tg[2] + tg[3]) as u32;
+        not_diff += (tn[0] + tn[1] + tn[2] + tn[3]) as u32;
+    }
+    let mut diff = (i as u32) - not_diff;
+    if i < len {
+        let (tg, td) = diff_cov_scalar(&a[i..], &b[i..]);
+        gaps += tg;
+        diff += td;
+    }
+    (gaps, diff)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn diff_cov_avx512bw(a: &[u8], b: &[u8]) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let v20 = _mm512_set1_epi8(20);
+    let mut gaps = 0u32;
+    let mut diff = 0u32;
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 64 <= len {
+        let vp = _mm512_loadu_si512(ap.add(i) as *const __m512i);
+        let vq = _mm512_loadu_si512(bp.add(i) as *const __m512i);
+        let mx = _mm512_max_epu8(vp, vq);
+        let mg = _mm512_cmpge_epu8_mask(mx, v20);
+        let mne = _mm512_cmpneq_epu8_mask(vp, vq);
+        gaps += mg.count_ones();
+        diff += (mne & !mg).count_ones();
+        i += 64;
+    }
+    if i < len {
+        let (tg, td) = diff_cov_avx2(&a[i..], &b[i..]);
+        gaps += tg;
+        diff += td;
+    }
+    (gaps, diff)
+}
+
+#[inline]
+fn diff_cov_slice(a: &[u8], b: &[u8]) -> (u32, u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512bw() && a.len() >= 64 {
+            return unsafe { diff_cov_avx512bw(a, b) };
+        }
+        if level() != Level::Scalar && a.len() >= 32 {
+            return unsafe { diff_cov_avx2(a, b) };
+        }
+    }
+    diff_cov_scalar(a, b)
+}
+
 struct PairCtx<'a> {
     x: &'a [u8],
     lw: usize,
@@ -771,9 +898,7 @@ struct PairCtx<'a> {
 }
 
 impl PairCtx<'_> {
-    /// Full (diff, cov) of rows k and j over their common span: the reference loop without its
-    /// early exit. The early exit only fires once diff >= diff_suff, where the test is false
-    /// anyway, so the cached full counts reproduce the reference decision for any threshold.
+    /// Full (diff, cov) of rows k and j over their common span.
     fn diff_cov(&self, k: usize, j: usize) -> (i32, i32) {
         let f = self.first[k].max(self.first[j]);
         let t = self.last[k].min(self.last[j]);
@@ -783,17 +908,7 @@ impl PairCtx<'_> {
         }
         let a = &self.x[k * self.lw + f..=k * self.lw + t];
         let b = &self.x[j * self.lw + f..=j * self.lw + t];
-        let (mut gaps, mut diff) = (0u32, 0u32);
-        for (ca, cb) in a.chunks(255).zip(b.chunks(255)) {
-            let (mut g8, mut d8) = (0u8, 0u8);
-            for (&p, &q) in ca.iter().zip(cb) {
-                let g = (p >= 20) | (q >= 20);
-                g8 += g as u8;
-                d8 += ((p != q) & !g) as u8;
-            }
-            gaps += g8 as u32;
-            diff += d8 as u32;
-        }
+        let (gaps, diff) = diff_cov_slice(a, b);
         (diff as i32, span as i32 - gaps as i32)
     }
 
@@ -807,33 +922,79 @@ impl PairCtx<'_> {
     }
 }
 
-/// (diff, cov) of one candidate against a prefix of the accepted list, in acceptance order.
-#[derive(Default)]
-struct PairCache {
-    dc: Vec<(i32, i32)>,
+trait DcInt: Copy + Eq + Send + Sync {
+    const NOT_BEFORE: Self;
+    fn from_i32(v: i32) -> Self;
+    fn to_i32(self) -> i32;
 }
 
-const NOT_BEFORE: i32 = i32::MIN;
+impl DcInt for i16 {
+    const NOT_BEFORE: Self = i16::MIN;
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as i16
+    }
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self as i32
+    }
+}
 
-impl PairCache {
-    /// Does any accepted sequence sorted before candidate kk make it redundant? Checks the
-    /// cached pairs first, then extends the cache until the first rejection.
-    fn rejects(&mut self, pc: &PairCtx, kk: usize, frac: f32, acc: &[usize]) -> bool {
+impl DcInt for i32 {
+    const NOT_BEFORE: Self = i32::MIN;
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        self
+    }
+}
+
+/// (diff, cov) of one candidate against a prefix of the accepted list, in acceptance order.
+struct PairCache<T: DcInt> {
+    dc: Vec<(T, T)>,
+}
+
+impl<T: DcInt> Default for PairCache<T> {
+    fn default() -> Self {
+        Self { dc: Vec::new() }
+    }
+}
+
+impl<T: DcInt> PairCache<T> {
+    /// Test accepted entries from `start..acc.len()`, reading cached pairs first and extending
+    /// until the first rejection.
+    fn rejects_from(
+        &mut self,
+        pc: &PairCtx,
+        kk: usize,
+        frac: f32,
+        acc: &[usize],
+        start: usize,
+    ) -> bool {
         let k = pc.ksort[kk];
         let have = self.dc.len().min(acc.len());
-        for (idx, &(d, c)) in self.dc[..have].iter().enumerate() {
-            if d != NOT_BEFORE && pc.rejects_by(k, pc.ksort[acc[idx]], frac, d, c) {
-                return true;
+        if start < have {
+            for idx in start..have {
+                let (d, c) = self.dc[idx];
+                if d != T::NOT_BEFORE
+                    && pc.rejects_by(k, pc.ksort[acc[idx]], frac, d.to_i32(), c.to_i32())
+                {
+                    return true;
+                }
             }
         }
-        for &jj in &acc[have..] {
+        let ext = have.max(start);
+        for &jj in &acc[ext..] {
             if jj >= kk {
-                self.dc.push((NOT_BEFORE, 0));
+                self.dc.push((T::NOT_BEFORE, T::from_i32(0)));
                 continue;
             }
             let j = pc.ksort[jj];
             let (d, c) = pc.diff_cov(k, j);
-            self.dc.push((d, c));
+            self.dc.push((T::from_i32(d), T::from_i32(c)));
             if pc.rejects_by(k, j, frac, d, c) {
                 return true;
             }
@@ -843,7 +1004,22 @@ impl PairCache {
 }
 
 /// Filter2(keep, coverage=0, qid=0, qsc=-20, seqid1=20, seqid2=90, Ndiff=100), kfirst = 0.
-fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i32]) -> Vec<u8> {
+fn filter2(x: &[u8], lw: usize, l: usize, n: usize, keep: Vec<u8>, nres: &[i32]) -> Vec<u8> {
+    if l <= i16::MAX as usize {
+        filter2_impl::<i16>(x, lw, l, n, keep, nres)
+    } else {
+        filter2_impl::<i32>(x, lw, l, n, keep, nres)
+    }
+}
+
+fn filter2_impl<T: DcInt>(
+    x: &[u8],
+    lw: usize,
+    l: usize,
+    n: usize,
+    mut keep: Vec<u8>,
+    nres: &[i32],
+) -> Vec<u8> {
     let mut seqid1 = 20i32;
     let seqid2 = 90i32;
     let mut ndiff = 100i32;
@@ -886,7 +1062,6 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
         ndiff = n as i32;
         diffnmax = ndiff;
     }
-    // coverage / qsc / qid filters are inactive with Clustal Omega's settings
     if seqid1 > seqid2 {
         return keep;
     }
@@ -899,10 +1074,10 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
         nres,
         ksort: &ksort,
     };
-    // accepted sorted indices (kk) in acceptance order, plus per-candidate (diff, cov) caches
     let mut acc: Vec<usize> = (0..n).filter(|&kk| inkk[kk] != 0).collect();
-    let mut cache: Vec<PairCache> = (0..n).map(|_| PairCache::default()).collect();
+    let mut cache: Vec<PairCache<T>> = (0..n).map(|_| PairCache::default()).collect();
     let mut rej_snap = vec![false; n];
+    let mut frac_snap = vec![0f32; n];
     let mut seqid = seqid1;
     let mut seqid_step = 0i32;
     let li = l as i64;
@@ -936,7 +1111,6 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
         if stop {
             break;
         }
-        // Threshold of candidate k for this pass (idmaxwin is fixed during the candidate sweep).
         let frac_of = |k: usize| -> f32 {
             let mut seqidk = seqid1 as f32;
             for i in first[k]..=last[k] {
@@ -946,9 +1120,6 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
             }
             (0.9999f64 - 0.01f64 * seqidk as f64) as f32
         };
-        // Parallel pre-pass: test every pending candidate against the sequences accepted before
-        // this pass. The sweep below only has to add the acceptances made during the pass;
-        // since rejection is an `any` over accepted sequences, the outcome is unchanged.
         let snap = acc.len();
         let pending: Vec<usize> = (0..n)
             .filter(|&kk| {
@@ -961,18 +1132,22 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
             })
             .collect();
         {
-            let pre = |kk: usize, c: &mut PairCache| -> bool {
-                let frac = frac_of(ksort[kk]);
-                c.rejects(&pc, kk, frac, &acc[..snap])
-            };
             let work = pending.len() * snap * l;
             let cache_ptr = SyncPtr(cache.as_mut_ptr());
             let rej_ptr = SyncPtr(rej_snap.as_mut_ptr());
+            let frac_ptr = SyncPtr(frac_snap.as_mut_ptr());
             let f = |&kk: &usize| {
                 // SAFETY: each pending kk is distinct, so every task touches its own slots.
-                let (c, r) =
-                    unsafe { (&mut *cache_ptr.get().add(kk), &mut *rej_ptr.get().add(kk)) };
-                *r = pre(kk, c);
+                let (c, r, fr) = unsafe {
+                    (
+                        &mut *cache_ptr.get().add(kk),
+                        &mut *rej_ptr.get().add(kk),
+                        &mut *frac_ptr.get().add(kk),
+                    )
+                };
+                let frac = frac_of(ksort[kk]);
+                *fr = frac;
+                *r = c.rejects_from(&pc, kk, frac, &acc[..snap], 0);
             };
             if work > 1 << 18 {
                 pending.par_iter().for_each(f);
@@ -1003,10 +1178,8 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
                 continue;
             }
             seqid_prev[k] = seqid;
-            let reject = rej_snap[kk] || {
-                let frac = frac_of(k);
-                cache[kk].rejects(&pc, kk, frac, &acc)
-            };
+            let reject = rej_snap[kk]
+                || cache[kk].rejects_from(&pc, kk, frac_snap[kk], &acc, snap);
             if !reject {
                 inn[k] = 1;
                 inkk[kk] = 1;
@@ -1030,4 +1203,38 @@ fn filter2(x: &[u8], lw: usize, l: usize, n: usize, mut keep: Vec<u8>, nres: &[i
         keep[k] = inn[k];
     }
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_cov_simd_matches_scalar() {
+        let mut st = 987654321u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (st >> 33) as u8
+        };
+        for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 255, 256, 300, 9000] {
+            let a: Vec<u8> = (0..len)
+                .map(|_| {
+                    let v = next() % 24;
+                    if v == 23 { 255 } else { v }
+                })
+                .collect();
+            let b: Vec<u8> = (0..len)
+                .map(|_| {
+                    let v = next() % 24;
+                    if v == 23 { 255 } else { v }
+                })
+                .collect();
+            let sc = diff_cov_scalar(&a, &b);
+            assert_eq!(diff_cov_slice(&a, &b), sc, "len={len}");
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                assert_eq!(unsafe { diff_cov_avx2(&a, &b) }, sc, "avx2 len={len}");
+            }
+        }
+    }
 }

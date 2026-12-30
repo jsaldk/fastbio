@@ -20,12 +20,12 @@ pub fn log2_hh(x: f32) -> f32 {
     }
 }
 
-struct Lg2Tab {
+pub struct Lg2Tab {
     lg2: [f32; 1025],
     diff: [f32; 1025],
 }
 
-fn lg2tab() -> &'static Lg2Tab {
+pub fn lg2tab() -> &'static Lg2Tab {
     static T: OnceLock<Lg2Tab> = OnceLock::new();
     T.get_or_init(|| {
         let mut lg2 = [0f32; 1025];
@@ -43,17 +43,21 @@ fn lg2tab() -> &'static Lg2Tab {
     })
 }
 
-#[inline]
-pub fn fast_log2(x: f32) -> f32 {
+#[inline(always)]
+pub fn fast_log2_with(t: &Lg2Tab, x: f32) -> f32 {
     if x <= 0.0 {
         return -100000.0;
     }
-    let t = lg2tab();
     let bits = x.to_bits() as i32;
     let a = ((bits & 0x7F800000) >> 23) - 0x7f;
     let b = ((bits & 0x007FE000) >> 13) as usize;
     let c = bits & 0x00001FFF;
     (a as f32 + t.lg2[b]) + t.diff[b] * (c as f32)
+}
+
+#[inline]
+pub fn fast_log2(x: f32) -> f32 {
+    fast_log2_with(lg2tab(), x)
 }
 
 #[inline]

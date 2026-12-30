@@ -2,7 +2,7 @@
 //! (seed embedding + bisecting k-means + per-cluster UPGMA) above the cluster size
 //! (`mbed.c`, `AlignmentOrder` in `clustal-omega.c`).
 
-use crate::kmeans::run_kmeans_pp;
+use crate::kmeans::{run_kmeans_pp_slab, KmNode};
 use crate::ktuple::{ktuple_dist, max_aln_length, KSeq, KWork, KtupleParam};
 use crate::rng::GlibcRand;
 use crate::tree::{upgma, TNode, Tree};
@@ -70,6 +70,15 @@ impl<'a> DistCtx<'a> {
         max_aln_length(m, &self.param)
     }
 
+    fn mal_all(&self, n: usize) -> usize {
+        let m = self.seqs[..n]
+            .iter()
+            .map(|s| s.len as usize)
+            .max()
+            .unwrap_or(0);
+        max_aln_length(m, &self.param)
+    }
+
     /// Full pairwise matrix over `idx` (lower index plays sequence 1), UPGMA, leaf ids = positions in idx.
     pub fn full_upgma(&self, idx: &[usize]) -> Tree {
         let n = idx.len();
@@ -77,6 +86,35 @@ impl<'a> DistCtx<'a> {
             return Tree::leaf();
         }
         let mal = self.mal_of(idx);
+        if self.gpu.is_none() {
+            let n_pairs = n * (n - 1) / 2;
+            let rowstart: Vec<usize> = (0..n).map(|i| i * (2 * n - i - 1) / 2).collect();
+            let mut d = vec![0.0f64; n_pairs];
+            let base_addr = d.as_mut_ptr() as usize;
+            let rs_ref = &rowstart;
+            if n >= 32 {
+                (0..n).into_par_iter().for_each_init(KWork::new, |w, i| {
+                    let s1 = &self.seqs[idx[i]];
+                    let row_ptr = (base_addr as *mut f64).wrapping_add(rs_ref[i]);
+                    for j in (i + 1)..n {
+                        let val = ktuple_dist(s1, &self.seqs[idx[j]], &self.param, mal, w);
+                        // SAFETY: each row i writes disjoint upper-triangle slice [rs[i]..rs[i]+n-i-1].
+                        unsafe { *row_ptr.add(j - i - 1) = val };
+                    }
+                });
+            } else {
+                let mut w = KWork::new();
+                for i in 0..n {
+                    let s1 = &self.seqs[idx[i]];
+                    let off = rowstart[i];
+                    for j in (i + 1)..n {
+                        d[off + (j - i - 1)] =
+                            ktuple_dist(s1, &self.seqs[idx[j]], &self.param, mal, &mut w);
+                    }
+                }
+            }
+            return upgma(n, |i, j| d[rowstart[j] + (i - j - 1)]);
+        }
         let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
         for i in 0..n {
             for j in i + 1..n {
@@ -134,8 +172,8 @@ pub fn build_guide_tree(ctx: &DistCtx, n: usize, cluster_size: usize, use_mbed: 
             len: vec![0.0; 3],
         };
     }
-    let all: Vec<usize> = (0..n).collect();
     if !use_mbed {
+        let all: Vec<usize> = (0..n).collect();
         return ctx.full_upgma(&all);
     }
     mbed(ctx, n, cluster_size)
@@ -162,7 +200,7 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
             perm.swap(s, k);
         }
     }
-    let mal = ctx.mal_of(&all_idx(n));
+    let mal = ctx.mal_all(n);
     let tp = std::time::Instant::now();
     let dim = nseeds;
     let vecs = if ctx.gpu.is_none() {
@@ -178,9 +216,17 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
     let mut centers: Vec<Vec<f64>> = vec![vec![0.0; dim]];
     let mut members: Vec<Vec<usize>> = vec![(0..n).collect()];
     let mut queue: VecDeque<usize> = VecDeque::new();
-    if n > cluster_size {
+    let mut slab = if n > cluster_size {
         queue.push_back(0);
-    }
+        vec![0.0f64; 3 * n.saturating_sub(1) * dim]
+    } else {
+        Vec::new()
+    };
+    let mut node_slab = if n > cluster_size {
+        vec![KmNode::default(); 2 * n]
+    } else {
+        Vec::new()
+    };
     // FIFO bisection processed in waves: every split currently queued is independent of the
     // others except through the shared rand() stream, and a k=2 split with RESTARTS_PER_SPLIT
     // seedings consumes exactly DRAWS_PER_SPLIT draws (GetRandom = 2 draws, one cutoff draw; the
@@ -190,32 +236,37 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
     const DRAWS_PER_SPLIT: usize = RESTARTS_PER_SPLIT * 3;
     while !queue.is_empty() {
         let wave: Vec<usize> = queue.drain(..).collect();
-        let mut starts = Vec::with_capacity(wave.len());
-        for _ in 0..wave.len() {
-            starts.push(rng.clone());
+        let mut jobs = Vec::with_capacity(wave.len());
+        let mut slab_rem = slab.as_mut_slice();
+        let mut node_rem = node_slab.as_mut_slice();
+        for &cl in &wave {
+            let start = rng.clone();
             rng.skip(DRAWS_PER_SPLIT);
+            let m = members[cl].len();
+            let (my_slab, rest_s) = slab_rem.split_at_mut(3 * (m - 1) * dim);
+            slab_rem = rest_s;
+            let (my_nodes, rest_n) = node_rem.split_at_mut(2 * m - 1);
+            node_rem = rest_n;
+            jobs.push((cl, start, my_nodes, my_slab));
         }
-        let results: Vec<(Vec<f64>, Vec<i32>)> = wave
-            .par_iter()
-            .zip(starts.into_par_iter())
-            .map(|(&cl, mut r)| {
+        let results: Vec<(Vec<f64>, Vec<i32>)> = jobs
+            .into_par_iter()
+            .map(|(cl, mut r, my_nodes, my_slab)| {
                 let mem = &members[cl];
                 let m = mem.len();
-                let mut pts = vec![0.0f64; m * dim];
-                for (k, &o) in mem.iter().enumerate() {
-                    pts[k * dim..k * dim + dim].copy_from_slice(&vecs[o * dim..o * dim + dim]);
-                }
                 let mut asg = vec![0i32; m];
                 let mut kc = vec![0.0f64; 2 * dim];
                 let mut expect = r.clone();
                 expect.skip(DRAWS_PER_SPLIT);
-                run_kmeans_pp(
+                run_kmeans_pp_slab(
                     &mut r,
-                    m,
+                    mem,
                     2,
                     dim,
-                    &pts,
+                    &vecs,
                     RESTARTS_PER_SPLIT,
+                    my_nodes,
+                    my_slab,
                     &mut kc,
                     &mut asg,
                 );
@@ -253,6 +304,8 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
             }
         }
     }
+    drop(slab);
+    drop(node_slab);
     drop(vecs);
     crate::prof("mbed bisecting k-means", tp);
     let tp = std::time::Instant::now();
@@ -266,6 +319,7 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
         }
         s.sqrt()
     });
+    drop(centers);
     let leafnode: Vec<usize> = {
         let mut v = vec![0usize; nc];
         for (id, nd) in tree.leaf_nodes() {
@@ -311,10 +365,6 @@ fn mbed(ctx: &DistCtx, n: usize, cluster_size: usize) -> Tree {
         tree.graft(leafnode[ci], st);
     }
     tree
-}
-
-fn all_idx(n: usize) -> Vec<usize> {
-    (0..n).collect()
 }
 
 // Each worker owns whole rows in original sequence order. Only seeds need a

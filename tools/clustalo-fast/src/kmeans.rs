@@ -2,8 +2,10 @@
 //! Operation order follows KmTree.cpp / KMeans.cpp exactly, including the shared glibc
 //! `rand()` stream, so the bisecting k-means in mBed yields the same clusters.
 //!
-//! Performance notes: node data lives in flat arrays; every floating-point reduction keeps the
-//! reference summation order, but independent reductions are interleaved to hide FP latency.
+//! Performance notes: internal nodes store `(median, radius, sum)` in a caller-owned flat slab
+//! (at most `3 * (n - 1) * d` f64s, zero leaf storage and zero precomputed `mean`); leaves read
+//! coordinates directly from `points`. Every floating-point reduction keeps the exact reference
+//! summation order without FMA.
 
 use crate::rng::{GlibcRand, RAND_MAX};
 use rayon::prelude::*;
@@ -11,24 +13,27 @@ use rayon::prelude::*;
 const NONE: u32 = u32::MAX;
 const MAXK: usize = 8;
 
+/// Compact per-node metadata (32 bytes).
+#[derive(Clone, Copy, Default)]
+pub struct KmNode {
+    lower: u32,
+    upper: u32,
+    inner: u32,
+    first: i32,
+    num_points: i32,
+    kmpp_idx: i32,
+    opt_cost: f64,
+}
+
 pub struct KmTree<'a> {
     n: usize,
     d: usize,
     points: &'a [f64],
-    // per node
-    num_points: Vec<i32>,
-    first: Vec<i32>,
-    lower: Vec<u32>,
-    upper: Vec<u32>,
-    opt_cost: Vec<f64>,
-    kmpp_idx: Vec<i32>,
-    // per node, d values each
-    median: Vec<f64>,
-    radius: Vec<f64>,
-    sum: Vec<f64>,
-    /// sum / num_points (exactly the quotient GetNodeCost forms on the fly)
-    mean: Vec<f64>,
-    point_indices: Vec<i32>,
+    nodes: &'a mut [KmNode],
+    /// Flat internal-node slab: slot `k` holds `[median(d), radius(d), sum(d)]` at `k * 3 * d`.
+    slab: &'a mut [f64],
+    /// `(orig_idx, local_idx)` pairs in tree partition order.
+    point_indices: Vec<(u32, u32)>,
 }
 
 #[inline(always)]
@@ -58,6 +63,25 @@ fn dist_sq2(p: &[f64], a: &[f64], b: &[f64]) -> (f64, f64) {
     (ra, rb)
 }
 
+/// Four independent in-order reductions: two leaves against two centres in one pass.
+#[inline(always)]
+fn dist_sq2_pair(p1: &[f64], p2: &[f64], a: &[f64], b: &[f64]) -> ((f64, f64), (f64, f64)) {
+    let d = a.len();
+    let (p1, p2, b) = (&p1[..d], &p2[..d], &b[..d]);
+    let (mut a0, mut a1, mut b0, mut b1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for i in 0..d {
+        let x0 = p1[i] - a[i];
+        let x1 = p1[i] - b[i];
+        let y0 = p2[i] - a[i];
+        let y1 = p2[i] - b[i];
+        a0 += x0 * x0;
+        a1 += x1 * x1;
+        b0 += y0 * y0;
+        b1 += y1 * y1;
+    }
+    ((a0, a1), (b0, b1))
+}
+
 /// Four independent in-order reductions of points against one centre.
 #[inline(always)]
 fn dist_sq4(p: [&[f64]; 4], c: &[f64]) -> [f64; 4] {
@@ -77,55 +101,47 @@ fn dist_sq4(p: [&[f64]; 4], c: &[f64]) -> [f64; 4] {
     r
 }
 
-/// Per-step constants of the k = 2 node test, one [f64; 4] per dimension with lanes
-/// [dist to c0, dist to c1, rhs(best=c0, test=c1), rhs(best=c1, test=c0)]:
-/// lane value per dimension = (m + s*r - best) * q, q = (m + s*r - best) on lanes 0/1, comp on 2/3.
+/// Per-step constants of the k = 2 node test, packed per dimension as `[best, sgn, comp]`
+/// with lanes `[dist to c0, dist to c1, rhs(best=c0, test=c1), rhs(best=c1, test=c0)]`.
 struct Step2<'c> {
     c0: &'c [f64],
     c1: &'c [f64],
-    best: Vec<[f64; 4]>,
-    sgn: Vec<[f64; 4]>,
-    comp: Vec<[f64; 4]>,
+    dim_data: &'c [[[f64; 4]; 3]],
     lhs: f64,
     idx: [usize; 2],
 }
 
-impl<'c> Step2<'c> {
-    fn new(c0: &'c [f64], c1: &'c [f64], idx: [usize; 2]) -> Step2<'c> {
-        let d = c0.len();
-        let (mut best, mut sgn, mut comp) = (
-            Vec::with_capacity(d),
-            Vec::with_capacity(d),
-            Vec::with_capacity(d),
-        );
-        // |test - best|^2 of ShouldBePruned does not depend on the node, and is the same value
-        // for either centre being best ((-x)*(-x) == x*x)
-        let mut lhs = 0.0f64;
-        for j in 0..d {
-            let (a, b) = (c0[j], c1[j]);
-            let (ca, cb) = (b - a, a - b);
-            lhs += ca * ca;
-            best.push([a, b, a, b]);
-            // m + r when comp > 0, else m - r (exact: 1*r == r, m + (-r) == m - r);
-            // lanes 0/1 use m + 0*r == m (only the sign of a zero can differ, and it is squared)
-            sgn.push([
+fn fill_step2(c0: &[f64], c1: &[f64], dim_data: &mut Vec<[[f64; 4]; 3]>) -> f64 {
+    let d = c0.len();
+    dim_data.clear();
+    if dim_data.capacity() < d {
+        dim_data.reserve(d - dim_data.capacity());
+    }
+    let mut lhs = 0.0f64;
+    for j in 0..d {
+        let (a, b) = (c0[j], c1[j]);
+        let (ca, cb) = (b - a, a - b);
+        lhs += ca * ca;
+        dim_data.push([
+            [a, b, a, b],
+            [
                 0.0,
                 0.0,
                 if ca > 0.0 { 1.0 } else { -1.0 },
                 if cb > 0.0 { 1.0 } else { -1.0 },
-            ]);
-            comp.push([0.0, 0.0, ca, cb]);
-        }
-        Step2 {
-            c0,
-            c1,
-            best,
-            sgn,
-            comp,
-            lhs,
-            idx,
-        }
+            ],
+            [0.0, 0.0, ca, cb],
+        ]);
     }
+    lhs
+}
+
+/// Reusable scratch across Lloyd iterations and restarts.
+#[derive(Default)]
+struct StepScratch {
+    sums: Vec<f64>,
+    leaves: Vec<(u32, u32)>,
+    dim_data: Vec<[[f64; 4]; 3]>,
 }
 
 /// GetRandom(n) from KmUtils.h: int u = rand()*RAND_MAX + rand(); ((u % n) + n) % n
@@ -136,169 +152,358 @@ pub fn get_random(rng: &mut GlibcRand, n: i32) -> i32 {
     ((u % n) + n) % n
 }
 
-impl<'a> KmTree<'a> {
-    pub fn new(n: usize, d: usize, points: &'a [f64]) -> KmTree<'a> {
-        let nn = 2 * n;
-        let mut t = KmTree {
-            n,
-            d,
-            points,
-            num_points: Vec::with_capacity(nn),
-            first: Vec::with_capacity(nn),
-            lower: Vec::with_capacity(nn),
-            upper: Vec::with_capacity(nn),
-            opt_cost: Vec::with_capacity(nn),
-            kmpp_idx: Vec::with_capacity(nn),
-            median: Vec::with_capacity(nn * d),
-            radius: Vec::with_capacity(nn * d),
-            sum: Vec::with_capacity(nn * d),
-            mean: Vec::new(),
-            point_indices: (0..n as i32).collect(),
-        };
-        let mut b1 = vec![0.0f64; d];
-        let mut b2 = vec![0.0f64; d];
-        t.build_nodes(0, n as i32 - 1, &mut b1, &mut b2);
-        let nodes = t.num_points.len();
-        let mut mean = vec![0.0f64; nodes * d];
-        for (k, m) in mean.chunks_mut(d).enumerate() {
-            let np = t.num_points[k] as f64;
-            let s = &t.sum[k * d..k * d + d];
-            for i in 0..d {
-                m[i] = s[i] / np;
+enum ChildSum<'a> {
+    Internal(&'a [f64]),
+    Leaf1(&'a [f64]),
+    LeafN(&'a [f64], f64),
+}
+
+impl<'a> ChildSum<'a> {
+    #[inline(always)]
+    fn from_child(
+        nd: &KmNode,
+        pts: &[(u32, u32)],
+        slab: &'a [f64],
+        points: &'a [f64],
+        d: usize,
+    ) -> Self {
+        if nd.inner != NONE {
+            ChildSum::Internal(&slab[2 * d..3 * d])
+        } else {
+            let off = pts[0].0 as usize * d;
+            let pt = &points[off..off + d];
+            if nd.num_points == 1 {
+                ChildSum::Leaf1(pt)
+            } else {
+                ChildSum::LeafN(pt, nd.num_points as f64)
             }
         }
-        t.mean = mean;
-        t
     }
 
     #[inline(always)]
-    fn pt(&self, idx: i32) -> &[f64] {
-        let o = idx as usize * self.d;
+    fn cost(&self, opt_cost: f64, np: f64, center: &[f64]) -> f64 {
+        let d = center.len();
+        match *self {
+            ChildSum::Internal(s) => {
+                let mut ds = 0.0f64;
+                for j in 0..d {
+                    let x = (s[j] / np) - center[j];
+                    ds += x * x;
+                }
+                opt_cost + np * ds
+            }
+            ChildSum::Leaf1(pt) => dist_sq(pt, center),
+            ChildSum::LeafN(pt, cnp) => {
+                let mut ds = 0.0f64;
+                for j in 0..d {
+                    let x = ((pt[j] * cnp) / cnp) - center[j];
+                    ds += x * x;
+                }
+                cnp * ds
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sub(
+    points: &[f64],
+    d: usize,
+    first_index: i32,
+    node_base: u32,
+    inner_base: u32,
+    pts: &mut [(u32, u32)],
+    nodes: &mut [KmNode],
+    slab: &mut [f64],
+    b1: &mut [f64],
+    b2: &mut [f64],
+) {
+    let sub_m = pts.len();
+    if sub_m == 1 {
+        nodes[0] = KmNode {
+            lower: NONE,
+            upper: NONE,
+            inner: NONE,
+            first: first_index,
+            num_points: 1,
+            kmpp_idx: 0,
+            opt_cost: 0.0,
+        };
+        return;
+    }
+    let first_pt = pts[0].0 as usize;
+    let p0 = &points[first_pt * d..first_pt * d + d];
+    b1.copy_from_slice(p0);
+    b2.copy_from_slice(p0);
+    for &(orig, _) in &pts[1..] {
+        let off = orig as usize * d;
+        let c = &points[off..off + d];
+        for ((lo, hi), &v) in b1.iter_mut().zip(b2.iter_mut()).zip(c) {
+            *lo = lo.min(v);
+            *hi = hi.max(v);
+        }
+    }
+    let mut max_radius = -1.0f64;
+    let mut split_d: usize = 0;
+    let (my_slot, rest_slab) = slab.split_at_mut(3 * d);
+    let (med, rest_m) = my_slot.split_at_mut(d);
+    let (rad, my_sum) = rest_m.split_at_mut(d);
+    for j in 0..d {
+        med[j] = (b1[j] + b2[j]) / 2.0;
+        rad[j] = (b2[j] - b1[j]) / 2.0;
+        if rad[j] > max_radius {
+            max_radius = rad[j];
+            split_d = j;
+        }
+    }
+    if max_radius == 0.0 {
+        nodes[0] = KmNode {
+            lower: NONE,
+            upper: NONE,
+            inner: NONE,
+            first: first_index,
+            num_points: sub_m as i32,
+            kmpp_idx: 0,
+            opt_cost: 0.0,
+        };
+        return;
+    }
+    let split_pos = med[split_d];
+    let (mut i1, mut i2, mut size1) = (0isize, sub_m as isize - 1, 0usize);
+    while i1 <= i2 {
+        let mut g1 = points[pts[i1 as usize].0 as usize * d + split_d] < split_pos;
+        let mut g2 = points[pts[i2 as usize].0 as usize * d + split_d] >= split_pos;
+        if !g1 && !g2 {
+            pts.swap(i1 as usize, i2 as usize);
+            g1 = true;
+            g2 = true;
+        }
+        if g1 {
+            i1 += 1;
+            size1 += 1;
+        }
+        if g2 {
+            i2 -= 1;
+        }
+    }
+    assert!(size1 >= 1 && size1 < sub_m);
+    let (left_pts, right_pts) = pts.split_at_mut(size1);
+    let (my_node_slice, rest_nodes) = nodes.split_at_mut(1);
+    let (left_nodes, right_nodes) = rest_nodes.split_at_mut(2 * size1 - 1);
+    let (left_slab, right_slab) = rest_slab.split_at_mut(3 * (size1 - 1) * d);
+    let lo_base = node_base + 1;
+    let up_base = lo_base + (2 * size1 - 1) as u32;
+    let lo_inner = inner_base + 1;
+    let up_inner = lo_inner + (size1 - 1) as u32;
+
+    if sub_m >= 512 {
+        let mut b1_r = vec![0.0f64; d];
+        let mut b2_r = vec![0.0f64; d];
+        rayon::join(
+            || {
+                build_sub(
+                    points,
+                    d,
+                    first_index,
+                    lo_base,
+                    lo_inner,
+                    left_pts,
+                    left_nodes,
+                    left_slab,
+                    b1,
+                    b2,
+                );
+            },
+            || {
+                build_sub(
+                    points,
+                    d,
+                    first_index + size1 as i32,
+                    up_base,
+                    up_inner,
+                    right_pts,
+                    right_nodes,
+                    right_slab,
+                    &mut b1_r,
+                    &mut b2_r,
+                );
+            },
+        );
+    } else {
+        build_sub(
+            points,
+            d,
+            first_index,
+            lo_base,
+            lo_inner,
+            left_pts,
+            left_nodes,
+            left_slab,
+            b1,
+            b2,
+        );
+        build_sub(
+            points,
+            d,
+            first_index + size1 as i32,
+            up_base,
+            up_inner,
+            right_pts,
+            right_nodes,
+            right_slab,
+            b1,
+            b2,
+        );
+    }
+
+    let lo_nd = &left_nodes[0];
+    let up_nd = &right_nodes[0];
+    let lo_cs = ChildSum::from_child(lo_nd, left_pts, left_slab, points, d);
+    let up_cs = ChildSum::from_child(up_nd, right_pts, right_slab, points, d);
+    let np = sub_m as f64;
+    let inv = 1.0f64 / np;
+    let center = &mut b1[..d];
+    match lo_cs {
+        ChildSum::Internal(s) | ChildSum::Leaf1(s) => my_sum.copy_from_slice(s),
+        ChildSum::LeafN(pt, cnp) => {
+            for j in 0..d {
+                my_sum[j] = pt[j] * cnp;
+            }
+        }
+    }
+    match up_cs {
+        ChildSum::Internal(s) | ChildSum::Leaf1(s) => {
+            for j in 0..d {
+                let s = my_sum[j] + s[j];
+                my_sum[j] = s;
+                center[j] = s * inv;
+            }
+        }
+        ChildSum::LeafN(pt, cnp) => {
+            for j in 0..d {
+                let s = my_sum[j] + pt[j] * cnp;
+                my_sum[j] = s;
+                center[j] = s * inv;
+            }
+        }
+    }
+    let c = lo_cs.cost(lo_nd.opt_cost, lo_nd.num_points as f64, center)
+        + up_cs.cost(up_nd.opt_cost, up_nd.num_points as f64, center);
+    my_node_slice[0] = KmNode {
+        lower: lo_base,
+        upper: up_base,
+        inner: inner_base,
+        first: first_index,
+        num_points: sub_m as i32,
+        kmpp_idx: 0,
+        opt_cost: c,
+    };
+}
+
+impl<'a> KmTree<'a> {
+    pub fn new(
+        members: &[usize],
+        d: usize,
+        points: &'a [f64],
+        nodes: &'a mut [KmNode],
+        slab: &'a mut [f64],
+    ) -> KmTree<'a> {
+        let n = members.len();
+        assert!(n >= 1);
+        assert!(nodes.len() >= 2 * n - 1);
+        assert!(slab.len() >= 3 * (n - 1) * d);
+        let mut point_indices: Vec<(u32, u32)> = members
+            .iter()
+            .enumerate()
+            .map(|(k, &o)| (o as u32, k as u32))
+            .collect();
+        let mut b1 = vec![0.0f64; d];
+        let mut b2 = vec![0.0f64; d];
+        build_sub(
+            points,
+            d,
+            0,
+            0,
+            0,
+            &mut point_indices,
+            &mut nodes[..2 * n - 1],
+            &mut slab[..3 * (n - 1) * d],
+            &mut b1,
+            &mut b2,
+        );
+        KmTree {
+            n,
+            d,
+            points,
+            nodes,
+            slab,
+            point_indices,
+        }
+    }
+
+    #[inline(always)]
+    fn pt(&self, orig: u32) -> &[f64] {
+        let o = orig as usize * self.d;
         &self.points[o..o + self.d]
     }
 
     #[inline(always)]
-    fn row(v: &[f64], node: usize, d: usize) -> &[f64] {
-        &v[node * d..node * d + d]
+    fn leaf_pt(&self, first: i32) -> &[f64] {
+        self.pt(self.point_indices[first as usize].0)
     }
 
-    /// GetNodeCost with the node mean precomputed (same quotient bits as sum[i]/np).
     #[inline(always)]
-    fn node_cost(&self, node: usize, center: &[f64]) -> f64 {
-        let np = self.num_points[node] as f64;
-        self.opt_cost[node] + np * dist_sq(Self::row(&self.mean, node, self.d), center)
+    fn inner_med_rad(&self, inner: usize) -> (&[f64], &[f64]) {
+        let d = self.d;
+        let base = inner * 3 * d;
+        (&self.slab[base..base + d], &self.slab[base + d..base + 2 * d])
     }
 
-    /// GetNodeCost during construction (mean not yet available).
-    fn node_cost_build(&self, node: usize, center: &[f64]) -> f64 {
+    #[inline(always)]
+    fn inner_sum(&self, inner: usize) -> &[f64] {
         let d = self.d;
-        let np = self.num_points[node] as f64;
-        let s = Self::row(&self.sum, node, d);
+        let base = inner * 3 * d + 2 * d;
+        &self.slab[base..base + d]
+    }
+
+    #[inline(always)]
+    fn leaf_cost_multi(&self, pt: &[f64], np: f64, center: &[f64]) -> f64 {
+        let d = self.d;
+        let mut ds = 0.0f64;
+        for i in 0..d {
+            let x = ((pt[i] * np) / np) - center[i];
+            ds += x * x;
+        }
+        np * ds
+    }
+
+    #[inline(always)]
+    fn node_cost_inner(&self, node: usize, center: &[f64]) -> f64 {
+        let d = self.d;
+        let nd = &self.nodes[node];
+        let np = nd.num_points as f64;
+        let s = self.inner_sum(nd.inner as usize);
         let mut ds = 0.0f64;
         for i in 0..d {
             let x = (s[i] / np) - center[i];
             ds += x * x;
         }
-        self.opt_cost[node] + np * ds
+        nd.opt_cost + np * ds
     }
 
-    fn push_node(&mut self, first_index: i32, last_index: i32) -> usize {
-        let d = self.d;
-        let id = self.num_points.len();
-        self.num_points.push(last_index - first_index + 1);
-        self.first.push(first_index);
-        self.lower.push(NONE);
-        self.upper.push(NONE);
-        self.opt_cost.push(0.0);
-        self.kmpp_idx.push(0);
-        self.median.resize((id + 1) * d, 0.0);
-        self.radius.resize((id + 1) * d, 0.0);
-        self.sum.resize((id + 1) * d, 0.0);
-        id
-    }
-
-    fn build_nodes(
-        &mut self,
-        first_index: i32,
-        last_index: i32,
-        b1: &mut [f64],
-        b2: &mut [f64],
-    ) -> u32 {
-        let d = self.d;
-        let id = self.push_node(first_index, last_index);
-        let first_pt = self.point_indices[first_index as usize];
-        b1.copy_from_slice(self.pt(first_pt));
-        b2.copy_from_slice(self.pt(first_pt));
-        for i in (first_index + 1)..=last_index {
-            let p = self.point_indices[i as usize] as usize * d;
-            let c = &self.points[p..p + d];
-            // coordinates are finite distances, so min/max equal the reference's compares
-            for ((lo, hi), &v) in b1.iter_mut().zip(b2.iter_mut()).zip(c) {
-                *lo = lo.min(v);
-                *hi = hi.max(v);
+    #[inline(always)]
+    fn node_cost(&self, node: usize, center: &[f64]) -> f64 {
+        let nd = &self.nodes[node];
+        if nd.inner != NONE {
+            self.node_cost_inner(node, center)
+        } else {
+            let pt = self.leaf_pt(nd.first);
+            if nd.num_points == 1 {
+                dist_sq(pt, center)
+            } else {
+                self.leaf_cost_multi(pt, nd.num_points as f64, center)
             }
         }
-        let mut max_radius = -1.0f64;
-        let mut split_d: usize = 0;
-        {
-            let med = &mut self.median[id * d..id * d + d];
-            let rad = &mut self.radius[id * d..id * d + d];
-            for j in 0..d {
-                med[j] = (b1[j] + b2[j]) / 2.0;
-                rad[j] = (b2[j] - b1[j]) / 2.0;
-                if rad[j] > max_radius {
-                    max_radius = rad[j];
-                    split_d = j;
-                }
-            }
-        }
-        if max_radius == 0.0 {
-            let o = first_pt as usize * d;
-            let mult = last_index != first_index;
-            let s = (last_index - first_index + 1) as f64;
-            for j in 0..d {
-                let v = self.points[o + j];
-                self.sum[id * d + j] = if mult { v * s } else { v };
-            }
-            self.opt_cost[id] = 0.0;
-            return id as u32;
-        }
-        let split_pos = self.median[id * d + split_d];
-        let (mut i1, mut i2, mut size1) = (first_index, last_index, 0i32);
-        while i1 <= i2 {
-            let mut g1 =
-                self.points[self.point_indices[i1 as usize] as usize * d + split_d] < split_pos;
-            let mut g2 =
-                self.points[self.point_indices[i2 as usize] as usize * d + split_d] >= split_pos;
-            if !g1 && !g2 {
-                self.point_indices.swap(i1 as usize, i2 as usize);
-                g1 = true;
-                g2 = true;
-            }
-            if g1 {
-                i1 += 1;
-                size1 += 1;
-            }
-            if g2 {
-                i2 -= 1;
-            }
-        }
-        assert!(size1 >= 1 && size1 <= last_index - first_index);
-        let lo = self.build_nodes(first_index, first_index + size1 - 1, b1, b2) as usize;
-        let up = self.build_nodes(first_index + size1, last_index, b1, b2) as usize;
-        let np = self.num_points[id] as f64;
-        let inv = 1.0f64 / np;
-        let mut center = vec![0.0f64; d];
-        for j in 0..d {
-            let s = self.sum[lo * d + j] + self.sum[up * d + j];
-            self.sum[id * d + j] = s;
-            center[j] = s * inv;
-        }
-        self.lower[id] = lo as u32;
-        self.upper[id] = up as u32;
-        let c = self.node_cost_build(lo, &center) + self.node_cost_build(up, &center);
-        self.opt_cost[id] = c;
-        id as u32
     }
 
     #[inline(always)]
@@ -307,32 +512,46 @@ impl<'a> KmTree<'a> {
             return false;
         }
         let d = self.d;
-        let med = Self::row(&self.median, node, d);
-        let rad = Self::row(&self.radius, node, d);
+        let nd = &self.nodes[node];
         let b = &centers[best * d..best * d + d];
         let t = &centers[test * d..test * d + d];
         let (mut lhs, mut rhs) = (0.0f64, 0.0f64);
-        for i in 0..d {
-            let comp = t[i] - b[i];
-            lhs += comp * comp;
-            if comp > 0.0 {
-                rhs += (med[i] + rad[i] - b[i]) * comp;
-            } else {
-                rhs += (med[i] - rad[i] - b[i]) * comp;
+        if nd.inner != NONE {
+            let (med, rad) = self.inner_med_rad(nd.inner as usize);
+            for i in 0..d {
+                let comp = t[i] - b[i];
+                lhs += comp * comp;
+                if comp > 0.0 {
+                    rhs += (med[i] + rad[i] - b[i]) * comp;
+                } else {
+                    rhs += (med[i] - rad[i] - b[i]) * comp;
+                }
+            }
+        } else {
+            let pt = self.leaf_pt(nd.first);
+            for i in 0..d {
+                let comp = t[i] - b[i];
+                lhs += comp * comp;
+                rhs += (pt[i] - b[i]) * comp;
             }
         }
         lhs >= 2.0 * rhs
     }
 
-    pub fn do_kmeans_step(
+    fn do_kmeans_step_with(
         &self,
         k: usize,
         centers: &mut [f64],
         assignment: Option<&mut [i32]>,
+        sc: &mut StepScratch,
     ) -> f64 {
         assert!(k <= MAXK);
         let d = self.d;
-        let mut sums = vec![0.0f64; k * d];
+        if sc.sums.len() < k * d {
+            sc.sums.resize(k * d, 0.0);
+        }
+        let sums = &mut sc.sums[..k * d];
+        sums.fill(0.0);
         let mut counts = [0i32; MAXK];
         let mut cand = [0usize; MAXK];
         let mut nc = 0;
@@ -345,34 +564,64 @@ impl<'a> KmTree<'a> {
                 nc += 1;
             }
         }
-        // Traversal decisions only read the centres: collect the (node, closest) leaves, then
-        // accumulate them in DFS order (the reference's summation order).
-        let mut leaves = Vec::with_capacity(64);
+        sc.leaves.clear();
         let result = if nc == 2 {
             let (i0, i1) = (cand[0], cand[1]);
-            let st = Step2::new(
-                &centers[i0 * d..i0 * d + d],
-                &centers[i1 * d..i1 * d + d],
-                [i0, i1],
-            );
-            let ev = self.eval2_pair(0, 0, &st).0;
-            self.step2(0, ev, &st, &mut leaves)
+            let c0 = &centers[i0 * d..i0 * d + d];
+            let c1 = &centers[i1 * d..i1 * d + d];
+            let root_in = self.nodes[0].inner;
+            if root_in == NONE {
+                let st = Step2 {
+                    c0,
+                    c1,
+                    dim_data: &[],
+                    lhs: 0.0,
+                    idx: [i0, i1],
+                };
+                self.step2_leaf(0, &st, &mut sc.leaves)
+            } else {
+                let lhs = fill_step2(c0, c1, &mut sc.dim_data);
+                let st = Step2 {
+                    c0,
+                    c1,
+                    dim_data: &sc.dim_data,
+                    lhs,
+                    idx: [i0, i1],
+                };
+                let ev = self.eval2_single(root_in as usize, &st);
+                self.step2(0, ev, &st, &mut sc.leaves)
+            }
         } else {
-            self.step_at_node(0, &cand[..nc], centers, &mut leaves)
+            self.step_at_node(0, &cand[..nc], centers, &mut sc.leaves)
         };
         let mut asg = assignment;
-        for &(node, closest) in &leaves {
+        for &(node, closest) in &sc.leaves {
             let (node, closest) = (node as usize, closest as usize);
-            let s = Self::row(&self.sum, node, d);
+            let nd = &self.nodes[node];
             let dst = &mut sums[closest * d..closest * d + d];
-            for j in 0..d {
-                dst[j] += s[j];
+            if nd.inner != NONE {
+                let s = self.inner_sum(nd.inner as usize);
+                for j in 0..d {
+                    dst[j] += s[j];
+                }
+            } else if nd.num_points == 1 {
+                let pt = self.leaf_pt(nd.first);
+                for j in 0..d {
+                    dst[j] += pt[j];
+                }
+            } else {
+                let pt = self.leaf_pt(nd.first);
+                let np = nd.num_points as f64;
+                for j in 0..d {
+                    dst[j] += pt[j] * np;
+                }
             }
-            counts[closest] += self.num_points[node];
+            counts[closest] += nd.num_points;
             if let Some(a) = asg.as_deref_mut() {
-                let f = self.first[node];
-                for i in f..f + self.num_points[node] {
-                    a[self.point_indices[i as usize] as usize] = closest as i32;
+                let f = nd.first as usize;
+                let e = f + nd.num_points as usize;
+                for &(_, local) in &self.point_indices[f..e] {
+                    a[local as usize] = closest as i32;
                 }
             }
         }
@@ -391,23 +640,48 @@ impl<'a> KmTree<'a> {
         result
     }
 
-    /// k = 2 node tests of two nodes in one pass (see Step2). Every lane is an independent
-    /// in-order reduction with separately rounded products, identical to the scalar loops.
     #[inline(always)]
-    fn eval2_pair(&self, n1: usize, n2: usize, st: &Step2) -> ([f64; 4], [f64; 4]) {
+    fn eval2_single(&self, in1: usize, st: &Step2) -> [f64; 4] {
+        let (m1, r1) = self.inner_med_rad(in1);
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::level() != crate::simd::Level::Scalar {
+            return unsafe { eval2_single_avx2(m1, r1, st) };
+        }
         let d = self.d;
-        let (m1, r1) = (
-            Self::row(&self.median, n1, d),
-            Self::row(&self.radius, n1, d),
-        );
-        let (m2, r2) = (
-            Self::row(&self.median, n2, d),
-            Self::row(&self.radius, n2, d),
-        );
+        let mut e = [0.0f64; 4];
+        for j in 0..d {
+            let (a, b) = (st.c0[j], st.c1[j]);
+            let (m, r) = (m1[j], r1[j]);
+            let x0 = m - a;
+            let x1 = m - b;
+            e[0] += x0 * x0;
+            e[1] += x1 * x1;
+            let ca = b - a;
+            e[2] += if ca > 0.0 {
+                (m + r - a) * ca
+            } else {
+                (m - r - a) * ca
+            };
+            let cb = a - b;
+            e[3] += if cb > 0.0 {
+                (m + r - b) * cb
+            } else {
+                (m - r - b) * cb
+            };
+        }
+        e
+    }
+
+    /// k = 2 node tests of two internal nodes in one pass (see Step2).
+    #[inline(always)]
+    fn eval2_pair(&self, in1: usize, in2: usize, st: &Step2) -> ([f64; 4], [f64; 4]) {
+        let (m1, r1) = self.inner_med_rad(in1);
+        let (m2, r2) = self.inner_med_rad(in2);
         #[cfg(target_arch = "x86_64")]
         if crate::simd::level() != crate::simd::Level::Scalar {
             return unsafe { eval2_pair_avx2(m1, r1, m2, r2, st) };
         }
+        let d = self.d;
         let mut e = [0.0f64; 4];
         let mut f = [0.0f64; 4];
         #[inline(always)]
@@ -437,18 +711,101 @@ impl<'a> KmTree<'a> {
         (e, f)
     }
 
-    /// StepAtNode specialised to two live centres (bisecting k-means); `ev` = eval2 of `node`.
+    #[inline(always)]
+    fn step2_leaf(&self, node: usize, st: &Step2, leaves: &mut Vec<(u32, u32)>) -> f64 {
+        let nd = &self.nodes[node];
+        let pt = self.leaf_pt(nd.first);
+        let (d0, d1) = dist_sq2(pt, st.c0, st.c1);
+        let one = d1 < d0;
+        let ci = if one { st.idx[1] } else { st.idx[0] };
+        leaves.push((node as u32, ci as u32));
+        if nd.num_points == 1 {
+            if one {
+                d1
+            } else {
+                d0
+            }
+        } else {
+            self.leaf_cost_multi(pt, nd.num_points as f64, if one { st.c1 } else { st.c0 })
+        }
+    }
+
+    #[inline(always)]
+    fn step2_two_leaves(
+        &self,
+        lo: usize,
+        up: usize,
+        st: &Step2,
+        leaves: &mut Vec<(u32, u32)>,
+    ) -> f64 {
+        let nd_l = &self.nodes[lo];
+        let nd_u = &self.nodes[up];
+        let pt_l = self.leaf_pt(nd_l.first);
+        let pt_u = self.leaf_pt(nd_u.first);
+        let ((dl0, dl1), (du0, du1)) = dist_sq2_pair(pt_l, pt_u, st.c0, st.c1);
+        let one_l = dl1 < dl0;
+        let one_u = du1 < du0;
+        leaves.push((lo as u32, st.idx[one_l as usize] as u32));
+        leaves.push((up as u32, st.idx[one_u as usize] as u32));
+        let a = if nd_l.num_points == 1 {
+            if one_l {
+                dl1
+            } else {
+                dl0
+            }
+        } else {
+            self.leaf_cost_multi(
+                pt_l,
+                nd_l.num_points as f64,
+                if one_l { st.c1 } else { st.c0 },
+            )
+        };
+        let b = if nd_u.num_points == 1 {
+            if one_u {
+                du1
+            } else {
+                du0
+            }
+        } else {
+            self.leaf_cost_multi(
+                pt_u,
+                nd_u.num_points as f64,
+                if one_u { st.c1 } else { st.c0 },
+            )
+        };
+        a + b
+    }
+
+    /// StepAtNode specialised to two live centres on an internal node; `ev` = eval2 of `node`.
     fn step2(&self, node: usize, ev: [f64; 4], st: &Step2, leaves: &mut Vec<(u32, u32)>) -> f64 {
         let one = ev[1] < ev[0];
-        if self.lower[node] != NONE {
-            let rhs = if one { ev[3] } else { ev[2] };
-            if !(st.lhs >= 2.0 * rhs) {
-                let (lo, up) = (self.lower[node] as usize, self.upper[node] as usize);
-                let (el, eu) = self.eval2_pair(lo, up, st);
-                let a = self.step2(lo, el, st, leaves);
-                let b = self.step2(up, eu, st, leaves);
-                return a + b;
-            }
+        let rhs = if one { ev[3] } else { ev[2] };
+        if !(st.lhs >= 2.0 * rhs) {
+            let nd = &self.nodes[node];
+            let (lo, up) = (nd.lower as usize, nd.upper as usize);
+            let lo_in = self.nodes[lo].inner;
+            let up_in = self.nodes[up].inner;
+            return match (lo_in != NONE, up_in != NONE) {
+                (true, true) => {
+                    let (el, eu) = self.eval2_pair(lo_in as usize, up_in as usize, st);
+                    let a = self.step2(lo, el, st, leaves);
+                    let b = self.step2(up, eu, st, leaves);
+                    a + b
+                }
+                (false, true) => {
+                    let a = self.step2_leaf(lo, st, leaves);
+                    let eu = self.eval2_single(up_in as usize, st);
+                    let b = self.step2(up, eu, st, leaves);
+                    a + b
+                }
+                (true, false) => {
+                    let el = self.eval2_single(lo_in as usize, st);
+                    let a = self.step2(lo, el, st, leaves);
+                    let b = self.step2_leaf(up, st, leaves);
+                    a + b
+                }
+                (false, false) => self.step2_two_leaves(lo, up, st, leaves),
+            };
         }
         let (ci, c) = if one {
             (st.idx[1], st.c1)
@@ -456,7 +813,7 @@ impl<'a> KmTree<'a> {
             (st.idx[0], st.c0)
         };
         leaves.push((node as u32, ci as u32));
-        self.node_cost(node, c)
+        self.node_cost_inner(node, c)
     }
 
     fn step_at_node(
@@ -467,7 +824,12 @@ impl<'a> KmTree<'a> {
         leaves: &mut Vec<(u32, u32)>,
     ) -> f64 {
         let d = self.d;
-        let med = Self::row(&self.median, node, d);
+        let nd = &self.nodes[node];
+        let med = if nd.inner != NONE {
+            self.inner_med_rad(nd.inner as usize).0
+        } else {
+            self.leaf_pt(nd.first)
+        };
         let c0 = cand[0];
         let mut min_d;
         let mut closest = c0;
@@ -491,7 +853,7 @@ impl<'a> KmTree<'a> {
                 closest = c;
             }
         }
-        if self.lower[node] != NONE {
+        if nd.lower != NONE {
             let mut newc = [0usize; MAXK];
             let mut nn = 0;
             for &c in cand {
@@ -501,7 +863,7 @@ impl<'a> KmTree<'a> {
                 }
             }
             if nn > 1 {
-                let (lo, up) = (self.lower[node] as usize, self.upper[node] as usize);
+                let (lo, up) = (nd.lower as usize, nd.upper as usize);
                 let newc = &newc[..nn];
                 let a = self.step_at_node(lo, newc, centers, leaves);
                 let b = self.step_at_node(up, newc, centers, leaves);
@@ -513,8 +875,8 @@ impl<'a> KmTree<'a> {
     }
 
     fn set_cluster_index(&mut self, node: usize, v: i32) {
-        self.kmpp_idx[node] = v;
-        let (lo, up) = (self.lower[node], self.upper[node]);
+        self.nodes[node].kmpp_idx = v;
+        let (lo, up) = (self.nodes[node].lower, self.nodes[node].upper);
         if lo != NONE {
             self.set_cluster_index(lo as usize, v);
             self.set_cluster_index(up as usize, v);
@@ -526,13 +888,13 @@ impl<'a> KmTree<'a> {
         let fill = |chunk: &mut [f64], off: usize| {
             let mut i = 0;
             while i + 4 <= chunk.len() {
-                let g = |k: usize| self.pt(self.point_indices[off + i + k]);
+                let g = |k: usize| self.pt(self.point_indices[off + i + k].0);
                 let r = dist_sq4([g(0), g(1), g(2), g(3)], c);
                 chunk[i..i + 4].copy_from_slice(&r);
                 i += 4;
             }
             while i < chunk.len() {
-                chunk[i] = dist_sq(self.pt(self.point_indices[off + i]), c);
+                chunk[i] = dist_sq(self.pt(self.point_indices[off + i].0), c);
                 i += 1;
             }
         };
@@ -546,17 +908,23 @@ impl<'a> KmTree<'a> {
         }
     }
 
-    pub fn seed_kmeans_pp(&mut self, rng: &mut GlibcRand, k: usize, centers: &mut [f64]) -> f64 {
+    pub fn seed_kmeans_pp(
+        &mut self,
+        rng: &mut GlibcRand,
+        k: usize,
+        centers: &mut [f64],
+        dist: &mut [f64],
+    ) -> f64 {
         let d = self.d;
         let n = self.n;
-        let mut dist = vec![0.0f64; n];
+        let dist = &mut dist[..n];
         self.set_cluster_index(0, 0);
         let mut i = get_random(rng, n as i32) as usize;
-        let p = self.point_indices[i];
+        let p = self.point_indices[i].0;
         centers[0..d].copy_from_slice(self.pt(p));
-        self.fill_dist(&mut dist, 0, &centers[0..d]);
+        self.fill_dist(dist, 0, &centers[0..d]);
         let mut total_cost = 0.0f64;
-        for &v in &dist {
+        for &v in dist.iter() {
             total_cost += v;
         }
         for new_cluster in 1..k {
@@ -575,9 +943,9 @@ impl<'a> KmTree<'a> {
                     break;
                 }
             }
-            let p = self.point_indices[i] as usize * d;
-            centers[new_cluster * d..new_cluster * d + d].copy_from_slice(&self.points[p..p + d]);
-            total_cost = self.kmpp_update(0, new_cluster, centers, &mut dist);
+            let p = self.point_indices[i].0;
+            centers[new_cluster * d..new_cluster * d + d].copy_from_slice(self.pt(p));
+            total_cost = self.kmpp_update(0, new_cluster, centers, dist);
         }
         total_cost
     }
@@ -590,7 +958,7 @@ impl<'a> KmTree<'a> {
         dist: &mut [f64],
     ) -> f64 {
         let d = self.d;
-        let ci = self.kmpp_idx[node];
+        let ci = self.nodes[node].kmpp_idx;
         if ci >= 0 {
             let ci = ci as usize;
             if self.should_be_pruned(node, centers, ci, new_cluster) {
@@ -598,23 +966,53 @@ impl<'a> KmTree<'a> {
             }
             if self.should_be_pruned(node, centers, new_cluster, ci) {
                 self.set_cluster_index(node, new_cluster as i32);
-                let (f, np) = (self.first[node] as usize, self.num_points[node] as usize);
+                let (f, np) = (
+                    self.nodes[node].first as usize,
+                    self.nodes[node].num_points as usize,
+                );
                 let c = &centers[new_cluster * d..new_cluster * d + d];
                 self.fill_dist(&mut dist[f..f + np], f, c);
                 return self.node_cost(node, c);
             }
-            if self.lower[node] == NONE {
+            if self.nodes[node].lower == NONE {
                 return self.node_cost(node, &centers[ci * d..ci * d + d]);
             }
         }
-        let (lo, up) = (self.lower[node] as usize, self.upper[node] as usize);
+        let (lo, up) = (
+            self.nodes[node].lower as usize,
+            self.nodes[node].upper as usize,
+        );
         let cost = self.kmpp_update(lo, new_cluster, centers, dist)
             + self.kmpp_update(up, new_cluster, centers, dist);
-        let i1 = self.kmpp_idx[lo];
-        let i2 = self.kmpp_idx[up];
-        self.kmpp_idx[node] = if i1 == i2 && i1 != -1 { i1 } else { -1 };
+        let i1 = self.nodes[lo].kmpp_idx;
+        let i2 = self.nodes[up].kmpp_idx;
+        self.nodes[node].kmpp_idx = if i1 == i2 && i1 != -1 { i1 } else { -1 };
         cost
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eval2_single_avx2(m1: &[f64], r1: &[f64], st: &Step2) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let d = st.dim_data.len();
+    let (m1, r1) = (&m1[..d], &r1[..d]);
+    let mut e = _mm256_setzero_pd();
+    for j in 0..d {
+        let ent = &st.dim_data[j];
+        let b = _mm256_loadu_pd(ent[0].as_ptr());
+        let s = _mm256_loadu_pd(ent[1].as_ptr());
+        let c = _mm256_loadu_pd(ent[2].as_ptr());
+        let u1 = _mm256_add_pd(
+            _mm256_set1_pd(m1[j]),
+            _mm256_mul_pd(s, _mm256_set1_pd(r1[j])),
+        );
+        let p1 = _mm256_sub_pd(u1, b);
+        e = _mm256_add_pd(e, _mm256_mul_pd(p1, _mm256_blend_pd::<0b1100>(p1, c)));
+    }
+    let mut oe = [0.0f64; 4];
+    _mm256_storeu_pd(oe.as_mut_ptr(), e);
+    oe
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -627,14 +1025,15 @@ unsafe fn eval2_pair_avx2(
     st: &Step2,
 ) -> ([f64; 4], [f64; 4]) {
     use std::arch::x86_64::*;
-    let d = st.best.len();
+    let d = st.dim_data.len();
     let (m1, r1, m2, r2) = (&m1[..d], &r1[..d], &m2[..d], &r2[..d]);
     let mut e = _mm256_setzero_pd();
     let mut f = _mm256_setzero_pd();
     for j in 0..d {
-        let b = _mm256_loadu_pd(st.best[j].as_ptr());
-        let s = _mm256_loadu_pd(st.sgn[j].as_ptr());
-        let c = _mm256_loadu_pd(st.comp[j].as_ptr());
+        let ent = &st.dim_data[j];
+        let b = _mm256_loadu_pd(ent[0].as_ptr());
+        let s = _mm256_loadu_pd(ent[1].as_ptr());
+        let c = _mm256_loadu_pd(ent[2].as_ptr());
         let u1 = _mm256_add_pd(
             _mm256_set1_pd(m1[j]),
             _mm256_mul_pd(s, _mm256_set1_pd(r1[j])),
@@ -654,7 +1053,73 @@ unsafe fn eval2_pair_avx2(
     (oe, of)
 }
 
-/// RunKMeansPlusPlus: returns min cost; fills centers (k*d) and assignment (n).
+/// RunKMeansPlusPlus over indexed points `points[members[i]*d..]` using caller-owned `nodes`
+/// (`>= 2*m - 1`) and `slab` (`>= 3*(m - 1)*d`) slices.
+#[allow(clippy::too_many_arguments)]
+pub fn run_kmeans_pp_slab(
+    rng: &mut GlibcRand,
+    members: &[usize],
+    k: usize,
+    d: usize,
+    points: &[f64],
+    attempts: usize,
+    nodes: &mut [KmNode],
+    slab: &mut [f64],
+    ret_centers: &mut [f64],
+    ret_assignment: &mut [i32],
+) -> f64 {
+    let n = members.len();
+    let mut tree = KmTree::new(members, d, points, nodes, slab);
+    let mut dist = vec![0.0f64; n];
+    let seeds: Vec<Vec<f64>> = (0..attempts)
+        .map(|_| {
+            let mut c = vec![0.0f64; k * d];
+            tree.seed_kmeans_pp(rng, k, &mut c, &mut dist);
+            c
+        })
+        .collect();
+    drop(dist);
+    let tree = &tree;
+    let refine = |sc: &mut StepScratch, mut centers: Vec<f64>| -> (f64, Vec<f64>) {
+        let eps = 1e-8f64;
+        let mut old_cost = 0.0f64;
+        let mut iteration = 0;
+        loop {
+            let new_cost = tree.do_kmeans_step_with(k, &mut centers, None, sc);
+            let done = iteration > 0 && new_cost >= (1.0 - eps) * old_cost;
+            old_cost = new_cost;
+            iteration += 1;
+            if done {
+                break;
+            }
+        }
+        (old_cost, centers)
+    };
+    let mut sc_final = StepScratch::default();
+    let results: Vec<(f64, Vec<f64>)> = if n * d >= 4096 {
+        seeds
+            .into_par_iter()
+            .map_init(StepScratch::default, refine)
+            .collect()
+    } else {
+        seeds
+            .into_iter()
+            .map(|c| refine(&mut sc_final, c))
+            .collect()
+    };
+    let mut best = 0;
+    for (a, r) in results.iter().enumerate() {
+        if r.0 < results[best].0 {
+            best = a;
+        }
+    }
+    let (min_cost, mut centers) = results.into_iter().nth(best).unwrap();
+    tree.do_kmeans_step_with(k, &mut centers, Some(ret_assignment), &mut sc_final);
+    ret_centers[..k * d].copy_from_slice(&centers);
+    min_cost
+}
+
+/// RunKMeansPlusPlus on a contiguous `n * d` array.
 #[allow(clippy::too_many_arguments)]
 pub fn run_kmeans_pp(
     rng: &mut GlibcRand,
@@ -666,46 +1131,74 @@ pub fn run_kmeans_pp(
     ret_centers: &mut [f64],
     ret_assignment: &mut [i32],
 ) -> f64 {
-    let mut tree = KmTree::new(n, d, points);
-    // Seeding consumes the shared rand() stream and must stay sequential; the Lloyd refinement
-    // that follows is deterministic and read-only on the tree, so attempts run in parallel and the
-    // first attempt with the strictly lowest cost wins (identical to the sequential loop).
-    let seeds: Vec<Vec<f64>> = (0..attempts)
-        .map(|_| {
-            let mut c = vec![0.0f64; k * d];
-            tree.seed_kmeans_pp(rng, k, &mut c);
-            c
-        })
-        .collect();
-    let tree = &tree;
-    let refine = |mut centers: Vec<f64>| -> (f64, Vec<f64>) {
-        let eps = 1e-8f64;
-        let mut old_cost = 0.0f64;
-        let mut iteration = 0;
-        loop {
-            let new_cost = tree.do_kmeans_step(k, &mut centers, None);
-            let done = iteration > 0 && new_cost >= (1.0 - eps) * old_cost;
-            old_cost = new_cost;
-            iteration += 1;
-            if done {
-                break;
+    let members: Vec<usize> = (0..n).collect();
+    let mut nodes = vec![KmNode::default(); 2 * n - 1];
+    let mut slab = vec![0.0f64; 3 * n.saturating_sub(1) * d];
+    run_kmeans_pp_slab(
+        rng,
+        &members,
+        k,
+        d,
+        points,
+        attempts,
+        &mut nodes,
+        &mut slab,
+        ret_centers,
+        ret_assignment,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_indexed_matches_dense_with_duplicates() {
+        let d = 17;
+        let total = 180;
+        let mut pts = vec![0.0f64; total * d];
+        for i in 0..total {
+            // inject identical-point clusters so np > 1 leaves are exercised
+            let src = if i % 7 == 0 { i - (i % 14) } else { i };
+            for j in 0..d {
+                pts[i * d + j] = ((src * 13 + j * 31) % 97) as f64 / 97.0;
             }
         }
-        (old_cost, centers)
-    };
-    let results: Vec<(f64, Vec<f64>)> = if n * d >= 4096 {
-        seeds.into_par_iter().map(refine).collect()
-    } else {
-        seeds.into_iter().map(refine).collect()
-    };
-    let mut best = 0;
-    for (a, r) in results.iter().enumerate() {
-        if r.0 < results[best].0 {
-            best = a;
+        let members: Vec<usize> = (0..total).filter(|i| i % 3 != 1).collect();
+        let m = members.len();
+        let mut dense = vec![0.0f64; m * d];
+        for (k, &o) in members.iter().enumerate() {
+            dense[k * d..k * d + d].copy_from_slice(&pts[o * d..o * d + d]);
         }
+        let mut r1 = GlibcRand::new(1);
+        let mut r2 = GlibcRand::new(1);
+        let mut c1 = vec![0.0f64; 2 * d];
+        let mut c2 = vec![0.0f64; 2 * d];
+        let mut a1 = vec![0i32; m];
+        let mut a2 = vec![0i32; m];
+        let mut nodes = vec![KmNode::default(); 2 * m - 1];
+        let mut slab = vec![0.0f64; 3 * (m - 1) * d];
+        let cost1 = run_kmeans_pp_slab(
+            &mut r1, &members, 2, d, &pts, 10, &mut nodes, &mut slab, &mut c1, &mut a1,
+        );
+        let cost2 = run_kmeans_pp(&mut r2, m, 2, d, &dense, 10, &mut c2, &mut a2);
+        assert_eq!(cost1.to_bits(), cost2.to_bits());
+        assert_eq!(a1, a2);
+        for (x, y) in c1.iter().zip(&c2) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        assert_eq!(r1, r2);
     }
-    let (min_cost, mut centers) = results.into_iter().nth(best).unwrap();
-    tree.do_kmeans_step(k, &mut centers, Some(ret_assignment));
-    ret_centers[..k * d].copy_from_slice(&centers);
-    min_cost
+
+    #[test]
+    fn all_identical_points_root_leaf() {
+        let d = 8;
+        let n = 10;
+        let pts: Vec<f64> = (0..n).flat_map(|_| [0.1f64; 8]).collect();
+        let mut rng = GlibcRand::new(1);
+        let mut c = vec![0.0f64; 2 * d];
+        let mut a = vec![0i32; n];
+        let cost = run_kmeans_pp(&mut rng, n, 2, d, &pts, 3, &mut c, &mut a);
+        assert!(cost >= 0.0 && cost < 1e-28);
+    }
 }
