@@ -1014,7 +1014,6 @@ fn gpu_prim_vs_boruvka_vs_cpu_parity_and_boundaries() {
     // 3. Length boundaries: 2303 & 2304 succeed on Prim; 2305 fails closed under forced prim and falls back cleanly under auto
     for len in [2303usize, 2304] {
         clear_env();
-        std::env::set_var("FAMSA_CUDA_MST", "prim");
         let s0: Vec<u8> = (0..len).map(|p| alph[p % 20]).collect();
         let s1: Vec<u8> = (0..len).map(|p| alph[(p + 1) % 20]).collect();
         let s2: Vec<u8> = (0..(len - 5)).map(|p| alph[(p * 3) % 20]).collect();
@@ -1026,6 +1025,7 @@ fn gpu_prim_vs_boruvka_vs_cpu_parity_and_boundaries() {
             &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
             DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), None,
         ).unwrap();
+        std::env::set_var("FAMSA_CUDA_MST", "prim");
         let (t_prim, _, info) = build_guide_tree_checked(
             &lrefs, GuideTreeMethod::Sl, GuideTreeHeuristic::None,
             DistanceMeasure::Indel075DivLcs, &MedoidParams::default(), Some(&gpu),
