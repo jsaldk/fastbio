@@ -999,5 +999,18 @@ fn fx2tab_large_single_record_streams_exact_at_1t_and_4t() {
     assert_eq!(o1.stdout.len(), o4.stdout.len());
     assert_eq!(o1.stdout, o4.stdout, "4t streaming fx2tab must match 1t byte-for-byte on >16 MiB single record");
 
+    // Regression for Carbon P0: plain regular FASTA >= 1 MiB with no `\n>` before EOF MUST NOT
+    // spin forever in `compute_fasta_file_slices` at `stats -j 4`, and must match `stats -j 1`.
+    let mut s1 = Command::new(bin_path());
+    s1.args(["stats", "-j", "1", fa_path.to_str().unwrap()]);
+    let so1 = run_with_timeout(s1, Duration::from_secs(10));
+    assert!(so1.status.success(), "1t stats on >16 MiB single record failed: {}", String::from_utf8_lossy(&so1.stderr));
+
+    let mut s4 = Command::new(bin_path());
+    s4.args(["stats", "-j", "4", fa_path.to_str().unwrap()]);
+    let so4 = run_with_timeout(s4, Duration::from_secs(10));
+    assert!(so4.status.success(), "4t stats on >16 MiB single record failed/hung: {}", String::from_utf8_lossy(&so4.stderr));
+    assert_eq!(so1.stdout, so4.stdout, "4t stats must match 1t byte-for-byte on >16 MiB single record");
+
     let _ = fs::remove_dir_all(&dir);
 }

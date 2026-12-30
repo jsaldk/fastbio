@@ -370,7 +370,7 @@ fn snap_fasta_pread_ranges(
             if let Some(rel) = memmem::find(&probe[..n], b"\n>") {
                 break cursor + (rel as u64) + 1;
             }
-            if n < want {
+            if cursor + (n as u64) >= file_len || n < want {
                 break file_len;
             }
             cursor += (n - 1) as u64;
