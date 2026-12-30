@@ -92,11 +92,11 @@ pub fn open_mmap_chunks(
     if path == "-" {
         return Ok(None);
     }
-    let f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-    let meta = f.metadata().map_err(|e| format!("stat {}: {}", path, e))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("open {}: {}", path, e))?;
     if !meta.is_file() || meta.len() < 64 * 1024 {
         return Ok(None);
     }
+    let f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
     // SAFETY: read-only mapping of an immutable regular input file for the duration of the command.
     let map = match unsafe { MmapOptions::new().map(&f) } {
         Ok(m) => m,

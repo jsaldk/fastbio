@@ -1,5 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
-use crate::fastx::for_each_record_in_chunk;
+use crate::fastx::{for_each_record_in_chunk, Format};
+use crate::hot_kernel::{try_fast_fasta_fx2tab_chunk, try_fast_fasta_fx2tab_stream_threads};
 use crate::pipeline::run_parallel_files_with_header;
 use crate::seq_util::{avg_qual_from_slice, IdParser};
 use crate::simd::{count_g_c, to_lower_inplace};
@@ -73,7 +74,25 @@ fn write_f64_2dp(out: &mut Vec<u8>, v: f64, itoa_buf: &mut itoa::Buffer) {
     out.push(b'0' + (frac % 10));
 }
 
+fn is_simple_fasta_fx2tab(st: &Fx2TabState) -> bool {
+    !st.only_name
+        && !st.only_id
+        && !st.print_len
+        && !st.print_gc
+        && !st.print_gc_skew
+        && st.base_counts.is_empty()
+        && st.base_contents.is_empty()
+        && !st.print_alphabet
+        && !st.print_avg_qual
+        && !st.print_seq_hash
+}
+
 fn format_chunk(st: &Fx2TabState, chunk: &crate::fastx::RawChunk, out: &mut Vec<u8>) -> Result<(), String> {
+    if chunk.format == Format::Fasta && is_simple_fasta_fx2tab(st) {
+        if try_fast_fasta_fx2tab_chunk(chunk.data.as_slice(), st.no_qual, out)? {
+            return Ok(());
+        }
+    }
     let mut scratch = Vec::new();
     let mut lower_buf = Vec::new();
     let mut itoa_buf = itoa::Buffer::new();
@@ -278,6 +297,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     let files = parsed.input_files()?;
+    if header_bytes.is_none() && is_simple_fasta_fx2tab(&state) {
+        if try_fast_fasta_fx2tab_stream_threads(
+            &files,
+            &parsed.global.out_file,
+            state.no_qual,
+            parsed.global.threads,
+        )? {
+            return Ok(());
+        }
+    }
     run_parallel_files_with_header(
         &files,
         parsed.global.threads,

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 aho-corasick = "1.1"
+crc32fast = "1.5"
 crossbeam-channel = "0.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 itoa = "1.0"
@@ -30,3 +31,7 @@ codegen-units = 1
 panic = "abort"
 debug = false
 strip = true
+
+# Opt-in BloodRust release profile (defaults in [profile.release] stay unchanged).
+# Build with: cargo build --profile bloodrust
+# Passes cargo-bloodrust honesty gate (PIE + unwind tables + panic=unwind + C ABI).
