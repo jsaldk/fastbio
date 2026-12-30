@@ -20,10 +20,13 @@ pub struct Training {
     pub uses_sd: i32,
     pub rbs_wt: [f64; 28],
     pub ups_comp: [[f64; 4]; 32],
-    /// mot_wt[len-3][spacendx][motif] flattened as ((i*4)+j)*4096+k
+    /// mot_wt[len-3][spacendx][motif] flattened as ((i*4)+j)*4096+k.
+    /// May be left empty for built-in metagenomic bins (`meta_idx.is_some()`),
+    /// in which case `mot_weight()` and `to_bytes()` read directly from `META_BLOB`.
     pub mot_wt: Vec<f64>,
     pub no_mot: f64,
     pub gene_dc: Vec<f64>,
+    pub(crate) meta_idx: Option<u8>,
 }
 
 impl Default for Training {
@@ -40,6 +43,7 @@ impl Default for Training {
             mot_wt: vec![0.0; MOT_LEN],
             no_mot: 0.0,
             gene_dc: vec![0.0; 4096],
+            meta_idx: None,
         }
     }
 }
@@ -50,6 +54,19 @@ pub fn mot_idx(i: usize, j: usize, k: usize) -> usize {
 }
 
 impl Training {
+    /// Return motif weight at flattened index `idx`, falling back to `META_BLOB`
+    /// (or `-4.0`) when `mot_wt` is lazily omitted on built-in metagenomic bins.
+    #[inline]
+    pub fn mot_weight(&self, idx: usize) -> f64 {
+        if !self.mot_wt.is_empty() {
+            self.mot_wt[idx]
+        } else if let Some(m) = self.meta_idx {
+            (meta_i16(m as usize, 10 + 28 + 128 + idx) as f64) / 1000.0
+        } else {
+            -4.0
+        }
+    }
+
     /// Serialize exactly as `fwrite(tinf, sizeof(struct _training), 1, fh)` on x86-64.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(TRAINING_BYTES);
@@ -64,7 +81,11 @@ impl Training {
         b.extend_from_slice(&[0u8; 4]);
         for x in self.rbs_wt { f(&mut b, x); }
         for r in self.ups_comp { for x in r { f(&mut b, x); } }
-        for &x in &self.mot_wt { f(&mut b, x); }
+        if self.mot_wt.len() == MOT_LEN {
+            for &x in &self.mot_wt { f(&mut b, x); }
+        } else {
+            for i in 0..MOT_LEN { f(&mut b, self.mot_weight(i)); }
+        }
         f(&mut b, self.no_mot);
         for &x in &self.gene_dc { f(&mut b, x); }
         debug_assert_eq!(b.len(), TRAINING_BYTES);
@@ -134,32 +155,58 @@ pub fn write_training_file(path: &str, t: &Training) -> i32 {
 pub struct MetaBin {
     pub desc: String,
     pub tinf: Training,
+    /// Sparse non-(-4.0) motif weights for `uses_sd == 0` models (empty when
+    /// `uses_sd == 1` or when no motif is active). Avoids keeping 50 x 512 KiB
+    /// of dense `-4.0` tables resident in RAM on CPU runs.
+    pub mot_sparse: Vec<(u16, f64)>,
+}
+
+const META_PER: usize = 1 + 1 + 1 + 3 + 3 + 1 + 28 + 128 + MOT_LEN + 1 + 4096;
+
+#[inline(always)]
+fn meta_i16(m: usize, off: usize) -> i16 {
+    let p = (m * META_PER + off) * 2;
+    i16::from_le_bytes([META_BLOB[p], META_BLOB[p + 1]])
+}
+
+/// Materialize the dense 65536-entry `mot_wt` table for metagenomic model `m`
+/// directly from `META_BLOB` (used only when uploading tables to a CUDA GPU).
+pub fn meta_mot_wt_dense(m: usize, out: &mut Vec<f64>) {
+    let base = 10 + 28 + 128;
+    for i in 0..MOT_LEN {
+        out.push((meta_i16(m, base + i) as f64) / 1000.0);
+    }
 }
 
 fn load_meta() -> Vec<MetaBin> {
-    let vals: Vec<i16> = META_BLOB.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-    let per = 1 + 1 + 1 + 3 + 3 + 1 + 28 + 128 + MOT_LEN + 1 + 4096;
-    assert_eq!(vals.len(), per * NUM_META);
+    assert_eq!(META_BLOB.len(), META_PER * NUM_META * 2);
     let mut out = Vec::with_capacity(NUM_META);
-    for m in 0..NUM_META {
-        let v = &vals[m * per..(m + 1) * per];
+    for (m, &(name, dom, gcp)) in META_DESC.iter().enumerate().take(NUM_META) {
         let d = |x: i16| (x as f64) / 1000.0;
         let iv = |x: i16| (x as i32) / 1000;
-        let mut t = Training::default();
+        let mut t = Training { mot_wt: Vec::new(), meta_idx: Some(m as u8), ..Training::default() };
         let mut p = 0usize;
-        t.gc = d(v[p]); p += 1;
-        t.trans_table = iv(v[p]); p += 1;
-        t.st_wt = d(v[p]); p += 1;
-        for i in 0..3 { t.bias[i] = d(v[p]); p += 1; }
-        for i in 0..3 { t.type_wt[i] = d(v[p]); p += 1; }
-        t.uses_sd = iv(v[p]); p += 1;
-        for i in 0..28 { t.rbs_wt[i] = d(v[p]); p += 1; }
-        for i in 0..32 { for j in 0..4 { t.ups_comp[i][j] = d(v[p]); p += 1; } }
-        for i in 0..MOT_LEN { t.mot_wt[i] = d(v[p]); p += 1; }
-        t.no_mot = d(v[p]); p += 1;
-        for i in 0..4096 { t.gene_dc[i] = d(v[p]); p += 1; }
-        debug_assert_eq!(p, per);
-        let (name, dom, gcp) = META_DESC[m];
+        t.gc = d(meta_i16(m, p)); p += 1;
+        t.trans_table = iv(meta_i16(m, p)); p += 1;
+        t.st_wt = d(meta_i16(m, p)); p += 1;
+        for i in 0..3 { t.bias[i] = d(meta_i16(m, p)); p += 1; }
+        for i in 0..3 { t.type_wt[i] = d(meta_i16(m, p)); p += 1; }
+        t.uses_sd = iv(meta_i16(m, p)); p += 1;
+        for i in 0..28 { t.rbs_wt[i] = d(meta_i16(m, p)); p += 1; }
+        for i in 0..32 { for j in 0..4 { t.ups_comp[i][j] = d(meta_i16(m, p)); p += 1; } }
+        let mut mot_sparse = Vec::new();
+        if t.uses_sd == 0 {
+            for i in 0..MOT_LEN {
+                let raw = meta_i16(m, p + i);
+                if raw != -4000 {
+                    mot_sparse.push((i as u16, d(raw)));
+                }
+            }
+        }
+        p += MOT_LEN;
+        t.no_mot = d(meta_i16(m, p)); p += 1;
+        for i in 0..4096 { t.gene_dc[i] = d(meta_i16(m, p)); p += 1; }
+        debug_assert_eq!(p, META_PER);
         let desc = format!(
             "{}|{}|{}|{}|{}|{}",
             m,
@@ -169,7 +216,7 @@ fn load_meta() -> Vec<MetaBin> {
             t.trans_table,
             t.uses_sd
         );
-        out.push(MetaBin { desc, tinf: t });
+        out.push(MetaBin { desc, tinf: t, mot_sparse });
     }
     out
 }

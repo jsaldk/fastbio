@@ -350,3 +350,156 @@ fn upstream_parity() {
     let o = run(Path::new(BIN), "pf_stdin", &["-p", "meta", "-f", "sco", "-q"], Some(&d.meta), &[]);
     assert_eq!(o, u, "stdin differs");
 }
+
+#[test]
+fn batch_ramp_over_65_batches_never_wraps_or_drops_records() {
+    // Regression for Astra P1: doubling cap *= 2 wrapped to 0 after batch 59 on 64-bit release,
+    // silently dropping all remaining sequences. Force 75 batches via PF_BATCH_BASES=100.
+    let d = data();
+    let p = d.dir.join("many_batches.fna");
+    let mut fa = Vec::new();
+    // 75 tiny contigs with valid ORFs (>120bp each) -> 75 batches at PF_BATCH_BASES=100
+    let seq = "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTTTCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTGGCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGGCAGGTGGCCACCTAA";
+    for i in 0..75 {
+        use std::io::Write as _;
+        writeln!(fa, ">contig_{i}").unwrap();
+        writeln!(fa, "{seq}").unwrap();
+    }
+    std::fs::write(&p, &fa).unwrap();
+
+    let ref_o = run(Path::new(BIN), "mb_ref", &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&p), "-o", "@o", "-q"], None, &[]);
+    assert_eq!(ref_o.code, Some(0));
+    let ramped_o = run(
+        Path::new(BIN),
+        "mb_75batches",
+        &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&p), "-o", "@o", "-q"],
+        None,
+        &[("PF_BATCH_BASES", "100")],
+    );
+    assert_eq!(ramped_o.code, Some(0));
+    assert_eq!(ramped_o.files[0].1, ref_o.files[0].1, "batch ramp >59 batches dropped or altered records");
+}
+
+#[test]
+fn corrupt_gzip_after_valid_record_exits_fatal_5() {
+    // Regression for Astra P1: read error (e.g. corrupt/truncated gzip) after valid FASTA records
+    // must fail fatally with exit code 5 rather than returning exit 0 with a silent partial prefix.
+    use std::io::Write as _;
+    let d = data();
+    let raw = std::fs::read(&d.meta).unwrap();
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw).unwrap();
+    let mut gz = enc.finish().unwrap();
+    // Corrupt CRC32/trailer bytes after full valid records so earlier records parse before error.
+    let len = gz.len();
+    gz[len - 6] ^= 0xFF;
+    let bad_gz = d.dir.join("corrupt_after_valid.fna.gz");
+    std::fs::write(&bad_gz, &gz).unwrap();
+
+    let o_file = run(Path::new(BIN), "eio_file", &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&bad_gz), "-o", "@o", "-q"], None, &[]);
+    assert_eq!(o_file.code, Some(5), "corrupt gzip file after valid records must exit 5, got {:?}", o_file.code);
+
+    let o_stdin = run(Path::new(BIN), "eio_stdin", &["-p", "meta", "--threads", "1", "-f", "gff", "-o", "@o", "-q"], Some(&bad_gz), &[]);
+    assert_eq!(o_stdin.code, Some(5), "corrupt gzip stdin after valid records must exit 5, got {:?}", o_stdin.code);
+}
+
+#[test]
+fn library_soundness_and_metabin_invariants() {
+    use prodigal_fast::{dpfast, node, pipeline, sequence, simd, training};
+
+    // 1. 137-P1-1: chain_contig rejects AVX-512 16-col overread (stride=12, nm=9),
+    //    non-monotonic ev, and out-of-range terms (>=4096).
+    let dc12 = vec![0.0f64; 4096 * 12];
+    let mut out = vec![0.0f64; 16 * 4];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            simd::chain_contig(&[0u16, 4095], &[[2, 0]], &dc12, 12, 0, 9, &mut out, 4);
+        })).is_err(),
+        "chain_contig must reject stride=12 with nm=9 (AVX-512 needs 16 cols)"
+    );
+    let dc16 = vec![0.0f64; 4096 * 16];
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            simd::chain_contig(&[0u16, 1], &[[2, 0], [1, 1]], &dc16, 16, 0, 9, &mut out, 4);
+        })).is_err(),
+        "chain_contig must reject non-monotonic ev"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            simd::chain_contig(&[4096u16], &[[1, 0]], &dc16, 16, 0, 8, &mut out, 4);
+        })).is_err(),
+        "chain_contig must reject term >= 4096"
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            simd::chain_multi(&[4096u16], &[[1, 0]], &dc16, &[0], &mut out, 4);
+        })).is_err(),
+        "chain_multi must reject term >= 4096"
+    );
+
+    // 2. 137-P1-3: MetaBin.tinf.to_bytes() emits exact TRAINING_BYTES matching dense META_BLOB,
+    //    and find_best_upstream_motif works cleanly on uses_sd == 0 meta bins.
+    let bins = training::meta_bins();
+    let mm = pipeline::MetaModels::load();
+    let parse_rec = |s: &[u8]| -> (sequence::EncSeq, sequence::Record) {
+        let codes: Vec<u8> = s.iter().map(|&b| match b {
+            b'A' | b'a' => 0,
+            b'G' | b'g' => 1,
+            b'C' | b'c' => 2,
+            _ => 3,
+        }).collect();
+        let gc = s.iter().filter(|&&b| matches!(b, b'G' | b'g' | b'C' | b'c')).count() as f64 / s.len() as f64;
+        let useq = vec![0u8; codes.len()];
+        let enc = sequence::EncSeq::new(codes, useq);
+        let rec = sequence::Record { num: 1, header: b"t".to_vec(), seq: Vec::new(), useq: Vec::new(), gc, masks: Vec::new() };
+        (enc, rec)
+    };
+    let mut dense = Vec::with_capacity(training::MOT_LEN);
+    let mut tested_no_sd = false;
+    let base_seq = b"ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTTTCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTGGCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGGCAGGTGGCCACCTAA";
+    for (m, bin) in bins.iter().enumerate() {
+        let raw = bin.tinf.to_bytes();
+        assert_eq!(raw.len(), training::TRAINING_BYTES);
+        let rt = training::Training::from_bytes(&raw);
+        dense.clear();
+        training::meta_mot_wt_dense(m, &mut dense);
+        assert_eq!(rt.mot_wt, dense, "meta bin {m} to_bytes mot_wt mismatch");
+        if bin.tinf.uses_sd == 0 && !tested_no_sd {
+            let (enc, rec) = parse_rec(base_seq);
+            let mut nods = Vec::new();
+            node::add_nodes(&enc, false, &rec.masks, bin.tinf.trans_table, &mut nods);
+            let lf = node::LenFactor::new(&bin.tinf);
+            node::score_nodes(&enc, &mut nods, &bin.tinf, &lf, false, true);
+            tested_no_sd = true;
+        }
+    }
+    assert!(tested_no_sd);
+
+    // 3. 137-P1-2: Reusing EvalScratch/DpScratch across two different Groups without manual
+    //    reset_star_ptr must auto-reset star_ptr and match fresh scratch bit-for-bit.
+    let s1 = base_seq.repeat(4);
+    let s2 = b"GTGTTGAAGTTCGGCGGTACATCAGTGGCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGGCAGGTGGCCACCTAAGTGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTTTCGACCAAAGGTAACGAGGTAACAACCATGTAA".repeat(2);
+    let (enc1, rec1) = parse_rec(&s1);
+    let (enc2, rec2) = parse_rec(&s2);
+    let g1 = pipeline::Group::build(&enc1, &rec1, 11, false, true, &mm);
+    let g2 = pipeline::Group::build(&enc2, &rec2, 11, false, true, &mm);
+    let mut reused = pipeline::EvalScratch::default();
+    let mut fresh = pipeline::EvalScratch::default();
+    let _ = pipeline::meta_eval_score(&enc1, &g1, false, 0, &mm, false, None, &mut reused);
+    let v_reused = pipeline::meta_eval_score(&enc2, &g2, false, 0, &mm, false, None, &mut reused);
+    let v_fresh = pipeline::meta_eval_score(&enc2, &g2, false, 0, &mm, false, None, &mut fresh);
+    assert_eq!(v_reused.to_bits(), v_fresh.to_bits(), "stale star_ptr leaked across Groups");
+    // Direct dprog_lite_score check too:
+    let mut dp_reused = dpfast::DpScratch::default();
+    let mut dp_fresh = dpfast::DpScratch::default();
+    let mut sc1 = prodigal_fast::mscore::Scores::default();
+    sc1.resize(g1.lite.len());
+    let mut sc2 = prodigal_fast::mscore::Scores::default();
+    sc2.resize(g2.lite.len());
+    dp_reused.cs_ss.resize(g1.lite.len().max(g2.lite.len()), 0.0);
+    dp_fresh.cs_ss.resize(g2.lite.len(), 0.0);
+    let _ = dpfast::dprog_lite_score(&g1.lite, &sc1, bins[0].tinf.st_wt, &g1.plan, &g1.ovlp, &mut dp_reused);
+    let d1 = dpfast::dprog_lite_score(&g2.lite, &sc2, bins[0].tinf.st_wt, &g2.plan, &g2.ovlp, &mut dp_reused);
+    let d2 = dpfast::dprog_lite_score(&g2.lite, &sc2, bins[0].tinf.st_wt, &g2.plan, &g2.ovlp, &mut dp_fresh);
+    assert_eq!(d1.to_bits(), d2.to_bits(), "dprog_lite_score stale star_ptr mismatch");
+}
