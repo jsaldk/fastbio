@@ -5,7 +5,7 @@ use crate::node::*;
 use crate::pipeline::*;
 use crate::sequence::*;
 use crate::training::*;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::exit;
 
 fn version() -> ! {
@@ -51,35 +51,16 @@ fn help() -> ! {
     exit(0);
 }
 
-fn read_input(path: Option<&str>) -> Vec<u8> {
-    let mut raw = Vec::new();
-    match path {
-        Some(p) => match std::fs::File::open(p) {
-            Ok(mut f) => {
-                if f.read_to_end(&mut raw).is_err() {
-                    eprint!("\nError: can't open input file {}.\n\n", p);
-                    exit(5);
-                }
-            }
-            Err(_) => {
+fn open_input(path: Option<&str>, need_rewind: bool) -> LineReader {
+    match LineReader::open(path, need_rewind) {
+        Ok(rd) => rd,
+        Err(()) => {
+            if let Some(p) = path {
                 eprint!("\nError: can't open input file {}.\n\n", p);
-                exit(5);
             }
-        },
-        None => {
-            let _ = std::io::stdin().lock().read_to_end(&mut raw);
+            exit(5);
         }
     }
-    // gzopen transparently reads gzip (possibly multi-member) or plain data
-    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let mut out = Vec::new();
-        let mut d = flate2::read::MultiGzDecoder::new(&raw[..]);
-        if d.read_to_end(&mut out).is_err() {
-            // zlib returns what it could decode; keep partial data
-        }
-        return out;
-    }
-    raw
 }
 
 fn open_out(path: &Option<String>, what: &str, code: i32) -> Option<Box<dyn Write + Send>> {
@@ -301,9 +282,10 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
         }
     }
 
-    let data = {
-        let _t = crate::pool::prof::t("read input");
-        read_input(input_file.as_deref())
+    let need_rewind = !opt.is_meta && (do_training || train_file.is_none());
+    let mut rd = {
+        let _t = crate::pool::prof::t("open input");
+        open_input(input_file.as_deref(), need_rewind)
     };
     let mut out_w: Box<dyn Write + Send> = match open_out(&output_file, "output", 6) {
         Some(w) => w,
@@ -313,9 +295,7 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
     let mut trans_w = open_out(&trans_file, "translation", 8);
     let mut nuc_w = open_out(&nuc_file, "gene nucleotide", 16);
 
-
-    let mut rd = LineReader::new(&data);
-    if !opt.is_meta && (do_training || train_file.is_none()) {
+    if need_rewind {
         if !opt.quiet {
             eprint!("Request:  Single Genome, Phase:  Training\n");
             eprint!("Reading in the sequence(s) to train...");
@@ -392,8 +372,15 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
     let sinks = Sinks { want_start: start_w.is_some(), want_trans: trans_w.is_some(), want_nuc: nuc_w.is_some() };
     let lf = LenFactor::new(&tinf);
     let mut mr = MultiReader::new(rd, opt.do_mask);
-    // the GPU pipeline keeps two batches' precompute in memory: smaller cap
-    let default_mb = if gpu.is_some() { 16 } else { 32 };
+    // Keep CPU batch working sets bounded (1 Mbp on 1t, 2 Mbp multi-thread) to
+    // keep peak RSS near single-contig streaming while keeping all workers full.
+    let default_mb = if gpu.is_some() {
+        16
+    } else if opt.threads <= 1 {
+        1
+    } else {
+        2
+    };
     let batch_bases: usize =
         std::env::var("PF_BATCH_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(default_mb) * 1_000_000;
     let batch_recs: usize = 65_536;
@@ -429,8 +416,8 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
         let (btx, brx) = std::sync::mpsc::sync_channel::<Vec<Record>>(1);
         let mr_ref = &mut mr;
         let reader = sc.spawn(move || {
-            // ramp batch sizes (1, 2, 4, ... Mbp) so workers start at once
-            let mut cap = 1_000_000usize;
+            // ramp batch sizes (500 kbp, 1, 2, 4 Mbp) so workers start at once
+            let mut cap = 500_000usize;
             loop {
                 let batch_bases = cap.min(batch_bases);
                 cap *= 2;
@@ -485,15 +472,14 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
         } else {
             for batch in brx {
                 nseq_total += batch.len();
+                let ids: Vec<(i32, usize)> = batch.iter().map(|r| (r.num, r.seq.len())).collect();
                 let _t = crate::pool::prof::t("batch: compute");
                 let outs = if let Some(mm) = &mm {
-                    crate::meta_run::run_meta_batch(&batch, mm, &opt, &sinks)
+                    crate::meta_run::run_meta_batch(batch, mm, &opt, &sinks)
                 } else {
-                    run_single_batch(&batch, &tinf, &lf, &opt, &sinks)
+                    run_single_batch(batch, &tinf, &lf, &opt, &sinks)
                 };
                 drop(_t);
-                let ids = batch.iter().map(|r| (r.num, r.seq.len())).collect();
-                drop(batch);
                 if tx.send((ids, outs)).is_err() {
                     break;
                 }
@@ -554,24 +540,29 @@ fn atoi(s: &str) -> i32 {
     (if neg { -v } else { v }) as i32
 }
 
-fn run_single_batch(batch: &[Record], tinf: &Training, lf: &LenFactor, opt: &Options, sinks: &Sinks) -> Vec<SeqOut> {
+fn run_single_batch(batch: Vec<Record>, tinf: &Training, lf: &LenFactor, opt: &Options, sinks: &Sinks) -> Vec<SeqOut> {
     let threads = opt.threads;
     let big = 1_000_000usize;
-    let mut outs: Vec<Option<SeqOut>> = (0..batch.len()).map(|_| None).collect();
-    let small: Vec<usize> = (0..batch.len()).filter(|&k| batch[k].seq.len() < big).collect();
+    let n = batch.len();
+    let mut slots: Vec<std::sync::Mutex<Option<Record>>> = batch.into_iter().map(|r| std::sync::Mutex::new(Some(r))).collect();
+    let lens: Vec<usize> = slots.iter().map(|m| m.lock().unwrap().as_ref().unwrap().seq.len()).collect();
+    let mut outs: Vec<Option<SeqOut>> = (0..n).map(|_| None).collect();
+    let small: Vec<usize> = (0..n).filter(|&k| lens[k] < big).collect();
     let res = crate::pool::par_map(small.len(), threads, |q| {
-        let r = &batch[small[q]];
-        let enc = EncSeq::new(r.seq.clone(), r.useq.clone());
-        find_single(r, &enc, tinf, lf, opt, sinks, 1)
+        let r = slots[small[q]].lock().unwrap().take().unwrap();
+        let enc = EncSeq::new(r.seq, r.useq);
+        let rm = Record { num: r.num, header: r.header, seq: Vec::new(), useq: Vec::new(), gc: r.gc, masks: r.masks };
+        find_single(&rm, &enc, tinf, lf, opt, sinks, 1)
     });
     for (q, so) in res.into_iter().enumerate() {
         outs[small[q]] = Some(so);
     }
-    for k in 0..batch.len() {
+    for k in 0..n {
         if outs[k].is_none() {
-            let r = &batch[k];
-            let enc = EncSeq::new(r.seq.clone(), r.useq.clone());
-            outs[k] = Some(find_single(r, &enc, tinf, lf, opt, sinks, threads));
+            let r = slots[k].get_mut().unwrap().take().unwrap();
+            let enc = EncSeq::new(r.seq, r.useq);
+            let rm = Record { num: r.num, header: r.header, seq: Vec::new(), useq: Vec::new(), gc: r.gc, masks: r.masks };
+            outs[k] = Some(find_single(&rm, &enc, tinf, lf, opt, sinks, threads));
         }
     }
     outs.into_iter().map(|o| o.unwrap()).collect()

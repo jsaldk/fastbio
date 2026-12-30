@@ -256,36 +256,243 @@ impl EncSeq {
     }
 }
 
-/// fgets/gzgets emulation over an in-memory buffer: yields chunks of at most
-/// MAX_LINE-1 bytes, ending after a newline when one is found.
-pub struct LineReader<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// fgets/gzgets emulation over either an in-memory buffer or a streaming file /
+/// gzip / stdin reader: yields chunks of at most MAX_LINE-1 bytes, ending after
+/// a newline when one is found.
+enum ReaderSrc {
+    Mem {
+        data: Vec<u8>,
+        pos: usize,
+    },
+    PlainFile {
+        file: std::fs::File,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    },
+    GzFile {
+        path: String,
+        dec: flate2::read::MultiGzDecoder<std::io::BufReader<std::fs::File>>,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    },
+    Stream {
+        reader: Box<dyn std::io::Read + Send>,
+        buf: Vec<u8>,
+        pos: usize,
+        len: usize,
+    },
 }
 
-impl<'a> LineReader<'a> {
-    pub fn new(data: &'a [u8]) -> Self {
-        LineReader { data, pos: 0 }
+const STREAM_BUF: usize = 256 * 1024;
+
+pub struct LineReader {
+    src: ReaderSrc,
+}
+
+impl LineReader {
+    pub fn new(data: Vec<u8>) -> Self {
+        LineReader { src: ReaderSrc::Mem { data, pos: 0 } }
     }
+
+    /// Open a path or stdin for streaming line reads. Plain files and gzipped
+    /// files support `rewind()` without buffering the whole file in RAM; stdin
+    /// is streamed when `!need_rewind` and buffered only when single-genome
+    /// training requires rewinding.
+    pub fn open(path: Option<&str>, need_rewind: bool) -> Result<Self, ()> {
+        use std::io::{Read, Seek, SeekFrom};
+        match path {
+            Some(p) => {
+                let mut f = std::fs::File::open(p).map_err(|_| ())?;
+                let mut magic = [0u8; 2];
+                let n = f.read(&mut magic).map_err(|_| ())?;
+                let is_gz = n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+                if f.seek(SeekFrom::Start(0)).is_ok() {
+                    if is_gz {
+                        let dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, f));
+                        Ok(LineReader {
+                            src: ReaderSrc::GzFile {
+                                path: p.to_string(),
+                                dec,
+                                buf: vec![0u8; STREAM_BUF],
+                                pos: 0,
+                                len: 0,
+                            },
+                        })
+                    } else {
+                        Ok(LineReader {
+                            src: ReaderSrc::PlainFile {
+                                file: f,
+                                buf: vec![0u8; STREAM_BUF],
+                                pos: 0,
+                                len: 0,
+                            },
+                        })
+                    }
+                } else {
+                    // Non-seekable path (e.g. FIFO / /dev/fd/N)
+                    let mut raw = Vec::new();
+                    raw.extend_from_slice(&magic[..n]);
+                    if need_rewind {
+                        let _ = f.read_to_end(&mut raw);
+                        return Ok(LineReader::from_raw_bytes(raw));
+                    }
+                    let chained = std::io::Cursor::new(raw).chain(f);
+                    let reader: Box<dyn Read + Send> = if is_gz {
+                        Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, chained)))
+                    } else {
+                        Box::new(chained)
+                    };
+                    Ok(LineReader {
+                        src: ReaderSrc::Stream { reader, buf: vec![0u8; STREAM_BUF], pos: 0, len: 0 },
+                    })
+                }
+            }
+            None => {
+                if need_rewind {
+                    let mut raw = Vec::new();
+                    let _ = std::io::stdin().lock().read_to_end(&mut raw);
+                    return Ok(LineReader::from_raw_bytes(raw));
+                }
+                let mut stdin = std::io::stdin();
+                let mut magic = [0u8; 2];
+                let mut got = 0usize;
+                while got < 2 {
+                    match stdin.read(&mut magic[got..]) {
+                        Ok(0) => break,
+                        Ok(k) => got += k,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let is_gz = got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+                let chained = std::io::Cursor::new(magic[..got].to_vec()).chain(stdin);
+                let reader: Box<dyn Read + Send> = if is_gz {
+                    Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, chained)))
+                } else {
+                    Box::new(chained)
+                };
+                Ok(LineReader {
+                    src: ReaderSrc::Stream { reader, buf: vec![0u8; STREAM_BUF], pos: 0, len: 0 },
+                })
+            }
+        }
+    }
+
+    fn from_raw_bytes(raw: Vec<u8>) -> Self {
+        use std::io::Read;
+        if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+            let mut out = Vec::new();
+            let mut d = flate2::read::MultiGzDecoder::new(&raw[..]);
+            let _ = d.read_to_end(&mut out);
+            return LineReader::new(out);
+        }
+        LineReader::new(raw)
+    }
+
     pub fn rewind(&mut self) {
-        self.pos = 0;
+        use std::io::{Seek, SeekFrom};
+        match &mut self.src {
+            ReaderSrc::Mem { pos, .. } => *pos = 0,
+            ReaderSrc::PlainFile { file, pos, len, .. } => {
+                let _ = file.seek(SeekFrom::Start(0));
+                *pos = 0;
+                *len = 0;
+            }
+            ReaderSrc::GzFile { path, dec, pos, len, .. } => {
+                if let Ok(f) = std::fs::File::open(path.as_str()) {
+                    *dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, f));
+                }
+                *pos = 0;
+                *len = 0;
+            }
+            ReaderSrc::Stream { .. } => unreachable!("cannot rewind non-seekable stream"),
+        }
     }
-    pub fn position(&self) -> usize {
-        self.pos
-    }
+
     #[inline]
-    pub fn gets(&mut self) -> Option<&'a [u8]> {
-        if self.pos >= self.data.len() {
+    fn gets_buffered<'a, R: std::io::Read>(
+        reader: &mut R,
+        buf: &'a mut [u8],
+        pos: &mut usize,
+        len: &mut usize,
+    ) -> Option<&'a [u8]> {
+        let avail = *len - *pos;
+        if avail > 0 {
+            let lim = avail.min(MAX_LINE - 1);
+            if let Some(i) = memchr(b'\n', &buf[*pos..*pos + lim]) {
+                let start = *pos;
+                *pos = start + i + 1;
+                return Some(&buf[start..*pos]);
+            }
+            if avail >= MAX_LINE - 1 {
+                let start = *pos;
+                *pos = start + (MAX_LINE - 1);
+                return Some(&buf[start..*pos]);
+            }
+            buf.copy_within(*pos..*len, 0);
+            *len = avail;
+            *pos = 0;
+        } else {
+            *pos = 0;
+            *len = 0;
+        }
+        while *len < MAX_LINE - 1 {
+            match reader.read(&mut buf[*len..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let prev = *len;
+                    *len += n;
+                    let lim = (*len).min(MAX_LINE - 1);
+                    if prev < lim {
+                        if let Some(i) = memchr(b'\n', &buf[prev..lim]) {
+                            *pos = prev + i + 1;
+                            return Some(&buf[..*pos]);
+                        }
+                    }
+                    if *len >= MAX_LINE - 1 {
+                        *pos = MAX_LINE - 1;
+                        return Some(&buf[..*pos]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if *len == 0 {
             return None;
         }
-        let rest = &self.data[self.pos..];
-        let lim = rest.len().min(MAX_LINE - 1);
-        let n = match memchr(b'\n', &rest[..lim]) {
+        let lim = (*len).min(MAX_LINE - 1);
+        let n = match memchr(b'\n', &buf[..lim]) {
             Some(i) => i + 1,
             None => lim,
         };
-        self.pos += n;
-        Some(&rest[..n])
+        *pos = n;
+        Some(&buf[..n])
+    }
+
+    #[inline]
+    pub fn gets(&mut self) -> Option<&[u8]> {
+        match &mut self.src {
+            ReaderSrc::Mem { data, pos } => {
+                if *pos >= data.len() {
+                    return None;
+                }
+                let rest = &data[*pos..];
+                let lim = rest.len().min(MAX_LINE - 1);
+                let n = match memchr(b'\n', &rest[..lim]) {
+                    Some(i) => i + 1,
+                    None => lim,
+                };
+                let start = *pos;
+                *pos += n;
+                Some(&data[start..*pos])
+            }
+            ReaderSrc::PlainFile { file, buf, pos, len } => Self::gets_buffered(file, buf, pos, len),
+            ReaderSrc::GzFile { dec, buf, pos, len, .. } => Self::gets_buffered(dec, buf, pos, len),
+            ReaderSrc::Stream { reader, buf, pos, len } => Self::gets_buffered(reader, buf, pos, len),
+        }
     }
 }
 
@@ -546,8 +753,8 @@ pub struct Record {
 }
 
 /// Stateful port of the next_seq_multi loop in main().
-pub struct MultiReader<'a> {
-    rd: LineReader<'a>,
+pub struct MultiReader {
+    rd: LineReader,
     num_seq: i32,
     cur_header: Vec<u8>,
     do_mask: bool,
@@ -557,8 +764,8 @@ pub struct MultiReader<'a> {
     pub fatal: Option<i32>,
 }
 
-impl<'a> MultiReader<'a> {
-    pub fn new(rd: LineReader<'a>, do_mask: bool) -> Self {
+impl MultiReader {
+    pub fn new(rd: LineReader, do_mask: bool) -> Self {
         MultiReader {
             rd,
             num_seq: 0,

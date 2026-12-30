@@ -96,6 +96,7 @@ fn main() {
     let up = upstream_dir();
     println!("cargo:rerun-if-env-changed=PRODIGAL_UPSTREAM_DIR");
     println!("cargo:rerun-if-changed=csrc/simd.c");
+    println!("cargo:rerun-if-changed=csrc/dp.c");
     println!("cargo:rerun-if-changed=build.rs");
     let training = up.join("training.c");
     let metagenomic = up.join("metagenomic.c");
@@ -132,7 +133,7 @@ fn main() {
 fn build_simd(src: &Path) {
     let target = env::var("TARGET").unwrap_or_default();
     let mut b = cc::Build::new();
-    b.file(src).opt_level(3).flag_if_supported("-fno-strict-aliasing");
+    b.file(src).file("csrc/dp.c").opt_level(3).flag_if_supported("-fno-strict-aliasing");
     // IEEE discipline: never contract a*b+c into FMA (bit-exact parity)
     b.flag_if_supported("-ffp-contract=off");
     if target.starts_with("x86_64") {

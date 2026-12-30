@@ -241,6 +241,42 @@ pub fn rbs_desc(n: &Node, tinf: &Training) -> (String, String, bool) {
     }
 }
 
+/// Append RBS motif and spacer directly into `gd` without heap String allocations.
+fn push_rbs_desc_fields(gd: &mut Vec<u8>, n: &Node, tinf: &Training) {
+    let rbs1 = tinf.rbs_wt[n.rbs[0] as usize] * tinf.st_wt;
+    let rbs2 = tinf.rbs_wt[n.rbs[1] as usize] * tinf.st_wt;
+    if tinf.uses_sd == 1 {
+        let k = if rbs1 > rbs2 { n.rbs[0] } else { n.rbs[1] } as usize;
+        gd.extend_from_slice(b"rbs_motif=");
+        gd.extend_from_slice(SD_STRING[k].as_bytes());
+        gd.extend_from_slice(b";rbs_spacer=");
+        gd.extend_from_slice(SD_SPACER[k].as_bytes());
+    } else if tinf.no_mot > -0.5 && rbs1 > rbs2 && rbs1 > n.mot.score * tinf.st_wt {
+        let k = n.rbs[0] as usize;
+        gd.extend_from_slice(b"rbs_motif=");
+        gd.extend_from_slice(SD_STRING[k].as_bytes());
+        gd.extend_from_slice(b";rbs_spacer=");
+        gd.extend_from_slice(SD_SPACER[k].as_bytes());
+    } else if tinf.no_mot > -0.5 && rbs2 >= rbs1 && rbs2 > n.mot.score * tinf.st_wt {
+        let k = n.rbs[1] as usize;
+        gd.extend_from_slice(b"rbs_motif=");
+        gd.extend_from_slice(SD_STRING[k].as_bytes());
+        gd.extend_from_slice(b";rbs_spacer=");
+        gd.extend_from_slice(SD_SPACER[k].as_bytes());
+    } else if n.mot.len == 0 {
+        gd.extend_from_slice(b"rbs_motif=None;rbs_spacer=None");
+    } else {
+        gd.extend_from_slice(b"rbs_motif=");
+        let letters = [b'A', b'G', b'C', b'T'];
+        let ndx = n.mot.ndx;
+        for i in 0..n.mot.len {
+            let val = ((ndx & (1 << (2 * i))) + (ndx & (1 << (2 * i + 1)))) >> (i * 2);
+            gd.push(letters[val as usize]);
+        }
+        let _ = write!(gd, ";rbs_spacer={}bp", n.mot.spacer);
+    }
+}
+
 pub fn record_gene_data(genes: &mut [Gene], nod: &[Node], tinf: &Training, sctr: i32) {
     for (i, g) in genes.iter_mut().enumerate() {
         let ndx = g.start_ndx as usize;
@@ -262,11 +298,7 @@ pub fn record_gene_data(genes: &mut [Gene], nod: &[Node], tinf: &Training, sctr:
             partial_right,
             TYPE_STRING[st_type]
         );
-        let (m, sp, _) = rbs_desc(n, tinf);
-        gd.extend_from_slice(b"rbs_motif=");
-        gd.extend_from_slice(m.as_bytes());
-        gd.extend_from_slice(b";rbs_spacer=");
-        gd.extend_from_slice(sp.as_bytes());
+        push_rbs_desc_fields(gd, n, tinf);
         gd.extend_from_slice(b";gc_cont=");
         cfmt::push_into(gd, 3, n.gc_cont);
         let conf = calculate_confidence(n.cscore + n.sscore, tinf.st_wt);
@@ -350,15 +382,16 @@ pub fn print_genes(
         fp.push(b'\n');
     }
     let slen = slen as i32;
+    fp.reserve(genes.len() * 220);
     for (i, g) in genes.iter().enumerate() {
         let n = &nod[g.start_ndx as usize];
         let s = &nod[g.stop_ndx as usize];
         if n.strand == 1 {
-            let left = if n.edge == 1 { format!("<{}", g.begin) } else { format!("{}", g.begin) };
-            let right = if s.edge == 1 { format!(">{}", g.end) } else { format!("{}", g.end) };
             match flag {
                 0 => {
-                    let _ = writeln!(fp, "     CDS             {}..{}", left, right);
+                    let lp = if n.edge == 1 { "<" } else { "" };
+                    let rp = if s.edge == 1 { ">" } else { "" };
+                    let _ = writeln!(fp, "     CDS             {}{}..{}{}", lp, g.begin, rp, g.end);
                     fp.extend_from_slice(b"                     /note=\"");
                     fp.extend_from_slice(&g.gene_data);
                     fp.push(b';');
@@ -381,14 +414,9 @@ pub fn print_genes(
                 }
                 3 => {
                     fp.extend_from_slice(short_hdr);
-                    let _ = write!(
-                        fp,
-                        "\tProdigal_v{}\tCDS\t{}\t{}\t{}\t+\t0\t",
-                        version,
-                        g.begin,
-                        g.end,
-                        cfmt::f(1, n.cscore + n.sscore)
-                    );
+                    let _ = write!(fp, "\tProdigal_v{}\tCDS\t{}\t{}\t", version, g.begin, g.end);
+                    cfmt::push_into(fp, 1, n.cscore + n.sscore);
+                    fp.extend_from_slice(b"\t+\t0\t");
                     fp.extend_from_slice(&g.gene_data);
                     fp.push(b';');
                     fp.extend_from_slice(&g.score_data);
@@ -397,11 +425,11 @@ pub fn print_genes(
                 _ => {}
             }
         } else {
-            let left = if s.edge == 1 { format!("<{}", g.begin) } else { format!("{}", g.begin) };
-            let right = if n.edge == 1 { format!(">{}", g.end) } else { format!("{}", g.end) };
             match flag {
                 0 => {
-                    let _ = writeln!(fp, "     CDS             complement({}..{})", left, right);
+                    let lp = if s.edge == 1 { "<" } else { "" };
+                    let rp = if n.edge == 1 { ">" } else { "" };
+                    let _ = writeln!(fp, "     CDS             complement({}{}..{}{})", lp, g.begin, rp, g.end);
                     fp.extend_from_slice(b"                     /note=\"");
                     fp.extend_from_slice(&g.gene_data);
                     fp.push(b';');
@@ -424,14 +452,9 @@ pub fn print_genes(
                 }
                 3 => {
                     fp.extend_from_slice(short_hdr);
-                    let _ = write!(
-                        fp,
-                        "\tProdigal_v{}\tCDS\t{}\t{}\t{}\t-\t0\t",
-                        version,
-                        g.begin,
-                        g.end,
-                        cfmt::f(1, n.cscore + n.sscore)
-                    );
+                    let _ = write!(fp, "\tProdigal_v{}\tCDS\t{}\t{}\t", version, g.begin, g.end);
+                    cfmt::push_into(fp, 1, n.cscore + n.sscore);
+                    fp.extend_from_slice(b"\t-\t0\t");
                     fp.extend_from_slice(&g.gene_data);
                     fp.push(b';');
                     fp.extend_from_slice(&g.score_data);
@@ -446,11 +469,6 @@ pub fn print_genes(
     }
 }
 
-#[inline(always)]
-fn is_n(useq: &[u8], n: i32) -> bool {
-    useq[n as usize] != 0
-}
-
 pub fn write_translations(
     fh: &mut Vec<u8>,
     genes: &[Gene],
@@ -461,8 +479,13 @@ pub fn write_translations(
 ) {
     let slen = enc.slen as i32;
     let tab = tables(tinf.trans_table);
+    let seq = &enc.seq;
+    let rseq = &enc.rseq;
+    let useq = &enc.useq;
     for (i, g) in genes.iter().enumerate() {
         let sn = &nod[g.start_ndx as usize];
+        let nb = ((g.end - g.begin + 1).max(0) as usize) / 3;
+        fh.reserve(short_hdr.len() + g.gene_data.len() + 40 + nb + nb / 60 + 4);
         fh.push(b'>');
         fh.extend_from_slice(short_hdr);
         if sn.strand == 1 {
@@ -470,105 +493,109 @@ pub fn write_translations(
             fh.extend_from_slice(&g.gene_data);
             fh.push(b'\n');
             let mut j = g.begin;
+            let mut col = 0u32;
             while j < g.end {
-                if is_n(&enc.useq, j - 1) || is_n(&enc.useq, j) || is_n(&enc.useq, j + 1) {
+                let p = (j - 1) as usize;
+                if (useq[p] | useq[p + 1] | useq[p + 2]) != 0 {
                     fh.push(b'X');
                 } else {
                     let init = j == g.begin && sn.edge == 0;
-                    let c = codon(&enc.seq, (j - 1) as usize);
+                    let c = codon(seq, p);
                     fh.push(if init { tab.aa_init[c] } else { tab.aa[c] });
                 }
-                if (j - g.begin) % 180 == 177 {
+                col += 1;
+                if col == 60 {
                     fh.push(b'\n');
+                    col = 0;
                 }
                 j += 3;
             }
-            if (j - g.begin) % 180 != 0 {
+            if col != 0 {
                 fh.push(b'\n');
             }
         } else {
             let _ = write!(fh, "_{} # {} # {} # -1 # ", i + 1, g.begin, g.end);
             fh.extend_from_slice(&g.gene_data);
             fh.push(b'\n');
-            let mut j = slen + 1 - g.end;
-            while j < slen + 1 - g.begin {
-                if is_n(&enc.useq, slen - j) || is_n(&enc.useq, slen - 1 - j) || is_n(&enc.useq, slen - 2 - j) {
+            let start_j = slen + 1 - g.end;
+            let end_j = slen + 1 - g.begin;
+            let mut j = start_j;
+            let mut col = 0u32;
+            while j < end_j {
+                let u = (slen - j) as usize;
+                if (useq[u] | useq[u - 1] | useq[u - 2]) != 0 {
                     fh.push(b'X');
                 } else {
-                    let init = j == slen + 1 - g.end && sn.edge == 0;
-                    let c = codon(&enc.rseq, (j - 1) as usize);
+                    let init = j == start_j && sn.edge == 0;
+                    let c = codon(rseq, (j - 1) as usize);
                     fh.push(if init { tab.aa_init[c] } else { tab.aa[c] });
                 }
-                if (j - slen - 1 + g.end) % 180 == 177 {
+                col += 1;
+                if col == 60 {
                     fh.push(b'\n');
+                    col = 0;
                 }
                 j += 3;
             }
-            if (j - slen - 1 + g.end) % 180 != 0 {
+            if col != 0 {
                 fh.push(b'\n');
             }
         }
     }
 }
 
+const BASE_CH: [u8; 4] = [b'A', b'G', b'C', b'T'];
+
 pub fn write_nucleotide_seqs(fh: &mut Vec<u8>, genes: &[Gene], nod: &[Node], enc: &EncSeq, short_hdr: &[u8]) {
     let slen = enc.slen as i32;
+    let seq = &enc.seq;
+    let rseq = &enc.rseq;
+    let useq = &enc.useq;
     for (i, g) in genes.iter().enumerate() {
         let sn = &nod[g.start_ndx as usize];
+        let nb = (g.end - g.begin + 1).max(0) as usize;
+        fh.reserve(short_hdr.len() + g.gene_data.len() + 40 + nb + nb / 70 + 4);
         fh.push(b'>');
         fh.extend_from_slice(short_hdr);
         if sn.strand == 1 {
             let _ = write!(fh, "_{} # {} # {} # 1 # ", i + 1, g.begin, g.end);
             fh.extend_from_slice(&g.gene_data);
             fh.push(b'\n');
-            let mut j = g.begin - 1;
-            while j < g.end {
-                let c = enc.seq[j as usize];
-                fh.push(match c {
-                    A => b'A',
-                    T => b'T',
-                    G => b'G',
-                    _ => {
-                        if enc.useq[j as usize] == 0 {
-                            b'C'
-                        } else {
-                            b'N'
-                        }
-                    }
-                });
-                if (j - g.begin + 1) % 70 == 69 {
+            let mut j = (g.begin - 1) as usize;
+            let end = g.end as usize;
+            let mut col = 0u32;
+            while j < end {
+                let b = if useq[j] != 0 { b'N' } else { BASE_CH[seq[j] as usize] };
+                fh.push(b);
+                col += 1;
+                if col == 70 {
                     fh.push(b'\n');
+                    col = 0;
                 }
                 j += 1;
             }
-            if (j - g.begin + 1) % 70 != 0 {
+            if col != 0 {
                 fh.push(b'\n');
             }
         } else {
             let _ = write!(fh, "_{} # {} # {} # -1 # ", i + 1, g.begin, g.end);
             fh.extend_from_slice(&g.gene_data);
             fh.push(b'\n');
-            let mut j = slen - g.end;
-            while j < slen + 1 - g.begin {
-                let c = enc.rseq[j as usize];
-                fh.push(match c {
-                    A => b'A',
-                    T => b'T',
-                    G => b'G',
-                    _ => {
-                        if enc.useq[(slen - 1 - j) as usize] == 0 {
-                            b'C'
-                        } else {
-                            b'N'
-                        }
-                    }
-                });
-                if (j - slen + g.end) % 70 == 69 {
+            let mut j = (slen - g.end) as usize;
+            let end = (slen + 1 - g.begin) as usize;
+            let sl = slen as usize;
+            let mut col = 0u32;
+            while j < end {
+                let b = if useq[sl - 1 - j] != 0 { b'N' } else { BASE_CH[rseq[j] as usize] };
+                fh.push(b);
+                col += 1;
+                if col == 70 {
                     fh.push(b'\n');
+                    col = 0;
                 }
                 j += 1;
             }
-            if (j - slen + g.end) % 70 != 0 {
+            if col != 0 {
                 fh.push(b'\n');
             }
         }

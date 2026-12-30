@@ -140,7 +140,7 @@ fn model_tables(mm: &MetaModels) -> (Vec<f64>, Vec<f64>, Vec<u8>, Vec<f64>, Vec<
     let mut tab = Vec::with_capacity(nm * 1001);
     for (m, b) in mm.bins.iter().enumerate() {
         let t = &b.tinf;
-        mot.extend_from_slice(&t.mot_wt[..65536]);
+        crate::training::meta_mot_wt_dense(m, &mut mot);
         rbs.extend_from_slice(&t.rbs_wt);
         rank.extend_from_slice(&mm.rank[m]);
         for c in 0..32 {
@@ -163,21 +163,7 @@ pub fn init(dev: Device, quiet: bool, mm: Option<&MetaModels>) -> Option<Gpu> {
         return None;
     }
     let mm = mm?; // the GPU accelerates metagenomic mode only
-    let (mot, rbs, rank, upsw, tw, st, nmot, usd, tab, big) = model_tables(mm);
-    let hm = PfModels {
-        nm: mm.bins.len() as i32,
-        dc: mm.dc_all.as_ptr(),
-        mot_wt: mot.as_ptr(),
-        rbs_wt: rbs.as_ptr(),
-        rank: rank.as_ptr(),
-        upsw: upsw.as_ptr(),
-        type_wt: tw.as_ptr(),
-        st_wt: st.as_ptr(),
-        no_mot: nmot.as_ptr(),
-        uses_sd: usd.as_ptr(),
-        lf_tab: tab.as_ptr(),
-        lf_big: big.as_ptr(),
-    };
+    let mut tables_cache = None;
     for path in candidates() {
         let Ok(cp) = CString::new(path.to_string_lossy().as_bytes()) else { continue };
         let h = unsafe { libc::dlopen(cp.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -195,6 +181,21 @@ pub fn init(dev: Device, quiet: bool, mm: Option<&MetaModels>) -> Option<Gpu> {
         let (Some(fi), Some(fl), Some(fr), Some(fm)) = f else {
             unsafe { libc::dlclose(h) };
             continue;
+        };
+        let (mot, rbs, rank, upsw, tw, st, nmot, usd, tab, big) = tables_cache.get_or_insert_with(|| model_tables(mm));
+        let hm = PfModels {
+            nm: mm.bins.len() as i32,
+            dc: mm.dc_all.as_ptr(),
+            mot_wt: mot.as_ptr(),
+            rbs_wt: rbs.as_ptr(),
+            rank: rank.as_ptr(),
+            upsw: upsw.as_ptr(),
+            type_wt: tw.as_ptr(),
+            st_wt: st.as_ptr(),
+            no_mot: nmot.as_ptr(),
+            uses_sd: usd.as_ptr(),
+            lf_tab: tab.as_ptr(),
+            lf_big: big.as_ptr(),
         };
         let mut buf = vec![0 as c_char; 512];
         let ctx = unsafe { fi(0, &hm, buf.as_mut_ptr(), buf.len() as c_int) };
@@ -272,7 +273,7 @@ impl Flat {
     }
 
     /// Append a group; returns its index.
-    pub fn push(&mut self, g: &Group) -> usize {
+    pub fn push(&mut self, g: &Group, mm: &MetaModels) -> usize {
         self.g_slen.push(g.slen);
         self.g_mbase.push(self.masks.len() as u64 / 2);
         self.g_obase.push(self.mot.len() as u64);
@@ -289,15 +290,16 @@ impl Flat {
             self.ch_ev.push((self.events.len() / 2) as u64);
         }
         for f in 0..3 {
-            self.fl.extend_from_slice(&g.frames.fwd[f]);
+            self.fl.extend(g.frames.fwd[f].iter().map(|it| it.node));
             self.fl_off.push(self.fl.len() as u64);
         }
         for f in 0..3 {
-            self.fl.extend_from_slice(&g.frames.rev[f]);
+            self.fl.extend(g.frames.rev[f].iter().map(|it| it.node));
             self.fl_off.push(self.fl.len() as u64);
         }
-        g.export_scoring(&mut self.mask_off, &mut self.masks, &mut self.mot_off, &mut self.mot, &mut self.ups);
+        g.export_scoring(mm, &mut self.mask_off, &mut self.masks, &mut self.mot_off, &mut self.mot, &mut self.ups);
         g.plan.export(
+            &g.lite,
             &mut self.dp_kind,
             &mut self.dp_min,
             &mut self.dp_r,

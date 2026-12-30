@@ -116,90 +116,209 @@ pub fn add_nodes_par(enc: &EncSeq, closed: bool, masks: &[Mask], tt: i32, nodes:
     }));
 }
 
+/// Build compact sorted `Lite` nodes directly from candidate scan without
+/// allocating 176-byte `Node` records (used by metagenomic `Group::build`).
+pub fn add_nodes_lite(enc: &EncSeq, closed: bool, masks: &[Mask], tt: i32) -> Vec<crate::mscore::Lite> {
+    use crate::mscore::*;
+    let mut c = Vec::new();
+    for job in 0..6 {
+        scan_nodes(enc, closed, masks, tt, job, &mut c);
+    }
+    c.sort_unstable_by_key(|x| x.key);
+    let slen = enc.slen as i32;
+    let st = tables(tt);
+    let mut lite = Vec::with_capacity(c.len());
+    for x in &c {
+        let ndx = ((x.key >> 1) as i64 - (1 << 31)) as i32;
+        let fwd = (x.key & 1) == 0;
+        let is_stop = x.ntype as i32 == STOP;
+        let mut f = 0u8;
+        if fwd {
+            f |= F_FWD;
+        }
+        if is_stop {
+            f |= F_STOP;
+        }
+        if x.edge == 1 {
+            f |= F_EDGE;
+        }
+        if !is_stop {
+            let not_stop = if fwd {
+                !st.stop[codon(&enc.seq, x.stop_val as usize)]
+            } else {
+                !st.stop[codon(&enc.rseq, (slen - 1 - x.stop_val) as usize)]
+            };
+            if not_stop {
+                f |= F_NOTSTOP;
+            }
+            if (ndx <= 2 && fwd) || (ndx >= slen - 3 && !fwd) {
+                f |= F_BOUND;
+            }
+        }
+        lite.push(Lite {
+            ndx,
+            stop_val: x.stop_val,
+            flags: f,
+            ntype: if is_stop { 0 } else { x.ntype as u8 },
+            _pad: [0; 2],
+        });
+    }
+    lite
+}
+
+/// `calc_orf_gc` directly over `Lite`, returning per-node `gc_cont`.
+pub fn calc_orf_gc_lite(enc: &EncSeq, lite: &[crate::mscore::Lite]) -> Vec<f64> {
+    use crate::mscore::{F_FWD, F_STOP};
+    let seq = &enc.seq;
+    let nn = lite.len();
+    let mut out = vec![0.0f64; nn];
+    let mut gc = [0.0f64; 3];
+    let mut last = [0i32; 3];
+    for i in (0..nn).rev() {
+        let l = &lite[i];
+        if l.flags & F_FWD == 0 {
+            continue;
+        }
+        let fr = (l.ndx % 3) as usize;
+        if l.flags & F_STOP != 0 {
+            last[fr] = l.ndx;
+            let x = l.ndx as usize;
+            gc[fr] = (is_gc(seq, x) + is_gc(seq, x + 1) + is_gc(seq, x + 2)) as f64;
+        } else {
+            let mut j = last[fr] - 3;
+            while j >= l.ndx {
+                let ju = j as usize;
+                gc[fr] += (is_gc(seq, ju) + is_gc(seq, ju + 1) + is_gc(seq, ju + 2)) as f64;
+                j -= 3;
+            }
+            let gsize = (((l.stop_val - l.ndx).abs() as f64) + 3.0) as f32 as f64;
+            out[i] = gc[fr] / gsize;
+            last[fr] = l.ndx;
+        }
+    }
+    gc = [0.0; 3];
+    for i in 0..nn {
+        let l = &lite[i];
+        if l.flags & F_FWD != 0 {
+            continue;
+        }
+        let fr = (l.ndx % 3) as usize;
+        if l.flags & F_STOP != 0 {
+            last[fr] = l.ndx;
+            let x = l.ndx;
+            gc[fr] = (is_gc(seq, x as usize) + is_gc(seq, (x - 1) as usize) + is_gc(seq, (x - 2) as usize)) as f64;
+        } else {
+            let mut j = last[fr] + 3;
+            while j <= l.ndx {
+                let ju = j as usize;
+                gc[fr] += (is_gc(seq, ju) + is_gc(seq, ju + 1) + is_gc(seq, ju + 2)) as f64;
+                j += 3;
+            }
+            let gsize = (((l.stop_val - l.ndx).abs() as f64) + 3.0) as f32 as f64;
+            out[i] = gc[fr] / gsize;
+            last[fr] = l.ndx;
+        }
+    }
+    out
+}
+
 /// One (strand, frame) of the upstream add_nodes loop: job = strand_index*3 + frame.
 fn scan_nodes(enc: &EncSeq, closed: bool, masks: &[Mask], tt: i32, job: usize, nodes: &mut Vec<Cand>) {
     let slen = enc.slen as i32;
     let tab = tables(tt);
-    let (strand, s): (i32, &[u8]) = if job < 3 { (1, &enc.seq) } else { (-1, &enc.rseq) };
+    let stop_tab = &tab.stop;
+    let start_tab = &tab.start;
+    let fwd = job < 3;
+    let strand: i32 = if fwd { 1 } else { -1 };
+    let s: &[u8] = if fwd { &enc.seq } else { &enc.rseq };
     let fsel = (job % 3) as i32;
-    let mut last = [0i32; 3];
-    let mut saw_start = [false; 3];
-    let mut min_dist = [MIN_EDGE_GENE; 3];
     let slmod = slen % 3;
-    for i in 0..3 {
-        let k = ((i + slmod) % 3) as usize;
-        last[k] = slen + i;
-        saw_start[(i % 3) as usize] = false;
-        min_dist[(i % 3) as usize] = MIN_EDGE_GENE;
-        if !closed {
-            while last[k] + 2 > slen - 1 {
-                last[k] -= 3;
-            }
+    // Direct initial last_f matching upstream's `k = (i + slmod) % 3; last[k] = slen + i`.
+    let off_i = (fsel - slmod).rem_euclid(3);
+    let mut last_f = slen + off_i;
+    if !closed {
+        while last_f + 2 > slen - 1 {
+            last_f -= 3;
         }
     }
-    let is_stop_at = |p: i32| -> bool { tab.stop[codon(s, p as usize)] };
-    let f = fsel as usize;
+    let mut saw_f = false;
+    let mut min_d = MIN_EDGE_GENE;
+    let has_masks = !masks.is_empty();
     let mut i = slen - 3;
     if i >= 0 {
         i -= (i - fsel).rem_euclid(3);
     }
     while i >= 0 {
         let cd = codon(s, i as usize);
-        if tab.stop[cd] {
-            if saw_start[f] {
-                let edge = !is_stop_at(last[f]) as i32;
-                if strand == 1 {
-                    nodes.push(cand(last[f], strand, i, STOP, edge));
+        if stop_tab[cd] {
+            if saw_f {
+                let edge = !stop_tab[codon(s, last_f as usize)] as i32;
+                if fwd {
+                    nodes.push(cand(last_f, 1, i, STOP, edge));
                 } else {
-                    nodes.push(cand(slen - last[f] - 1, strand, slen - i - 1, STOP, edge));
+                    nodes.push(cand(slen - last_f - 1, -1, slen - i - 1, STOP, edge));
                 }
             }
-            min_dist[f] = MIN_GENE;
-            last[f] = i;
-            saw_start[f] = false;
+            min_d = MIN_GENE;
+            last_f = i;
+            saw_f = false;
             i -= 3;
             continue;
         }
-        if last[f] >= slen {
+        if last_f >= slen {
             i -= 3;
             continue;
         }
-        let (cx, cy) = if strand == 1 { (i, last[f]) } else { (slen - last[f] - 1, slen - i - 1) };
         let mut ty = -1;
-        if tab.start[cd] && (last[f] - i + 3) >= min_dist[f] && !cross_mask(cx, cy, masks) {
-            // is_atg / is_gtg / is_ttg order
-            if cd == 0b01_11_00 {
-                ty = ATG;
-            } else if cd == 0b01_11_01 {
-                ty = GTG;
-            } else if cd == 0b01_11_11 {
-                ty = TTG;
+        if start_tab[cd] && (last_f - i + 3) >= min_d {
+            let masked = if has_masks {
+                let (cx, cy) = if fwd { (i, last_f) } else { (slen - last_f - 1, slen - i - 1) };
+                cross_mask(cx, cy, masks)
+            } else {
+                false
+            };
+            if !masked {
+                if cd == 0b01_11_00 {
+                    ty = ATG;
+                } else if cd == 0b01_11_01 {
+                    ty = GTG;
+                } else if cd == 0b01_11_11 {
+                    ty = TTG;
+                }
             }
         }
         if ty >= 0 {
-            if strand == 1 {
-                nodes.push(cand(i, strand, last[f], ty, 0));
+            if fwd {
+                nodes.push(cand(i, 1, last_f, ty, 0));
             } else {
-                nodes.push(cand(slen - i - 1, strand, slen - last[f] - 1, ty, 0));
+                nodes.push(cand(slen - i - 1, -1, slen - last_f - 1, ty, 0));
             }
-            saw_start[f] = true;
-        } else if i <= 2 && !closed && (last[f] - i) > MIN_EDGE_GENE && !cross_mask(cx, cy, masks) {
-            if strand == 1 {
-                nodes.push(cand(i, strand, last[f], ATG, 1));
+            saw_f = true;
+        } else if i <= 2 && !closed && (last_f - i) > MIN_EDGE_GENE {
+            let masked = if has_masks {
+                let (cx, cy) = if fwd { (i, last_f) } else { (slen - last_f - 1, slen - i - 1) };
+                cross_mask(cx, cy, masks)
             } else {
-                nodes.push(cand(slen - i - 1, strand, slen - last[f] - 1, ATG, 1));
+                false
+            };
+            if !masked {
+                if fwd {
+                    nodes.push(cand(i, 1, last_f, ATG, 1));
+                } else {
+                    nodes.push(cand(slen - i - 1, -1, slen - last_f - 1, ATG, 1));
+                }
+                saw_f = true;
             }
-            saw_start[f] = true;
         }
         i -= 3;
     }
     let i = fsel;
-    if saw_start[f] {
-        let edge = !is_stop_at(last[f]) as i32;
-        if strand == 1 {
-            nodes.push(cand(last[f], strand, i - 6, STOP, edge));
+    if saw_f {
+        let edge = !stop_tab[codon(s, last_f as usize)] as i32;
+        if fwd {
+            nodes.push(cand(last_f, strand, i - 6, STOP, edge));
         } else {
-            nodes.push(cand(slen - last[f] - 1, strand, slen - i + 5, STOP, edge));
+            nodes.push(cand(slen - last_f - 1, strand, slen - i + 5, STOP, edge));
         }
     }
 }
@@ -627,6 +746,53 @@ pub struct CodingChains {
 }
 
 impl CodingChains {
+    pub fn new_lite(lite: &[crate::mscore::Lite], hexf: &[u16], hexr: &[u16]) -> CodingChains {
+        use crate::mscore::{F_FWD, F_STOP};
+        let mut terms: [Vec<u16>; 6] = Default::default();
+        let mut events: [Vec<[u32; 2]>; 6] = Default::default();
+        let nn = lite.len();
+        let mut last = [0i32; 3];
+        for i in (0..nn).rev() {
+            let l = &lite[i];
+            if l.flags & F_FWD == 0 {
+                continue;
+            }
+            let fr = (l.ndx % 3) as usize;
+            if l.flags & F_STOP != 0 {
+                last[fr] = l.ndx;
+                events[fr].push([terms[fr].len() as u32, u32::MAX]);
+            } else {
+                let mut j = last[fr] - 3;
+                while j >= l.ndx {
+                    terms[fr].push(hexf[j as usize]);
+                    j -= 3;
+                }
+                events[fr].push([terms[fr].len() as u32, i as u32]);
+                last[fr] = l.ndx;
+            }
+        }
+        for (i, l) in lite.iter().enumerate() {
+            if l.flags & F_FWD != 0 {
+                continue;
+            }
+            let fr = (l.ndx % 3) as usize;
+            let c = 3 + fr;
+            if l.flags & F_STOP != 0 {
+                last[fr] = l.ndx;
+                events[c].push([terms[c].len() as u32, u32::MAX]);
+            } else {
+                let mut j = last[fr] + 3;
+                while j <= l.ndx {
+                    terms[c].push(hexr[j as usize]);
+                    j += 3;
+                }
+                events[c].push([terms[c].len() as u32, i as u32]);
+                last[fr] = l.ndx;
+            }
+        }
+        CodingChains { terms, events }
+    }
+
     pub fn new(nod: &[Node], hexf: &[u16], hexr: &[u16]) -> CodingChains {
         let mut terms: [Vec<u16>; 6] = Default::default();
         let mut events: [Vec<[u32; 2]>; 6] = Default::default();
@@ -675,6 +841,13 @@ impl CodingChains {
     pub fn run_multi(&self, dc_all: &[f64], mids: &[i32], out: &mut [f64], nn: usize) {
         for c in 0..6 {
             crate::simd::chain_multi(&self.terms[c], &self.events[c], dc_all, mids, out, nn);
+        }
+    }
+
+    /// Raw sums for `nm` (1..=16) contiguous columns of a transposed `[4096][stride]` table.
+    pub fn run_contig(&self, dc_t: &[f64], stride: usize, col0: usize, nm: usize, out: &mut [f64], nn: usize) {
+        for c in 0..6 {
+            crate::simd::chain_contig(&self.terms[c], &self.events[c], dc_t, stride, col0, nm, out, nn);
         }
     }
 
@@ -960,11 +1133,57 @@ pub fn rbs_masks(enc: &EncSeq, n: &Node, out: &mut Vec<(u32, u32)>) {
     }
 }
 
+/// Compact model-independent RBS candidate LUT indices for one `Lite` start node.
+pub fn rbs_lut_indices_lite(enc: &EncSeq, l: &crate::mscore::Lite, k: u32, out: &mut Vec<u16>, slow: &mut Vec<crate::simd::MaskSlow>) {
+    let slen = enc.slen as i32;
+    let lut = sd_lut();
+    let mut push = |seq: &[u8], j: i32, st: i32| {
+        if j >= 0 {
+            let p = j as usize;
+            let pat = ((seq[p] == A) as usize)
+                | (((seq[p + 1] == G) as usize) << 1)
+                | (((seq[p + 2] == G) as usize) << 2)
+                | (((seq[p + 3] == A) as usize) << 3)
+                | (((seq[p + 4] == G) as usize) << 4)
+                | (((seq[p + 5] == G) as usize) << 5);
+            let idx = ((st - j - 6) as usize) * 64 + pat;
+            let (a, b) = lut[idx];
+            if (a | b) & !1 != 0 {
+                out.push(idx as u16);
+            }
+        } else {
+            let a = shine_dalgarno_exact_mask(seq, j, st);
+            let b = shine_dalgarno_mm_mask(seq, j, st);
+            if (a | b) & !1 != 0 {
+                slow.push(crate::simd::MaskSlow { k, am: a, bm: b });
+            }
+        }
+    };
+    if l.flags & crate::mscore::F_FWD != 0 {
+        let mut j = l.ndx - 20;
+        while j <= l.ndx - 6 {
+            if j >= 0 {
+                push(&enc.seq, j, l.ndx);
+            }
+            j += 1;
+        }
+    } else {
+        let st = slen - 1 - l.ndx;
+        let mut j = slen - l.ndx - 21;
+        while j <= slen - l.ndx - 7 {
+            if j < slen {
+                push(&enc.rseq, j, st);
+            }
+            j += 1;
+        }
+    }
+}
+
 /// Exhaustive table of the SD candidate masks: for pos >= 0 both mask
 /// functions depend only on d = start - pos (6..=20) and the 6-bit pattern of
 /// positions matching AGGAGG, so they are tabulated by running the literal
 /// functions on synthetic sequences.
-fn sd_lut() -> &'static [(u32, u32)] {
+pub fn sd_lut() -> &'static [(u32, u32)] {
     static L: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let mut v = Vec::with_capacity(15 * 64);
@@ -1066,17 +1285,6 @@ pub fn rbs_score(enc: &EncSeq, nod: &mut [Node], tinf: &Training) {
     }
 }
 
-#[inline(always)]
-fn max_rb_of(tinf: &Training, n: &Node) -> i32 {
-    if tinf.rbs_wt[n.rbs[0] as usize] > tinf.rbs_wt[n.rbs[1] as usize] + 1.0 || n.rbs[1] == 0 {
-        n.rbs[0]
-    } else if tinf.rbs_wt[n.rbs[0] as usize] < tinf.rbs_wt[n.rbs[1] as usize] - 1.0 || n.rbs[0] == 0 {
-        n.rbs[1]
-    } else {
-        dmax(n.rbs[0] as f64, n.rbs[1] as f64) as i32
-    }
-}
-
 fn finalize_ups_comp(tinf: &mut Training) {
     for i in 0..32 {
         let mut sum = 0.0f64;
@@ -1112,6 +1320,19 @@ fn finalize_ups_comp(tinf: &mut Training) {
     }
 }
 
+#[inline(always)]
+fn max_rb_pair(rbs_wt: &[f64; 28], r0: u8, r1: u8) -> usize {
+    let w0 = rbs_wt[r0 as usize];
+    let w1 = rbs_wt[r1 as usize];
+    if w0 > w1 + 1.0 || r1 == 0 {
+        r0 as usize
+    } else if w0 < w1 - 1.0 || r0 == 0 {
+        r1 as usize
+    } else {
+        r0.max(r1) as usize
+    }
+}
+
 pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
     let nn = nod.len();
     let slen = enc.slen as i32;
@@ -1121,11 +1342,39 @@ pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
     tinf.rbs_wt = [0.0; 28];
     tinf.ups_comp = [[0.0; 4]; 32];
     let mut tbg = [0.0f64; 3];
+    // Pack only the fields read in the 10-iteration loop (16 bytes vs 176-byte Node)
+    // split by strand to eliminate strand checks and maximize L1/L2 cache density.
+    #[derive(Clone, Copy)]
+    struct SdItem {
+        cscore: f64,
+        ndx: i32,
+        r0: u8,
+        r1: u8,
+        ntype: u8, // 0..2 start, 3 STOP
+        fr: u8,
+    }
+    let mut fwd = Vec::with_capacity(nn / 2);
+    let mut rev = Vec::with_capacity(nn / 2);
     for n in nod {
-        if n.ntype == STOP {
-            continue;
+        if n.ntype != STOP {
+            tbg[n.ntype as usize] += 1.0;
+            if n.edge == 1 {
+                continue;
+            }
         }
-        tbg[n.ntype as usize] += 1.0;
+        let item = SdItem {
+            cscore: n.cscore,
+            ndx: n.ndx,
+            r0: n.rbs[0] as u8,
+            r1: n.rbs[1] as u8,
+            ntype: n.ntype as u8,
+            fr: (n.ndx % 3) as u8,
+        };
+        if n.strand == 1 {
+            fwd.push(item);
+        } else {
+            rev.push(item);
+        }
     }
     let mut sum = 0.0;
     for x in tbg {
@@ -1136,11 +1385,10 @@ pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
     }
     for i in 0..10 {
         let mut rbg = [0.0f64; 28];
-        for n in nod {
-            if n.ntype == STOP || n.edge == 1 {
-                continue;
+        for it in fwd.iter().chain(rev.iter()) {
+            if it.ntype != STOP as u8 {
+                rbg[max_rb_pair(&tinf.rbs_wt, it.r0, it.r1)] += 1.0;
             }
-            rbg[max_rb_of(tinf, n) as usize] += 1.0;
         }
         sum = 0.0;
         for x in rbg {
@@ -1151,51 +1399,76 @@ pub fn train_starts_sd(enc: &EncSeq, nod: &[Node], tinf: &mut Training) {
         }
         let mut rreal = [0.0f64; 28];
         let mut treal = [0.0f64; 3];
-        for pass in 0..2 {
+        let mut w_rbs_tab = [0.0f64; 28];
+        for (slot, &w) in w_rbs_tab.iter_mut().zip(tinf.rbs_wt.iter()) {
+            *slot = wt * w;
+        }
+        let w_ty_tab = [wt * tinf.type_wt[0], wt * tinf.type_wt[1], wt * tinf.type_wt[2]];
+        // Forward pass
+        {
             let mut best = [0.0f64; 3];
             let mut bndx = [-1i32; 3];
-            let mut rbs = [0i32; 3];
-            let mut ty = [0i32; 3];
-            let strand: i32 = if pass == 0 { 1 } else { -1 };
-            let mut step = |j: usize| {
-                let n = &nod[j];
-                if n.ntype != STOP && n.edge == 1 {
-                    return;
-                }
-                let fr = (n.ndx % 3) as usize;
-                if n.ntype == STOP && n.strand == strand {
-                    if best[fr] >= sthresh && nod[bndx[fr] as usize].ndx % 3 == fr as i32 {
-                        rreal[rbs[fr] as usize] += 1.0;
-                        treal[ty[fr] as usize] += 1.0;
+            let mut rbs = [0usize; 3];
+            let mut ty = [0usize; 3];
+            for it in &fwd {
+                let fr = it.fr as usize;
+                if it.ntype == STOP as u8 {
+                    if best[fr] >= sthresh && bndx[fr] >= 0 && (bndx[fr] % 3) as usize == fr {
+                        rreal[rbs[fr]] += 1.0;
+                        treal[ty[fr]] += 1.0;
                         if i == 9 {
-                            let s = if strand == 1 { &enc.seq } else { &enc.rseq };
-                            count_upstream_composition(s, slen, strand, nod[bndx[fr] as usize].ndx, tinf);
+                            count_upstream_composition(&enc.seq, slen, 1, bndx[fr], tinf);
                         }
                     }
                     best[fr] = 0.0;
                     bndx[fr] = -1;
                     rbs[fr] = 0;
                     ty[fr] = 0;
-                } else if n.strand == strand {
-                    let max_rb = max_rb_of(tinf, n);
-                    let w_rbs = wt * tinf.rbs_wt[max_rb as usize];
-                    let w_ty = wt * tinf.type_wt[n.ntype as usize];
-                    if n.cscore + w_rbs + w_ty >= best[fr] {
-                        best[fr] = n.cscore + w_rbs;
+                } else {
+                    let max_rb = max_rb_pair(&tinf.rbs_wt, it.r0, it.r1);
+                    let w_rbs = w_rbs_tab[max_rb];
+                    let w_ty = w_ty_tab[it.ntype as usize];
+                    if it.cscore + w_rbs + w_ty >= best[fr] {
+                        best[fr] = it.cscore + w_rbs;
                         best[fr] += w_ty;
-                        bndx[fr] = j as i32;
-                        ty[fr] = n.ntype;
+                        bndx[fr] = it.ndx;
+                        ty[fr] = it.ntype as usize;
                         rbs[fr] = max_rb;
                     }
                 }
-            };
-            if pass == 0 {
-                for j in 0..nn {
-                    step(j);
-                }
-            } else {
-                for j in (0..nn).rev() {
-                    step(j);
+            }
+        }
+        // Reverse pass
+        {
+            let mut best = [0.0f64; 3];
+            let mut bndx = [-1i32; 3];
+            let mut rbs = [0usize; 3];
+            let mut ty = [0usize; 3];
+            for it in rev.iter().rev() {
+                let fr = it.fr as usize;
+                if it.ntype == STOP as u8 {
+                    if best[fr] >= sthresh && bndx[fr] >= 0 && (bndx[fr] % 3) as usize == fr {
+                        rreal[rbs[fr]] += 1.0;
+                        treal[ty[fr]] += 1.0;
+                        if i == 9 {
+                            count_upstream_composition(&enc.rseq, slen, -1, bndx[fr], tinf);
+                        }
+                    }
+                    best[fr] = 0.0;
+                    bndx[fr] = -1;
+                    rbs[fr] = 0;
+                    ty[fr] = 0;
+                } else {
+                    let max_rb = max_rb_pair(&tinf.rbs_wt, it.r0, it.r1);
+                    let w_rbs = w_rbs_tab[max_rb];
+                    let w_ty = w_ty_tab[it.ntype as usize];
+                    if it.cscore + w_rbs + w_ty >= best[fr] {
+                        best[fr] = it.cscore + w_rbs;
+                        best[fr] += w_ty;
+                        bndx[fr] = it.ndx;
+                        ty[fr] = it.ntype as usize;
+                        rbs[fr] = max_rb;
+                    }
                 }
             }
         }
