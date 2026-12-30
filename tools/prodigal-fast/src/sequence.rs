@@ -271,8 +271,7 @@ enum ReaderSrc {
         len: usize,
     },
     GzFile {
-        path: String,
-        dec: flate2::read::MultiGzDecoder<std::io::BufReader<std::fs::File>>,
+        dec: Option<flate2::read::MultiGzDecoder<std::io::BufReader<std::fs::File>>>,
         buf: Vec<u8>,
         pos: usize,
         len: usize,
@@ -318,8 +317,7 @@ impl LineReader {
                         let dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, f));
                         Ok(LineReader {
                             src: ReaderSrc::GzFile {
-                                path: p.to_string(),
-                                dec,
+                                dec: Some(dec),
                                 buf: vec![0u8; STREAM_BUF],
                                 pos: 0,
                                 len: 0,
@@ -409,13 +407,23 @@ impl LineReader {
         match &mut self.src {
             ReaderSrc::Mem { pos, .. } => *pos = 0,
             ReaderSrc::PlainFile { file, pos, len, .. } => {
-                let _ = file.seek(SeekFrom::Start(0));
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    if self.read_err.is_none() {
+                        self.read_err = Some(e.to_string());
+                    }
+                }
                 *pos = 0;
                 *len = 0;
             }
-            ReaderSrc::GzFile { path, dec, pos, len, .. } => {
-                if let Ok(f) = std::fs::File::open(path.as_str()) {
-                    *dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, f));
+            ReaderSrc::GzFile { dec, pos, len, .. } => {
+                if let Some(d) = dec.take() {
+                    let mut f = d.into_inner().into_inner();
+                    if let Err(e) = f.seek(SeekFrom::Start(0)) {
+                        if self.read_err.is_none() {
+                            self.read_err = Some(e.to_string());
+                        }
+                    }
+                    *dec = Some(flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(64 * 1024, f)));
                 }
                 *pos = 0;
                 *len = 0;
@@ -514,9 +522,10 @@ impl LineReader {
             ReaderSrc::PlainFile { file, buf, pos, len } => {
                 Self::gets_buffered(file, buf, pos, len, &mut self.read_err)
             }
-            ReaderSrc::GzFile { dec, buf, pos, len, .. } => {
-                Self::gets_buffered(dec, buf, pos, len, &mut self.read_err)
-            }
+            ReaderSrc::GzFile { dec, buf, pos, len } => match dec.as_mut() {
+                Some(d) => Self::gets_buffered(d, buf, pos, len, &mut self.read_err),
+                None => None,
+            },
             ReaderSrc::Stream { reader, buf, pos, len } => {
                 Self::gets_buffered(reader, buf, pos, len, &mut self.read_err)
             }

@@ -1583,7 +1583,7 @@ pub fn find_best_upstream_motif(tinf: &Training, enc: &EncSeq, n: &mut Node, sta
                 0
             };
             let index = mer_ndx((i + 3) as usize, wseq, j as usize);
-            let score = tinf.mot_wt[mot_idx(i as usize, spacendx as usize, index)];
+            let score = tinf.mot_weight(mot_idx(i as usize, spacendx as usize, index));
             if score > max_sc {
                 max_sc = score;
                 max_spacendx = spacendx;

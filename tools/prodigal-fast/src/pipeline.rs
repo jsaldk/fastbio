@@ -691,6 +691,7 @@ impl Group {
         // group-local offsets, nn+1 entries (the device adds the group base)
         let sd = sd_lut();
         let mut cur_m = 0u64;
+        let mut r_slow = 0usize;
         for k in 0..nn {
             mask_off.push(cur_m);
             let s = self.mask_off[k] as usize;
@@ -701,12 +702,12 @@ impl Group {
                 masks.push(b);
                 cur_m += 1;
             }
-            for ms in &self.mask_slow {
-                if ms.k as usize == k {
-                    masks.push(ms.am);
-                    masks.push(ms.bm);
-                    cur_m += 1;
-                }
+            while r_slow < self.mask_slow.len() && self.mask_slow[r_slow].k as usize == k {
+                let ms = &self.mask_slow[r_slow];
+                masks.push(ms.am);
+                masks.push(ms.bm);
+                cur_m += 1;
+                r_slow += 1;
             }
         }
         mask_off.push(cur_m);

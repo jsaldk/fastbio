@@ -163,12 +163,13 @@ pub fn chain_multi(terms: &[u16], ev: &[[u32; 2]], dc: &[f64], mids: &[i32], out
     let nm = mids.len();
     assert!((1..=8).contains(&nm) && out.len() >= nm * nn);
     assert!(mids.iter().all(|&m| m >= 0 && (m as usize + 1) * 4096 <= dc.len()));
-    if let Some(&[end, _]) = ev.last() {
-        assert!(end as usize <= terms.len());
-    }
-    for &[_, node] in ev {
+    let mut prev_end = 0u32;
+    for &[end, node] in ev {
+        assert!(end >= prev_end && (end as usize) <= terms.len());
         assert!(node == u32::MAX || (node as usize) < nn);
+        prev_end = end;
     }
+    assert!(terms[..prev_end as usize].iter().all(|&t| (t as usize) < 4096));
     unsafe {
         pf_chain_multi(level(), terms.as_ptr(), ev.as_ptr(), ev.len(), dc.as_ptr(), mids.as_ptr(), nm as i32, out.as_mut_ptr(), nn)
     }
@@ -176,7 +177,8 @@ pub fn chain_multi(terms: &[u16], ev: &[[u32; 2]], dc: &[f64], mids: &[i32], out
 
 /// Run one coding chain for `nm` (1..=16) contiguous columns starting at `col0`
 /// of a transposed `[4096][stride]` table (with at least `col0 + 16 <= stride`
-/// or padded tail so vector loads stay strictly in bounds).
+/// when `nm > 8`, or `col0 + 8 <= stride` when `nm <= 8`, so both AVX2 and
+/// AVX-512 vector loads stay strictly in bounds).
 #[allow(clippy::too_many_arguments)]
 pub fn chain_contig(
     terms: &[u16],
@@ -189,14 +191,15 @@ pub fn chain_contig(
     nn: usize,
 ) {
     assert!((1..=16).contains(&nm) && out.len() >= nm * nn);
-    let pad_cols = if nm > 12 { 16 } else if nm > 8 { 12 } else if nm > 4 { 8 } else { 4 };
-    assert!(col0 + pad_cols.max(8) <= stride && dc_t.len() >= 4096 * stride);
-    if let Some(&[end, _]) = ev.last() {
-        assert!(end as usize <= terms.len());
-    }
-    for &[_, node] in ev {
+    let pad_cols = if nm > 8 { 16 } else { 8 };
+    assert!(col0 + pad_cols <= stride && dc_t.len() >= 4096 * stride);
+    let mut prev_end = 0u32;
+    for &[end, node] in ev {
+        assert!(end >= prev_end && (end as usize) <= terms.len());
         assert!(node == u32::MAX || (node as usize) < nn);
+        prev_end = end;
     }
+    assert!(terms[..prev_end as usize].iter().all(|&t| (t as usize) < 4096));
     unsafe {
         pf_chain_contig(
             level(),

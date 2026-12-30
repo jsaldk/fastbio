@@ -866,12 +866,12 @@ double pf_dprog_lite_score(
       uint32_t b = rs_ft[2 * cur_rs + 1];
       if (a < b) {
         double c_ft = c_i - 0.15 * st;
-        int32_t lim_base = 2 * sv_i - 4; /* nj <= sv_i - 3 - bnd + sv_i - 1 = 2*sv_i - 4 - bnd */
+        int64_t lim_base = 2 * (int64_t)sv_i - 4; /* nj <= sv_i - 3 - bnd + sv_i - 1 = 2*sv_i - 4 - bnd */
         for (uint32_t p = a; p < b; p++) {
           double s = ft_sc[p];
           if (s == -INFINITY) continue;
           int32_t nj = ft_ndx[p];
-          if (nj > lim_base - ft_bnd[p]) continue;
+          if ((int64_t)nj > lim_base - (int64_t)ft_bnd[p]) continue;
           double v = s + c_ft;
           int64_t jj = (int64_t)ft[p];
           if (v > best_v || (v == best_v && jj > best_j)) { best_v = v; best_j = jj; }

@@ -396,7 +396,13 @@ pub struct DqEntry {
     pub pos: i32,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OVLP_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct OvlpPlan {
+    pub id: u64,
+    pub nn: usize,
     pub stops: Vec<OvlpStop>,
     pub cands: Vec<OvlpCand>,
 }
@@ -468,7 +474,7 @@ impl OvlpPlan {
                 stops.push(OvlpStop { stop: i as u32, off, end });
             }
         }
-        OvlpPlan { stops, cands }
+        OvlpPlan { id: NEXT_OVLP_ID.fetch_add(1, Ordering::Relaxed), nn: lite.len(), stops, cands }
     }
 }
 
@@ -771,6 +777,8 @@ pub struct DpScratch {
     d_rt_ft: MaxDeque,
     d_ft_ft: [MaxDequePos; 3],
     pub star_ptr: Vec<[i32; 3]>,
+    star_ovlp_id: u64,
+    star_nn: usize,
     pub score: Vec<f64>,
     pub traceb: Vec<i32>,
 }
@@ -785,6 +793,8 @@ impl DpScratch {
             self.star_ptr.resize(nn, [-1; 3]);
         }
         self.star_ptr[..nn].fill([-1; 3]);
+        self.star_ovlp_id = 0;
+        self.star_nn = nn;
     }
 }
 
@@ -802,6 +812,8 @@ impl Default for DpScratch {
             d_rt_ft: MaxDeque::new(),
             d_ft_ft: [MaxDequePos::new(), MaxDequePos::new(), MaxDequePos::new()],
             star_ptr: Vec::new(),
+            star_ovlp_id: 0,
+            star_nn: 0,
             score: Vec::new(),
             traceb: Vec::new(),
         }
@@ -1167,8 +1179,11 @@ pub fn dprog_lite_score(
     if dp.traceb.len() < nn {
         dp.traceb.resize(nn, -1);
     }
-    if dp.star_ptr.len() < nn {
-        dp.star_ptr.resize(nn, [-1; 3]);
+    assert_eq!(ovlp.nn, nn, "OvlpPlan node count mismatch");
+    if dp.star_ovlp_id != ovlp.id || dp.star_nn != nn {
+        dp.reset_star_ptr(nn);
+        dp.star_ovlp_id = ovlp.id;
+        dp.star_nn = nn;
     }
     let nft = plan.ft.len();
     let nrs = plan.rs.len();
