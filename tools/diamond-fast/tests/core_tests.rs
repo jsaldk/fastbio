@@ -697,23 +697,49 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         let err = gunzip(&trunc).expect_err("truncated 2nd gzip member must fail closed");
         assert!(err.contains("truncated"), "unexpected error: {err}");
 
+        // Corrupted payload in member 2 (bit 2 of byte 19 flips 'G' -> 'C' while staying valid DEFLATE/FASTA)
+        let mut bad_payload = both.clone();
+        bad_payload[m1.len() + 19] ^= 1 << 2;
+        let p_err = gunzip(&bad_payload).expect_err("corrupted gzip payload must fail CRC32");
+        assert!(p_err.contains("CRC32"), "unexpected payload error: {p_err}");
+
+        // Corrupted CRC32 trailer in member 2
+        let mut bad_crc = both.clone();
+        let crc_idx = bad_crc.len() - 8;
+        bad_crc[crc_idx] ^= 0x01;
+        let c_err = gunzip(&bad_crc).expect_err("bad gzip CRC32 trailer must fail closed");
+        assert!(c_err.contains("CRC32"), "unexpected crc error: {c_err}");
+
+        // Corrupted ISIZE trailer in member 2
+        let mut bad_isize = both.clone();
+        let isz_idx = bad_isize.len() - 4;
+        bad_isize[isz_idx] ^= 0x01;
+        let i_err = gunzip(&bad_isize).expect_err("bad gzip ISIZE trailer must fail closed");
+        assert!(i_err.contains("ISIZE"), "unexpected isize error: {i_err}");
+
         let dir = std::env::temp_dir().join(format!("df_trunc_gz_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let gz_path = dir.join("trunc_multi.fa.gz");
-        std::fs::write(&gz_path, &trunc).unwrap();
-        let f_err = match diamond_fast::fasta::load_fasta_threads(&gz_path, 4, false) {
-            Ok(_) => panic!("load_fasta_threads must fail closed on truncated multi-member gzip"),
-            Err(e) => e,
-        };
-        assert!(f_err.contains("truncated"), "unexpected fasta error: {f_err}");
+        for (name, bytes, needle) in [
+            ("trunc_multi.fa.gz", &trunc, "truncated"),
+            ("bad_payload.fa.gz", &bad_payload, "CRC32"),
+            ("bad_crc.fa.gz", &bad_crc, "CRC32"),
+            ("bad_isize.fa.gz", &bad_isize, "ISIZE"),
+        ] {
+            let gz_path = dir.join(name);
+            std::fs::write(&gz_path, bytes).unwrap();
+            let f_err = match diamond_fast::fasta::load_fasta_threads(&gz_path, 4, false) {
+                Ok(_) => panic!("load_fasta_threads must fail closed on {name}"),
+                Err(e) => e,
+            };
+            assert!(f_err.contains(needle), "{name}: unexpected fasta error: {f_err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Dense match cap (>65,536 POST-PRUNE buffered seed matches in batch 1 under --more-sensitive):
-    // 5 identical query copies against 512 near-identical targets guarantees >=66,415 post-prune
-    // buffered matches in batch 1 (forcing scalar fallback), followed by batch 2 (88 targets,
-    // ordinary AVX2 batch). Asserts actual fallback >= 1, subsequent AVX2 batch >= 1, combined
-    // matches+sorted allocation <= 2 MiB, and exact bit/order parity vs scalar.
+    // Dense match cap (>65,536 POST-PRUNE buffered seed matches in batch 1 under --more-sensitive)
+    // followed by batch 2 with 503 targets (~65,465 post-prune matches, exercising n_matches+1024
+    // clamp to DF_AVX2_MAX_BATCH_MATCHES=65,536 in the sort scratch allocator). Asserts actual
+    // fallback >= 1, subsequent AVX2 batch >= 1, combined matches+sorted <= 2 MiB, and exact parity.
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         let aa = b"ARNDCQEGHILKMFPSTWYV";
@@ -736,7 +762,7 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         let qset = parse_fasta_bytes(q_fa.as_bytes()).unwrap();
 
         let mut t_fa = String::new();
-        for i in 0..600usize {
+        for i in 0..1015usize {
             let mut s = base.clone();
             let slen = s.len();
             s[i % slen] = aa[(i + 7) % 20];
@@ -783,11 +809,12 @@ fn test_parallel_fasta_truncation_and_dense_match_cap() {
         }
         assert!(fallbacks >= 1, "dense batch 1 must trigger >=1 scalar fallback after prev-residue pruning, got {fallbacks}");
         assert!(normal_batches >= 1, "ordinary batch 2 must execute >=1 AVX2 batch after fallback, got {normal_batches}");
-        assert!(
-            peak_bytes <= 2 * 1024 * 1024,
-            "combined matches+sorted scratch must stay <= 2 MiB, got {peak_bytes} bytes"
+        assert_eq!(
+            peak_bytes,
+            2 * 1024 * 1024,
+            "1015-target batch 2 (~65,465 matches) must clamp sorted scratch to exact 2 MiB combined bound, got {peak_bytes}"
         );
-        assert_eq!(hits_scalar.len(), 3000);
+        assert_eq!(hits_scalar.len(), 5075);
         assert_eq!(hits_scalar, hits_avx2, "dense-cap fallback must be bit-exact and order-exact vs scalar");
     }
 }
