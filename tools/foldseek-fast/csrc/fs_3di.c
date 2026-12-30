@@ -86,18 +86,61 @@ static inline void dense(const float *in, int nin, const float *wgt, const float
     for (int j = 0; j < nout; j++) out[j] = tmp[j];
 }
 
-void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const double *c_, double *cb_, uint8_t *states) {
-    if (len <= 0) return;
+int TDI_FN(fs_threedi_with_alloc)(
+    int len,
+    const double *ca_,
+    const double *n_,
+    const double *c_,
+    double *cb_,
+    uint8_t *states,
+    void *(*alloc_fn)(size_t)
+) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!ca_ || !n_ || !c_ || !cb_ || !states || !alloc_fn) return -1;
     const d3 *ca = (const d3 *)ca_, *n = (const d3 *)n_, *c = (const d3 *)c_;
     d3 *cb = (d3 *)cb_;
 
-    int *partner = (int *)malloc(sizeof(int) * (size_t)(len + 1));
-    uint8_t *mask = (uint8_t *)malloc((size_t)(len + 1));
-    uint8_t *mcopy = (uint8_t *)malloc((size_t)(len + 1));
-    double *vcx = (double *)malloc(sizeof(double) * (size_t)(len + 1));
-    double *vcy = (double *)malloc(sizeof(double) * (size_t)(len + 1));
-    double *vcz = (double *)malloc(sizeof(double) * (size_t)(len + 1));
-    double (*feat)[10] = malloc(sizeof(double) * 10 * (size_t)(len + 1));
+    /* Stack-backed scratch for common chain lengths (<= 512, ~65 KiB < 128 KiB musl thread stack)
+     * eliminates 7 malloc/free per chain; precomputing unit CA differences once (adapted from
+     * foldseek-golf 23a15c17) cuts 4x sqrt/norm. */
+    enum { STACK_CAP = 512 };
+    int s_partner[STACK_CAP];
+    uint8_t s_mask[STACK_CAP], s_mcopy[STACK_CAP];
+    double s_vcx[STACK_CAP], s_vcy[STACK_CAP], s_vcz[STACK_CAP];
+    d3 s_u[STACK_CAP];
+    double s_feat[STACK_CAP][10];
+
+    int *partner = s_partner;
+    uint8_t *mask = s_mask, *mcopy = s_mcopy;
+    double *vcx = s_vcx, *vcy = s_vcy, *vcz = s_vcz;
+    d3 *uvec = s_u;
+    double (*feat)[10] = s_feat;
+    void *heap_buf = NULL;
+
+    if (len > STACK_CAP) {
+        size_t sz = (size_t)len;
+        if (sz > (SIZE_MAX - 64) / (16 * sizeof(double) + sizeof(int) + 2)) return -1;
+        size_t off_mask  = ((sz * sizeof(int) + 7) & ~(size_t)7);
+        size_t off_mcopy = off_mask + ((sz + 7) & ~(size_t)7);
+        size_t off_vcx   = off_mcopy + ((sz + 7) & ~(size_t)7);
+        size_t off_vcy   = off_vcx + sz * sizeof(double);
+        size_t off_vcz   = off_vcy + sz * sizeof(double);
+        size_t off_uvec  = off_vcz + sz * sizeof(double);
+        size_t off_feat  = off_uvec + sz * sizeof(d3);
+        size_t total     = off_feat + sz * 10 * sizeof(double);
+        heap_buf = alloc_fn(total);
+        if (!heap_buf) return -1;
+        uint8_t *base = (uint8_t *)heap_buf;
+        partner = (int *)base;
+        mask    = base + off_mask;
+        mcopy   = base + off_mcopy;
+        vcx     = (double *)(base + off_vcx);
+        vcy     = (double *)(base + off_vcy);
+        vcz     = (double *)(base + off_vcz);
+        uvec    = (d3 *)(base + off_uvec);
+        feat    = (double (*)[10])(base + off_feat);
+    }
 
     for (int i = 0; i < len; i++) {
         partner[i] = -1;
@@ -107,6 +150,14 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
         vcy[i] = cb[i].y;
         vcz[i] = cb[i].z;
         mask[i] = !(isnan(ca[i].x) || isnan(c[i].x) || isnan(n[i].x));
+    }
+
+    for (int i = 0; i < len - 1; i++) {
+        if (mask[i] && mask[i + 1]) {
+            uvec[i] = d3norm(d3sub(ca[i + 1], ca[i]));
+        } else {
+            uvec[i].x = 0.0; uvec[i].y = 0.0; uvec[i].z = 0.0;
+        }
     }
 
     /* Squared distance is strictly monotonic with sqrt -> identical nearest partner without sqrt calls. */
@@ -132,10 +183,10 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
     for (int i = 1; i < len - 1; i++) {
         int j = partner[i];
         if (mcopy[i - 1] && mcopy[i] && mcopy[i + 1] && j >= 1 && mcopy[j - 1] && mcopy[j] && mcopy[j + 1]) {
-            d3 u1 = d3norm(d3sub(ca[i], ca[i - 1]));
-            d3 u2 = d3norm(d3sub(ca[i + 1], ca[i]));
-            d3 u3 = d3norm(d3sub(ca[j], ca[j - 1]));
-            d3 u4 = d3norm(d3sub(ca[j + 1], ca[j]));
+            d3 u1 = uvec[i - 1];
+            d3 u2 = uvec[i];
+            d3 u3 = uvec[j - 1];
+            d3 u4 = uvec[j];
             d3 u5 = d3norm(d3sub(ca[j], ca[i]));
             double *f = feat[i];
             f[0] = d3dot(u1, u2);
@@ -178,11 +229,10 @@ void TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const doub
         states[i] = st;
     }
 
-    free(partner);
-    free(mask);
-    free(mcopy);
-    free(vcx);
-    free(vcy);
-    free(vcz);
-    free(feat);
+    if (heap_buf) free(heap_buf);
+    return 0;
+}
+
+int TDI_FN(fs_threedi)(int len, const double *ca_, const double *n_, const double *c_, double *cb_, uint8_t *states) {
+    return TDI_FN(fs_threedi_with_alloc)(len, ca_, n_, c_, cb_, states, malloc);
 }

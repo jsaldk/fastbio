@@ -2,7 +2,7 @@ use foldseek_fast::align::align_hits;
 use foldseek_fast::cli::{parse_args, usage_main, Command, VERSION};
 use foldseek_fast::cluster::{run_clustering, write_cluster_db, write_easy_cluster_outputs};
 use foldseek_fast::fsdb::{is_foldseek_db, load_structures, load_structures_opts, read_foldseek_db_opts, write_foldseek_db};
-use foldseek_fast::output::{read_aln_db, write_aln_db, write_m8};
+use foldseek_fast::output::{read_aln_db_opts, write_aln_db, write_m8, OutCol};
 use foldseek_fast::prefilter::run_prefilter;
 use foldseek_fast::util::effective_threads;
 use std::process::ExitCode;
@@ -122,6 +122,7 @@ fn run() -> Result<(), String> {
         }
         Command::ConvertAlis(cfg) => {
             let need_metrics = cfg.format_cols.iter().any(|c| c.needs_struct_metrics());
+            let need_raw = cfg.format_cols.contains(&OutCol::Raw);
             let threads = effective_threads(cfg.threads);
             let qdb = read_foldseek_db_opts(&cfg.query_db, need_metrics, threads)?;
             let tdb_owned;
@@ -131,7 +132,7 @@ fn run() -> Result<(), String> {
                 tdb_owned = read_foldseek_db_opts(&cfg.target_db, need_metrics, threads)?;
                 &tdb_owned
             };
-            let alns = read_aln_db(&cfg.aln_db, &qdb, tdb, need_metrics)?;
+            let alns = read_aln_db_opts(&cfg.aln_db, &qdb, tdb, need_metrics, need_raw)?;
             write_m8(&cfg.out_path, &qdb, tdb, &alns, cfg.format_mode, &cfg.format_cols)?;
             let _ = cfg.threads;
             if cfg.verbosity >= 3 {
