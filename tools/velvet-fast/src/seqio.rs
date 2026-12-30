@@ -114,6 +114,11 @@ fn is_plain_file(path: &str) -> Result<bool, String> {
     if path == "-" {
         return Ok(false);
     }
+    // Stat before opening so FIFOs and process substitutions (<(gzip -dc ...)) are never opened twice.
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
     let mut f = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
     let mut magic = [0u8; 2];
     let n = f

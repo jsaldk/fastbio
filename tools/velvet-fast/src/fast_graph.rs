@@ -406,12 +406,27 @@ impl UnitigGraph {
             }
             full.extend_from_slice(&kmer_seq);
 
-            let (first_i, first_f) = full[0];
-            let first_kmer = if first_f {
-                idx.keys[first_i as usize]
-            } else {
-                revcomp_u64(idx.keys[first_i as usize], k)
+            // Canonicalize linear unitig orientation independently of shard vs global key ordering
+            // so CPU sharded and GPU/-noHash globally-sorted indexes emit identical contig strands.
+            let orient_kmer = |(ki, kf): (u32, bool)| -> u64 {
+                if kf {
+                    idx.keys[ki as usize]
+                } else {
+                    revcomp_u64(idx.keys[ki as usize], k)
+                }
             };
+            let first_kmer_cand = orient_kmer(full[0]);
+            let rc_last_kmer = revcomp_u64(orient_kmer(*full.last().unwrap()), k);
+            if rc_last_kmer < first_kmer_cand {
+                full.reverse();
+                for (ki, kf) in &mut full {
+                    *kf = !*kf;
+                    node_fwd[*ki as usize] = *kf;
+                }
+            }
+
+            let (first_i, first_f) = full[0];
+            let first_kmer = orient_kmer((first_i, first_f));
             let mut seq = decode_kmer_codes(first_kmer, k);
             let mut cov_sum = idx.counts[first_i as usize] as u64;
             seq.reserve(full.len() - 1);
@@ -980,6 +995,16 @@ impl UnitigGraph {
         let orig_seq = self.nodes[r_id as usize].seq.clone();
         let orig_cov = self.nodes[r_id as usize].cov_sum;
         let orig_km = self.nodes[r_id as usize].kmer_count;
+        // Guard against stale snapshots when an earlier repeat unwind in the same pass deleted
+        // or rewired an adjacent repeat neighbor (Carbon P1).
+        if !self.nodes[r_id as usize].alive
+            || self.nodes[r_id as usize].rev_out != in_edges
+            || self.nodes[r_id as usize].fwd_out != out_edges
+            || in_edges.iter().any(|e| !self.nodes[e.to as usize].alive)
+            || out_edges.iter().any(|e| !self.nodes[e.to as usize].alive)
+        {
+            return;
+        }
         self.delete_node(r_id);
 
         let split_cov = orig_cov / (m as u64).max(1);
@@ -1113,19 +1138,18 @@ impl UnitigGraph {
             }
         }
 
-        let n_pairs = reads.len() / 2;
-        let n_threads = threads.clamp(1, 64).min(n_pairs.max(1));
+        let n_slots = reads.len().saturating_sub(1);
+        let n_threads = threads.clamp(1, 64).min(n_slots.max(1));
         let n_cands = cands.len();
         let tol = (ins_sd * 4).max(80);
         let lo_ins = (ins_length - tol).max(ku as i64);
         let hi_ins = ins_length + tol;
         let node_lens: Vec<i64> = self.nodes.iter().map(|n| n.seq.len() as i64).collect();
 
-        let scan_pairs = |p_start: usize, p_end: usize| -> Vec<[u32; 16]> {
+        let scan_pairs = |r_start: usize, r_end: usize| -> Vec<[u32; 16]> {
             let mut votes = vec![[0u32; 16]; n_cands];
-            for pi in p_start..p_end {
-                let i = pi * 2;
-                if i + 1 >= reads.len() || reads.is_mate2[i] || !reads.is_mate2[i + 1] {
+            for i in r_start..r_end {
+                if reads.is_mate2[i] || !reads.is_mate2[i + 1] {
                     continue;
                 }
                 let r1 = reads.read_codes(i);
@@ -1158,16 +1182,16 @@ impl UnitigGraph {
         };
 
         let mut total_votes = vec![[0u32; 16]; n_cands];
-        if n_threads <= 1 || n_pairs < 2048 {
-            total_votes = scan_pairs(0, n_pairs);
+        if n_threads <= 1 || n_slots < 4096 {
+            total_votes = scan_pairs(0, n_slots);
         } else {
-            let chunk = (n_pairs + n_threads - 1) / n_threads;
+            let chunk = (n_slots + n_threads - 1) / n_threads;
             let parts: Vec<Vec<[u32; 16]>> = thread::scope(|sc| {
                 let mut hs = Vec::with_capacity(n_threads);
                 for t in 0..n_threads {
                     let s = t * chunk;
-                    if s >= n_pairs { break; }
-                    let e = (s + chunk).min(n_pairs);
+                    if s >= n_slots { break; }
+                    let e = (s + chunk).min(n_slots);
                     hs.push(sc.spawn(move || scan_pairs(s, e)));
                 }
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1419,13 +1443,12 @@ fn estimate_insert_length(
         return None;
     }
 
-    let n_pairs = reads.len() / 2;
-    let n_threads = threads.clamp(1, 64).min(n_pairs.max(1));
-    let scan_ins = |p_start: usize, p_end: usize| -> Vec<i64> {
+    let n_slots = reads.len().saturating_sub(1);
+    let n_threads = threads.clamp(1, 64).min(n_slots.max(1));
+    let scan_ins = |r_start: usize, r_end: usize| -> Vec<i64> {
         let mut ins_list = Vec::new();
-        for pi in p_start..p_end {
-            let i = pi * 2;
-            if i + 1 >= reads.len() || reads.is_mate2[i] || !reads.is_mate2[i + 1] {
+        for i in r_start..r_end {
+            if reads.is_mate2[i] || !reads.is_mate2[i + 1] {
                 continue;
             }
             let r1 = reads.read_codes(i);
@@ -1446,16 +1469,16 @@ fn estimate_insert_length(
         ins_list
     };
 
-    let mut inserts: Vec<i64> = if n_threads <= 1 || n_pairs < 2048 {
-        scan_ins(0, n_pairs)
+    let mut inserts: Vec<i64> = if n_threads <= 1 || n_slots < 4096 {
+        scan_ins(0, n_slots)
     } else {
-        let chunk = (n_pairs + n_threads - 1) / n_threads;
+        let chunk = (n_slots + n_threads - 1) / n_threads;
         let parts: Vec<Vec<i64>> = thread::scope(|sc| {
             let mut hs = Vec::with_capacity(n_threads);
             for t in 0..n_threads {
                 let s = t * chunk;
-                if s >= n_pairs { break; }
-                let e = (s + chunk).min(n_pairs);
+                if s >= n_slots { break; }
+                let e = (s + chunk).min(n_slots);
                 hs.push(sc.spawn(move || scan_ins(s, e)));
             }
             hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1577,14 +1600,13 @@ fn scaffold_paired_end_fast(
 
     let max_dist = ins_length.max(200) + 4 * ins_sd.max(50);
     let c_lens: Vec<i64> = contigs.iter().map(|c| c.seq.len() as i64).collect();
-    let n_pairs = reads.len() / 2;
-    let n_threads = threads.clamp(1, 64).min(n_pairs.max(1));
+    let n_slots = reads.len().saturating_sub(1);
+    let n_threads = threads.clamp(1, 64).min(n_slots.max(1));
 
-    let scan_links = |p_start: usize, p_end: usize| -> BTreeMap<((usize, bool), (usize, bool)), (usize, i64)> {
+    let scan_links = |r_start: usize, r_end: usize| -> BTreeMap<((usize, bool), (usize, bool)), (usize, i64)> {
         let mut links: BTreeMap<((usize, bool), (usize, bool)), (usize, i64)> = BTreeMap::new();
-        for pi in p_start..p_end {
-            let i = pi * 2;
-            if i + 1 >= reads.len() || reads.is_mate2[i] || !reads.is_mate2[i + 1] {
+        for i in r_start..r_end {
+            if reads.is_mate2[i] || !reads.is_mate2[i + 1] {
                 continue;
             }
             let r1 = reads.read_codes(i);
@@ -1608,16 +1630,16 @@ fn scaffold_paired_end_fast(
     };
 
     let mut links: BTreeMap<((usize, bool), (usize, bool)), (usize, i64)> = BTreeMap::new();
-    if n_threads <= 1 || n_pairs < 2048 {
-        links = scan_links(0, n_pairs);
+    if n_threads <= 1 || n_slots < 4096 {
+        links = scan_links(0, n_slots);
     } else {
-        let chunk = (n_pairs + n_threads - 1) / n_threads;
+        let chunk = (n_slots + n_threads - 1) / n_threads;
         let parts: Vec<BTreeMap<((usize, bool), (usize, bool)), (usize, i64)>> = thread::scope(|sc| {
             let mut hs = Vec::with_capacity(n_threads);
             for t in 0..n_threads {
                 let s = t * chunk;
-                if s >= n_pairs { break; }
-                let e = (s + chunk).min(n_pairs);
+                if s >= n_slots { break; }
+                let e = (s + chunk).min(n_slots);
                 hs.push(sc.spawn(move || scan_links(s, e)));
             }
             hs.into_iter().map(|h| h.join().unwrap()).collect()
