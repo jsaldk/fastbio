@@ -1,5 +1,5 @@
 use crate::fastx::{open_mmap_chunks, ChunkData, FastxChunkReader, RawChunk, DEFAULT_CHUNK_BYTES};
-use crate::io::{compress_gzip_member, is_gzip_path, open_input, OutputWriter};
+use crate::io::{compress_gzip_member, is_gzip_path, open_input_with_threads, OutputWriter};
 use crossbeam_channel::bounded;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -48,7 +48,11 @@ where
     F: Fn(&S, &RawChunk, &mut Vec<u8>) -> Result<(), String> + Sync,
 {
     let gz_out = out_path != "-" && is_gzip_path(out_path);
-    let mut raw_out = OutputWriter::create_raw(out_path)?;
+    let mut raw_out: Box<dyn Write + Send> = if gz_out {
+        Box::new(OutputWriter::create_raw(out_path)?)
+    } else {
+        OutputWriter::create_direct(out_path)?
+    };
     let mut wrote_any = false;
 
     if let Some(hdr) = header {
@@ -90,7 +94,7 @@ where
                 }
                 continue;
             }
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, 1)?;
             let mut cr = FastxChunkReader::new(reader);
             while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
                 out_buf.clear();
@@ -163,7 +167,7 @@ where
                         break;
                     }
                 }
-                let reader = match open_input(path) {
+                let reader = match open_input_with_threads(path, threads) {
                     Ok(r) => r,
                     Err(e) => {
                         set_err(cancel_r, err_r, e);

@@ -1,3 +1,5 @@
+use crate::fastgz::open_fastgz_file;
+use flate2::bufread::MultiGzDecoder as BufMultiGzDecoder;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -5,6 +7,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 
 const IO_BUF_SIZE: usize = 1024 * 1024;
+const GZ_IN_BUF_SIZE: usize = 512 * 1024;
 
 pub fn compression_level(level: i32) -> Compression {
     let lv = if level < 0 { 5 } else { level.clamp(0, 9) as u32 };
@@ -35,14 +38,46 @@ impl<R: Read> Read for PrefixReader<R> {
 }
 
 /// Open an input file (or "-" for stdin) with automatic gzip magic detection.
+/// Uses `SEQKIT_GZ_BACKEND=flate2` to force legacy `flate2::bufread::MultiGzDecoder`, or the
+/// default FastGZ path (parallel multi-member/BGZF when `threads > 1`, direct `zlib-rs` + `crc32fast`
+/// streaming otherwise).
 pub fn open_input(path: &str) -> Result<Box<dyn Read + Send>, String> {
-    let mut raw: Box<dyn Read + Send> = if path == "-" {
-        Box::new(io::stdin())
-    } else {
-        let f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-        Box::new(BufReader::with_capacity(IO_BUF_SIZE, f))
-    };
+    open_input_with_threads(path, 1)
+}
 
+pub fn open_input_with_threads(path: &str, threads: usize) -> Result<Box<dyn Read + Send>, String> {
+    let use_flate2_legacy = std::env::var("SEQKIT_GZ_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("flate2"))
+        .unwrap_or(false);
+
+    if path != "-" {
+        let mut f = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+        let mut magic = [0u8; 2];
+        let mut filled = 0;
+        while filled < 2 {
+            match f.read(&mut magic[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read {}: {}", path, e)),
+            }
+        }
+        let is_gz = filled == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+        if is_gz && !use_flate2_legacy {
+            drop(f);
+            let f2 = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+            return open_fastgz_file(f2, threads.max(1));
+        }
+        drop(f);
+        let f2 = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+        let br = BufReader::with_capacity(GZ_IN_BUF_SIZE, f2);
+        if is_gz {
+            return Ok(Box::new(BufMultiGzDecoder::new(br)));
+        }
+        return Ok(Box::new(br));
+    }
+
+    let mut raw: Box<dyn Read + Send> = Box::new(io::stdin());
     let mut magic = [0u8; 2];
     let mut filled = 0;
     while filled < 2 {
@@ -110,6 +145,16 @@ impl OutputWriter {
             Box::new(f)
         };
         Ok(BufWriter::with_capacity(IO_BUF_SIZE, sink))
+    }
+
+    /// Direct unbuffered writer for callers that already batch 512 KiB-1 MiB output chunks.
+    pub fn create_direct(path: &str) -> Result<Box<dyn Write + Send>, String> {
+        if path == "-" {
+            Ok(Box::new(io::stdout()))
+        } else {
+            let f = File::create(path).map_err(|e| format!("create {}: {}", path, e))?;
+            Ok(Box::new(f))
+        }
     }
 
     pub fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {

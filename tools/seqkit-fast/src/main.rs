@@ -1,6 +1,10 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 mod cli;
 mod cmd;
+mod fastgz;
 mod fastx;
+mod hot_kernel;
 mod io;
 mod pipeline;
 mod seq_util;
