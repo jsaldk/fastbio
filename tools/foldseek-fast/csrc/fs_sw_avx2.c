@@ -274,3 +274,164 @@ fs_sw_end fs_sw_word_avx2(
     fs_sw_end r = {max, end_ref, end_q};
     return r;
 }
+
+/* ==================== Exact Banded Affine Traceback Row (AVX2 8 x i32) ====================
+ * Adapted from foldseek-golf (GPL-3.0-only, 23a15c17) prefix-max horizontal F recurrence:
+ * F[k] = max_{t<=k}(cand[t]) - k*ge, preserving 100% bit-identical i32 H/E/F and dp bits. */
+
+static inline __m256i shl1_i32_avx2(__m256i lo, __m256i x) {
+    return _mm256_alignr_epi8(x, _mm256_permute2x128_si256(lo, x, 0x21), 12);
+}
+static inline __m256i shl2_i32_avx2(__m256i lo, __m256i x) {
+    return _mm256_alignr_epi8(x, _mm256_permute2x128_si256(lo, x, 0x21), 8);
+}
+static inline __m256i shl4_i32_avx2(__m256i lo, __m256i x) {
+    return _mm256_permute2x128_si256(lo, x, 0x21);
+}
+
+void fs_tb_row_avx2(
+    int32_t j_lo,
+    int32_t j_hi,
+    int32_t u_start,
+    int32_t go,
+    int32_t ge,
+    int32_t cb,
+    const int16_t *rss,
+    const int16_t *raa,
+    int32_t dual,
+    const uint8_t *tss,
+    const uint8_t *taa,
+    const int32_t *hp,
+    int32_t *hc,
+    int32_t *ec,
+    uint8_t *dp_row
+) {
+    const int32_t TB_NEG_INF = -500000000;
+    int32_t rss_cb[ALPH];
+    for (int k = 0; k < ALPH; ++k) rss_cb[k] = (int32_t)rss[k] + cb;
+
+    int32_t u = u_start;
+    int32_t f_val = TB_NEG_INF;
+    {
+        int32_t sub = rss_cb[tss[j_lo]];
+        if (dual) sub += (int32_t)raa[taa[j_lo]];
+        int32_t diag = (j_lo == 0) ? TB_NEG_INF : (hp[u] + sub);
+        int32_t open_e = hp[u + 1] - go;
+        int32_t ext_e = ec[u + 1] - ge;
+        int32_t e_val = (ext_e >= open_e) ? ext_e : open_e;
+        uint8_t e_ext = (ext_e >= open_e) ? 1u : 0u;
+        int32_t h_val;
+        uint8_t h_src;
+        if (diag >= e_val && diag >= f_val) { h_val = diag; h_src = 0u; }
+        else if (e_val >= f_val)            { h_val = e_val; h_src = 1u; }
+        else                                { h_val = f_val; h_src = 2u; }
+        hc[u] = h_val;
+        ec[u] = e_val;
+        dp_row[u] = (uint8_t)(h_src | (e_ext << 2));
+        u++;
+    }
+
+    int32_t h_left = hc[u - 1];
+    int32_t j = j_lo + 1;
+
+    if (go >= ge && j + 8 <= j_hi + 1) {
+        const __m256i v_go   = _mm256_set1_epi32(go);
+        const __m256i v_ge   = _mm256_set1_epi32(ge);
+        const __m256i v_kge  = _mm256_setr_epi32(0, ge, 2*ge, 3*ge, 4*ge, 5*ge, 6*ge, 7*ge);
+        const __m256i v_min  = _mm256_set1_epi32(-2147483647 - 1);
+        const __m256i v_zero = _mm256_setzero_si256();
+        const __m256i v_1    = _mm256_set1_epi32(1);
+        const __m256i v_2    = _mm256_set1_epi32(2);
+        const __m256i v_4    = _mm256_set1_epi32(4);
+        const __m256i v_8    = _mm256_set1_epi32(8);
+        const __m128i sh_b4  = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+
+        for (; j + 8 <= j_hi + 1; j += 8, u += 8) {
+            __m256i v_sub;
+            if (dual) {
+                v_sub = _mm256_setr_epi32(
+                    rss_cb[tss[j + 0]] + (int32_t)raa[taa[j + 0]],
+                    rss_cb[tss[j + 1]] + (int32_t)raa[taa[j + 1]],
+                    rss_cb[tss[j + 2]] + (int32_t)raa[taa[j + 2]],
+                    rss_cb[tss[j + 3]] + (int32_t)raa[taa[j + 3]],
+                    rss_cb[tss[j + 4]] + (int32_t)raa[taa[j + 4]],
+                    rss_cb[tss[j + 5]] + (int32_t)raa[taa[j + 5]],
+                    rss_cb[tss[j + 6]] + (int32_t)raa[taa[j + 6]],
+                    rss_cb[tss[j + 7]] + (int32_t)raa[taa[j + 7]]);
+            } else {
+                v_sub = _mm256_setr_epi32(
+                    rss_cb[tss[j + 0]], rss_cb[tss[j + 1]], rss_cb[tss[j + 2]], rss_cb[tss[j + 3]],
+                    rss_cb[tss[j + 4]], rss_cb[tss[j + 5]], rss_cb[tss[j + 6]], rss_cb[tss[j + 7]]);
+            }
+
+            __m256i v_hp0   = _mm256_loadu_si256((const __m256i *)(hp + u));
+            __m256i v_hp1   = _mm256_loadu_si256((const __m256i *)(hp + u + 1));
+            __m256i v_ec1   = _mm256_loadu_si256((const __m256i *)(ec + u + 1));
+            __m256i v_diag  = _mm256_add_epi32(v_hp0, v_sub);
+            __m256i v_opene = _mm256_sub_epi32(v_hp1, v_go);
+            __m256i v_exte  = _mm256_sub_epi32(v_ec1, v_ge);
+            __m256i v_e     = _mm256_max_epi32(v_opene, v_exte);
+            __m256i v_eext  = _mm256_andnot_si256(_mm256_cmpgt_epi32(v_opene, v_exte), v_4);
+            _mm256_storeu_si256((__m256i *)(ec + u), v_e);
+
+            __m256i v_m0 = _mm256_max_epi32(v_diag, v_e);
+
+            int32_t open_f0 = h_left - go;
+            int32_t ext_f0  = f_val - ge;
+            int32_t f0      = (ext_f0 >= open_f0) ? ext_f0 : open_f0;
+            int32_t fext0   = (ext_f0 >= open_f0) ? 8 : 0;
+
+            __m256i v_m0s  = shl1_i32_avx2(v_zero, v_m0);
+            __m256i v_cand = _mm256_add_epi32(_mm256_sub_epi32(v_m0s, v_go), v_kge);
+            v_cand = _mm256_blend_epi32(v_cand, _mm256_set1_epi32(f0), 0x01);
+
+            __m256i p = _mm256_max_epi32(v_cand, shl1_i32_avx2(v_min, v_cand));
+            p = _mm256_max_epi32(p, shl2_i32_avx2(v_min, p));
+            p = _mm256_max_epi32(p, shl4_i32_avx2(v_min, p));
+
+            __m256i v_f     = _mm256_sub_epi32(p, v_kge);
+            __m256i v_prior = shl1_i32_avx2(v_min, p);
+            __m256i v_fext  = _mm256_andnot_si256(_mm256_cmpgt_epi32(v_cand, v_prior), v_8);
+            v_fext = _mm256_blend_epi32(v_fext, _mm256_set1_epi32(fext0), 0x01);
+
+            __m256i v_h = _mm256_max_epi32(v_m0, v_f);
+            _mm256_storeu_si256((__m256i *)(hc + u), v_h);
+
+            __m256i v_ef   = _mm256_blendv_epi8(v_1, v_2, _mm256_cmpgt_epi32(v_f, v_e));
+            __m256i v_hsrc = _mm256_and_si256(_mm256_cmpgt_epi32(v_h, v_diag), v_ef);
+            __m256i v_code = _mm256_or_si256(_mm256_or_si256(v_hsrc, v_eext), v_fext);
+
+            __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(v_code), sh_b4);
+            __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(v_code, 1), sh_b4);
+            uint64_t b8 = (uint64_t)(uint32_t)_mm_cvtsi128_si32(lo)
+                        | ((uint64_t)(uint32_t)_mm_cvtsi128_si32(hi) << 32);
+            memcpy(dp_row + u, &b8, 8);
+
+            h_left = _mm_extract_epi32(_mm256_extracti128_si256(v_h, 1), 3);
+            f_val  = _mm_extract_epi32(_mm256_extracti128_si256(v_f, 1), 3);
+        }
+    }
+
+    for (; j <= j_hi; ++j, ++u) {
+        int32_t sub = rss_cb[tss[j]];
+        if (dual) sub += (int32_t)raa[taa[j]];
+        int32_t diag = hp[u] + sub;
+        int32_t open_e = hp[u + 1] - go;
+        int32_t ext_e = ec[u + 1] - ge;
+        int32_t e_val = (ext_e >= open_e) ? ext_e : open_e;
+        uint8_t e_ext = (ext_e >= open_e) ? 1u : 0u;
+        int32_t open_f = h_left - go;
+        int32_t ext_f = f_val - ge;
+        f_val = (ext_f >= open_f) ? ext_f : open_f;
+        uint8_t f_ext = (ext_f >= open_f) ? 1u : 0u;
+        int32_t h_val;
+        uint8_t h_src;
+        if (diag >= e_val && diag >= f_val) { h_val = diag; h_src = 0u; }
+        else if (e_val >= f_val)            { h_val = e_val; h_src = 1u; }
+        else                                { h_val = f_val; h_src = 2u; }
+        hc[u] = h_val;
+        ec[u] = e_val;
+        dp_row[u] = (uint8_t)(h_src | (e_ext << 2) | (f_ext << 3));
+        h_left = h_val;
+    }
+}

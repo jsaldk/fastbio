@@ -45,6 +45,42 @@ extern "C" {
         terminate: i32,
         ws: *mut u8,
     ) -> SwEnd;
+
+    fn fs_tb_row_avx2(
+        j_lo: i32,
+        j_hi: i32,
+        u_start: i32,
+        go: i32,
+        ge: i32,
+        cb: i32,
+        rss: *const i16,
+        raa: *const i16,
+        dual: i32,
+        tss: *const u8,
+        taa: *const u8,
+        hp: *const i32,
+        hc: *mut i32,
+        ec: *mut i32,
+        dp_row: *mut u8,
+    );
+
+    fn fs_tb_row_avx512(
+        j_lo: i32,
+        j_hi: i32,
+        u_start: i32,
+        go: i32,
+        ge: i32,
+        cb: i32,
+        rss: *const i16,
+        raa: *const i16,
+        dual: i32,
+        tss: *const u8,
+        taa: *const u8,
+        hp: *const i32,
+        hc: *mut i32,
+        ec: *mut i32,
+        dp_row: *mut u8,
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -360,11 +396,93 @@ pub struct TraceWs {
     ops: Vec<u8>,
 }
 
-/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
-/// Returns sequence of operations (`b'M'`, `b'I'` [gap in target / advance query], `b'D'` [gap in query / advance target]).
+const TB_NEG_INF: i32 = -500_000_000;
+
 #[allow(clippy::too_many_arguments)]
-pub fn banded_traceback(
-    ws: &mut TraceWs,
+#[inline(always)]
+unsafe fn banded_row_step<const DUAL: bool>(
+    j_lo: usize,
+    j_hi: usize,
+    u_start: usize,
+    row_off: usize,
+    go: i32,
+    ge: i32,
+    cb: i32,
+    rss: &[i16; ALPH],
+    raa: &[i16; ALPH],
+    tss_p: *const u8,
+    taa_p: *const u8,
+    hp: *const i32,
+    hc: *mut i32,
+    ec: *mut i32,
+    dp: *mut u8,
+) {
+    // Peel j = j_lo (f_val = TB_NEG_INF, f_ext = 0)
+    let mut u = u_start;
+    let mut f_val: i32;
+    {
+        let mut sub = *rss.get_unchecked(*tss_p.add(j_lo) as usize) as i32 + cb;
+        if DUAL {
+            sub += *raa.get_unchecked(*taa_p.add(j_lo) as usize) as i32;
+        }
+        let diag = if j_lo == 0 { TB_NEG_INF } else { *hp.add(u) + sub };
+        let up_u = u + 1;
+        let open_e = *hp.add(up_u) - go;
+        let ext_e = *ec.add(up_u) - ge;
+        let (e_val, e_ext) = if ext_e >= open_e { (ext_e, 1u8) } else { (open_e, 0u8) };
+        f_val = TB_NEG_INF;
+        let (h_val, h_src) = if diag >= e_val && diag >= f_val {
+            (diag, 0u8)
+        } else if e_val >= f_val {
+            (e_val, 1u8)
+        } else {
+            (f_val, 2u8)
+        };
+        *hc.add(u) = h_val;
+        *ec.add(u) = e_val;
+        *dp.add(row_off + u) = h_src | (e_ext << 2);
+        u += 1;
+    }
+
+    // Interior j in (j_lo + 1)..=j_hi: i > 0, j > 0, j > j_lo, and u + 1 <= stride (sentinel = TB_NEG_INF)
+    let mut h_left = *hc.add(u - 1);
+    for j in (j_lo + 1)..=j_hi {
+        let mut sub = *rss.get_unchecked(*tss_p.add(j) as usize) as i32 + cb;
+        if DUAL {
+            sub += *raa.get_unchecked(*taa_p.add(j) as usize) as i32;
+        }
+        let diag = *hp.add(u) + sub;
+
+        let up_u = u + 1;
+        let open_e = *hp.add(up_u) - go;
+        let ext_e = *ec.add(up_u) - ge;
+        let (e_val, e_ext) = if ext_e >= open_e { (ext_e, 1u8) } else { (open_e, 0u8) };
+
+        let open_f = h_left - go;
+        let ext_f = f_val - ge;
+        let (f_next, f_ext) = if ext_f >= open_f { (ext_f, 1u8) } else { (open_f, 0u8) };
+        f_val = f_next;
+
+        let (h_val, h_src) = if diag >= e_val && diag >= f_val {
+            (diag, 0u8)
+        } else if e_val >= f_val {
+            (e_val, 1u8)
+        } else {
+            (f_val, 2u8)
+        };
+        *hc.add(u) = h_val;
+        *ec.add(u) = e_val;
+        *dp.add(row_off + u) = h_src | (e_ext << 2) | (f_ext << 3);
+        h_left = h_val;
+        u += 1;
+    }
+}
+
+/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
+/// Populates `ws.ops` in reverse order (end-to-start, ending with `(0,0)` `b'M'`).
+#[allow(clippy::too_many_arguments)]
+pub fn banded_traceback_ops<'a>(
+    ws: &'a mut TraceWs,
     q_ss: &[u8],
     q_aa: &[u8],
     q_cb: &[i16],
@@ -376,15 +494,37 @@ pub fn banded_traceback(
     target_score: i32,
     go: i32,
     ge: i32,
-) -> Vec<(u32, u8)> {
+) -> &'a [u8] {
+    banded_traceback_ops_with_isa(
+        ws, q_ss, q_aa, q_cb, t_ss, t_aa, mat_ss, mat_aa, dual, target_score, go, ge, detect_isa(),
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn banded_traceback_ops_with_isa<'a>(
+    ws: &'a mut TraceWs,
+    q_ss: &[u8],
+    q_aa: &[u8],
+    q_cb: &[i16],
+    t_ss: &[u8],
+    t_aa: &[u8],
+    mat_ss: &[[i16; ALPH]; ALPH],
+    mat_aa: &[[i16; ALPH]; ALPH],
+    dual: bool,
+    target_score: i32,
+    go: i32,
+    ge: i32,
+    isa: Isa,
+) -> (&'a [u8], i32) {
+    ws.ops.clear();
     let ql = q_ss.len();
     let tl = t_ss.len();
     if ql == 0 || tl == 0 {
-        return Vec::new();
+        return (&ws.ops, 0);
     }
     let mut bw = (ql as i32 - tl as i32).abs().max(8) + 8;
     let max_bw = (ql.max(tl) as i32) + 2;
-    const NEG_INF: i32 = -500_000_000;
 
     loop {
         let stride = (2 * bw + 1) as usize;
@@ -393,90 +533,171 @@ pub fn banded_traceback(
             ws.dir.resize(total, 0);
         }
         ws.h_prev.clear();
-        ws.h_prev.resize(stride + 2, NEG_INF);
+        ws.h_prev.resize(stride + 2, TB_NEG_INF);
         ws.h_cur.clear();
-        ws.h_cur.resize(stride + 2, NEG_INF);
+        ws.h_cur.resize(stride + 2, TB_NEG_INF);
         ws.e_cur.clear();
-        ws.e_cur.resize(stride + 2, NEG_INF);
+        ws.e_cur.resize(stride + 2, TB_NEG_INF);
 
-        let mut end_score = NEG_INF;
-        for i in 0..ql {
-            let j_lo = (i as i32 - bw).max(0) as usize;
-            let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
-            ws.h_cur[..stride].fill(NEG_INF);
-            let mut f_val = NEG_INF;
-            let qs = q_ss[i] as usize;
-            let qa = q_aa[i] as usize;
-            let cb = q_cb[i] as i32;
-            let rss = &mat_ss[qs];
-            let raa = &mat_aa[qa];
-            let row_off = i * stride;
-            let hp = ws.h_prev.as_ptr();
+        let tss_p = t_ss.as_ptr();
+        let taa_p = t_aa.as_ptr();
+        let dp = ws.dir.as_mut_ptr();
+
+        // Row i == 0 (hoisted out of the main DP loop)
+        {
+            let j_hi = (bw).min(tl as i32 - 1) as usize;
+            let rss = &mat_ss[q_ss[0] as usize];
+            let raa = &mat_aa[q_aa[0] as usize];
+            let cb = q_cb[0] as i32;
             let hc = ws.h_cur.as_mut_ptr();
             let ec = ws.e_cur.as_mut_ptr();
-            let dp = ws.dir.as_mut_ptr();
-            let tss_p = t_ss.as_ptr();
-            let taa_p = t_aa.as_ptr();
-            let mut u = (j_lo as i32 - i as i32 + bw) as usize;
-            for j in j_lo..=j_hi {
-                let mut sub = unsafe { rss[*tss_p.add(j) as usize] as i32 + cb };
-                if dual {
-                    sub += unsafe { raa[*taa_p.add(j) as usize] as i32 };
-                }
-                let diag = if i == 0 && j == 0 {
-                    sub
-                } else if i == 0 || j == 0 {
-                    NEG_INF
-                } else {
-                    unsafe { *hp.add(u) + sub }
-                };
-
-                let (e_val, e_ext) = if i == 0 {
-                    (NEG_INF, 0u8)
-                } else {
-                    let up_u = u + 1;
-                    let (h_up, e_up) = if up_u < stride {
-                        unsafe { (*hp.add(up_u), *ec.add(up_u)) }
-                    } else {
-                        (NEG_INF, NEG_INF)
-                    };
-                    let open = h_up - go;
-                    let ext = e_up - ge;
-                    if ext >= open { (ext, 1u8) } else { (open, 0u8) }
-                };
-
-                let (f_next, f_ext) = if j == 0 || j == j_lo {
-                    (NEG_INF, 0u8)
-                } else {
-                    let h_left = unsafe { *hc.add(u - 1) };
-                    let open = h_left - go;
-                    let ext = f_val - ge;
-                    if ext >= open { (ext, 1u8) } else { (open, 0u8) }
-                };
+            let mut u = bw as usize;
+            let mut f_val = TB_NEG_INF;
+            // j == 0
+            let mut sub0 = unsafe { *rss.get_unchecked(*tss_p as usize) as i32 + cb };
+            if dual {
+                sub0 += unsafe { *raa.get_unchecked(*taa_p as usize) as i32 };
+            }
+            let (h0, s0) = if sub0 >= TB_NEG_INF { (sub0, 0u8) } else { (TB_NEG_INF, 1u8) };
+            unsafe {
+                *hc.add(u) = h0;
+                *ec.add(u) = TB_NEG_INF;
+                *dp.add(u) = s0;
+            }
+            let mut h_left = h0;
+            u += 1;
+            for _j in 1..=j_hi {
+                let open_f = h_left - go;
+                let ext_f = f_val - ge;
+                let (f_next, f_ext) = if ext_f >= open_f { (ext_f, 1u8) } else { (open_f, 0u8) };
                 f_val = f_next;
-
-                let (h_val, h_src) = if diag >= e_val && diag >= f_val {
-                    (diag, 0u8)
-                } else if e_val >= f_val {
-                    (e_val, 1u8)
-                } else {
-                    (f_val, 2u8)
-                };
+                let (h_val, h_src) = if TB_NEG_INF >= f_val { (TB_NEG_INF, 0u8) } else { (f_val, 2u8) };
                 unsafe {
                     *hc.add(u) = h_val;
-                    *ec.add(u) = e_val;
-                    *dp.add(row_off + u) = h_src | (e_ext << 2) | (f_ext << 3);
+                    *ec.add(u) = TB_NEG_INF;
+                    *dp.add(u) = h_src | (f_ext << 3);
                 }
+                h_left = h_val;
                 u += 1;
-            }
-            if i + 1 == ql {
-                let u_end = (tl as i32 - 1 - i as i32 + bw) as usize;
-                if u_end < stride {
-                    end_score = ws.h_cur[u_end];
-                }
             }
             std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
         }
+
+        // Rows i in 1..ql (dispatch AVX-512 / AVX2 prefix-max horizontal-F kernel when go >= ge)
+        if go >= ge && !matches!(isa, Isa::Scalar) {
+            let dual_i = dual as i32;
+            let use_512 = matches!(isa, Isa::Avx512);
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    let dp_row = dp.add(i * stride);
+                    if use_512 {
+                        fs_tb_row_avx512(
+                            j_lo as i32,
+                            j_hi as i32,
+                            u_start as i32,
+                            go,
+                            ge,
+                            cb,
+                            rss.as_ptr(),
+                            raa.as_ptr(),
+                            dual_i,
+                            tss_p,
+                            taa_p,
+                            ws.h_prev.as_ptr(),
+                            ws.h_cur.as_mut_ptr(),
+                            ws.e_cur.as_mut_ptr(),
+                            dp_row,
+                        );
+                    } else {
+                        fs_tb_row_avx2(
+                            j_lo as i32,
+                            j_hi as i32,
+                            u_start as i32,
+                            go,
+                            ge,
+                            cb,
+                            rss.as_ptr(),
+                            raa.as_ptr(),
+                            dual_i,
+                            tss_p,
+                            taa_p,
+                            ws.h_prev.as_ptr(),
+                            ws.h_cur.as_mut_ptr(),
+                            ws.e_cur.as_mut_ptr(),
+                            dp_row,
+                        );
+                    }
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        } else if dual {
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    banded_row_step::<true>(
+                        j_lo,
+                        j_hi,
+                        u_start,
+                        i * stride,
+                        go,
+                        ge,
+                        cb,
+                        rss,
+                        raa,
+                        tss_p,
+                        taa_p,
+                        ws.h_prev.as_ptr(),
+                        ws.h_cur.as_mut_ptr(),
+                        ws.e_cur.as_mut_ptr(),
+                        dp,
+                    );
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        } else {
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    banded_row_step::<false>(
+                        j_lo,
+                        j_hi,
+                        u_start,
+                        i * stride,
+                        go,
+                        ge,
+                        cb,
+                        rss,
+                        raa,
+                        tss_p,
+                        taa_p,
+                        ws.h_prev.as_ptr(),
+                        ws.h_cur.as_mut_ptr(),
+                        ws.e_cur.as_mut_ptr(),
+                        dp,
+                    );
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        }
+
+        let u_end = (tl as i32 - 1 - (ql as i32 - 1) + bw) as usize;
+        let end_score = if u_end < stride { ws.h_prev[u_end] } else { TB_NEG_INF };
 
         if end_score >= target_score || bw >= max_bw {
             // Backtrack from (ql - 1, tl - 1) to (0, 0)
@@ -525,21 +746,58 @@ pub fn banded_traceback(
                 }
             }
             ws.ops.push(b'M');
-            ws.ops.reverse();
-            let mut runs: Vec<(u32, u8)> = Vec::new();
-            for &op in &ws.ops {
-                if let Some(last) = runs.last_mut() {
-                    if last.1 == op {
-                        last.0 += 1;
-                        continue;
-                    }
-                }
-                runs.push((1, op));
-            }
-            return runs;
+            return (&ws.ops, end_score);
         }
         bw = (bw * 2).min(max_bw);
     }
+}
+
+/// Exact affine-gap traceback over sub-window `q[qs..=qe]` vs `t[ts..=te]` using expanding band.
+/// Returns sequence of operations (`b'M'`, `b'I'` [gap in target / advance query], `b'D'` [gap in query / advance target]).
+#[allow(clippy::too_many_arguments)]
+pub fn banded_traceback(
+    ws: &mut TraceWs,
+    q_ss: &[u8],
+    q_aa: &[u8],
+    q_cb: &[i16],
+    t_ss: &[u8],
+    t_aa: &[u8],
+    mat_ss: &[[i16; ALPH]; ALPH],
+    mat_aa: &[[i16; ALPH]; ALPH],
+    dual: bool,
+    target_score: i32,
+    go: i32,
+    ge: i32,
+) -> Vec<(u32, u8)> {
+    let ops_rev = banded_traceback_ops(ws, q_ss, q_aa, q_cb, t_ss, t_aa, mat_ss, mat_aa, dual, target_score, go, ge);
+    let mut runs: Vec<(u32, u8)> = Vec::new();
+    for &op in ops_rev.iter().rev() {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == op {
+                last.0 += 1;
+                continue;
+            }
+        }
+        runs.push((1, op));
+    }
+    runs
+}
+
+pub fn format_cigar_from_ops_rev(ops_rev: &[u8]) -> String {
+    let mut s = String::with_capacity(32);
+    use std::fmt::Write as _;
+    let mut i = ops_rev.len();
+    while i > 0 {
+        let op = ops_rev[i - 1];
+        let mut cnt = 1usize;
+        i -= 1;
+        while i > 0 && ops_rev[i - 1] == op {
+            cnt += 1;
+            i -= 1;
+        }
+        let _ = write!(s, "{cnt}{}", op as char);
+    }
+    s
 }
 
 pub fn format_cigar(runs: &[(u32, u8)]) -> String {
@@ -1298,4 +1556,430 @@ pub fn align_hits(q: &StructDb, t: &StructDb, pref: &[Vec<PrefHit>], p: &AlignPa
     }
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Independent pure-Rust unbanded Gotoh affine-gap global DP oracle over (0..ql, 0..tl)
+    /// anchored at (0, 0) and ending at (ql-1, tl-1).
+    #[allow(clippy::too_many_arguments)]
+    fn oracle_global_gotoh_score(
+        q_ss: &[u8],
+        q_aa: &[u8],
+        q_cb: &[i16],
+        t_ss: &[u8],
+        t_aa: &[u8],
+        mat_ss: &[[i16; ALPH]; ALPH],
+        mat_aa: &[[i16; ALPH]; ALPH],
+        dual: bool,
+        go: i32,
+        ge: i32,
+    ) -> i32 {
+        let ql = q_ss.len();
+        let tl = t_ss.len();
+        let mut h = vec![vec![TB_NEG_INF; tl]; ql];
+        let mut e = vec![vec![TB_NEG_INF; tl]; ql];
+        let mut f = vec![vec![TB_NEG_INF; tl]; ql];
+        let sub = |i: usize, j: usize| -> i32 {
+            let mut s = mat_ss[q_ss[i] as usize][t_ss[j] as usize] as i32 + q_cb[i] as i32;
+            if dual {
+                s += mat_aa[q_aa[i] as usize][t_aa[j] as usize] as i32;
+            }
+            s
+        };
+        h[0][0] = sub(0, 0).max(TB_NEG_INF);
+        for j in 1..tl {
+            let open_f = h[0][j - 1] - go;
+            let ext_f = f[0][j - 1] - ge;
+            f[0][j] = open_f.max(ext_f);
+            h[0][j] = TB_NEG_INF.max(f[0][j]);
+        }
+        for i in 1..ql {
+            for j in 0..tl {
+                let diag = if j == 0 { TB_NEG_INF } else { h[i - 1][j - 1] + sub(i, j) };
+                e[i][j] = (h[i - 1][j] - go).max(e[i - 1][j] - ge);
+                f[i][j] = if j == 0 {
+                    TB_NEG_INF
+                } else {
+                    (h[i][j - 1] - go).max(f[i][j - 1] - ge)
+                };
+                h[i][j] = diag.max(e[i][j]).max(f[i][j]);
+            }
+        }
+        h[ql - 1][tl - 1]
+    }
+
+    /// Independent CIGAR re-scorer: replays reverse ops from (0, 0) to (ql-1, tl-1) and returns
+    /// `(exact_score, final_q_len, final_t_len)`.
+    #[allow(clippy::too_many_arguments)]
+    fn rescore_ops_rev(
+        ops_rev: &[u8],
+        q_ss: &[u8],
+        q_aa: &[u8],
+        q_cb: &[i16],
+        t_ss: &[u8],
+        t_aa: &[u8],
+        mat_ss: &[[i16; ALPH]; ALPH],
+        mat_aa: &[[i16; ALPH]; ALPH],
+        dual: bool,
+        go: i32,
+        ge: i32,
+    ) -> (i32, usize, usize) {
+        let mut score = 0i32;
+        let mut qi = 0usize;
+        let mut ti = 0usize;
+        let mut prev_op = 0u8;
+        for &op in ops_rev.iter().rev() {
+            match op {
+                b'M' => {
+                    let mut s = mat_ss[q_ss[qi] as usize][t_ss[ti] as usize] as i32 + q_cb[qi] as i32;
+                    if dual {
+                        s += mat_aa[q_aa[qi] as usize][t_aa[ti] as usize] as i32;
+                    }
+                    score += s;
+                    qi += 1;
+                    ti += 1;
+                }
+                b'I' => {
+                    score -= if prev_op == b'I' { ge } else { go };
+                    qi += 1;
+                }
+                b'D' => {
+                    score -= if prev_op == b'D' { ge } else { go };
+                    ti += 1;
+                }
+                other => panic!("unexpected op byte {other}"),
+            }
+            prev_op = op;
+        }
+        (score, qi, ti)
+    }
+
+    fn host_has_avx2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    fn host_has_avx512() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512dq")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    #[test]
+    fn traceback_row_kernels_exact_vs_scalar_bits_widths_and_ties() {
+        let mut mat_ss = SubMatrix::mat3di(2.1).sub;
+        let mut mat_aa = SubMatrix::blosum62(1.4).sub;
+        // Also test an adversarial tie-heavy matrix with constant / small integer scores
+        let mut tie_mat = [[0i16; ALPH]; ALPH];
+        for row in &mut tie_mat {
+            for (c, val) in row.iter_mut().enumerate() {
+                *val = if c % 3 == 0 { 0 } else if c % 3 == 1 { -5 } else { 5 };
+            }
+        }
+
+        let mut st = 0xdead_beef_cafe_1234u64;
+        let mut next_u64 = || -> u64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+
+        let widths = [1usize, 2, 7, 8, 9, 10, 15, 16, 17, 18, 23, 24, 25, 31, 32, 33, 64, 65];
+        let mut tested_avx2 = false;
+        let mut tested_avx512 = false;
+
+        for (case_idx, &(go, ge, use_tie)) in [
+            (20i32, 2i32, false),
+            (10, 1, false),
+            (5, 5, false),   // equal gap penalties (go == ge)
+            (5, 5, true),    // equal gap penalties + tie-heavy scores
+            (10, 2, true),   // tie-heavy scores
+            (2, 5, false),   // go < ge (SIMD kernels fall back to scalar tail)
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rss = if use_tie { &tie_mat[0] } else { &mat_ss[case_idx % 20] };
+            let raa = if use_tie { &tie_mat[1] } else { &mat_aa[(case_idx * 3) % 20] };
+
+            for &width in &widths {
+                for &j_lo in &[0usize, 3usize] {
+                    let j_hi = j_lo + width - 1;
+                    let tl = j_hi + 4;
+                    let tss: Vec<u8> = (0..tl).map(|_| (next_u64() % 20) as u8).collect();
+                    let taa: Vec<u8> = (0..tl).map(|_| (next_u64() % 20) as u8).collect();
+                    let u_start = 4usize;
+                    let stride = u_start + width + 4;
+                    let mut hp = vec![TB_NEG_INF; stride + 2];
+                    let mut ec_init = vec![TB_NEG_INF; stride + 2];
+
+                    // Craft inputs that force both long horizontal F extensions across multiple vector
+                    // lanes AND ties between diag, E, F, open_e/ext_e, open_f/ext_f.
+                    for u in u_start..=(u_start + width) {
+                        if use_tie {
+                            let base = ((next_u64() % 5) as i32) * 5;
+                            hp[u] = base;
+                            ec_init[u] = base - (go - ge);
+                        } else if u == u_start {
+                            hp[u] = 500; // huge left seed to force multi-lane F extension!
+                            ec_init[u] = 480;
+                        } else {
+                            hp[u] = (next_u64() % 40) as i32 - 30;
+                            ec_init[u] = (next_u64() % 40) as i32 - 30;
+                        }
+                    }
+
+                    for dual in [true, false] {
+                        let cb = if use_tie { 0 } else { (case_idx as i32) - 2 };
+                        let mut hc_sc = vec![TB_NEG_INF; stride + 2];
+                        let mut ec_sc = ec_init.clone();
+                        let mut dp_sc = vec![0xAAu8; stride + 2];
+                        unsafe {
+                            if dual {
+                                banded_row_step::<true>(
+                                    j_lo, j_hi, u_start, 0, go, ge, cb, rss, raa,
+                                    tss.as_ptr(), taa.as_ptr(),
+                                    hp.as_ptr(), hc_sc.as_mut_ptr(), ec_sc.as_mut_ptr(), dp_sc.as_mut_ptr(),
+                                );
+                            } else {
+                                banded_row_step::<false>(
+                                    j_lo, j_hi, u_start, 0, go, ge, cb, rss, raa,
+                                    tss.as_ptr(), taa.as_ptr(),
+                                    hp.as_ptr(), hc_sc.as_mut_ptr(), ec_sc.as_mut_ptr(), dp_sc.as_mut_ptr(),
+                                );
+                            }
+                        }
+
+                        if host_has_avx2() {
+                            tested_avx2 = true;
+                            let mut hc_v = vec![TB_NEG_INF; stride + 2];
+                            let mut ec_v = ec_init.clone();
+                            let mut dp_v = vec![0xAAu8; stride + 2];
+                            unsafe {
+                                fs_tb_row_avx2(
+                                    j_lo as i32, j_hi as i32, u_start as i32, go, ge, cb,
+                                    rss.as_ptr(), raa.as_ptr(), dual as i32,
+                                    tss.as_ptr(), taa.as_ptr(),
+                                    hp.as_ptr(), hc_v.as_mut_ptr(), ec_v.as_mut_ptr(), dp_v.as_mut_ptr(),
+                                );
+                            }
+                            assert_eq!(hc_v, hc_sc, "AVX2 H mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                            assert_eq!(ec_v, ec_sc, "AVX2 E mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                            assert_eq!(dp_v, dp_sc, "AVX2 dp bits mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                        }
+
+                        if host_has_avx512() {
+                            tested_avx512 = true;
+                            let mut hc_v = vec![TB_NEG_INF; stride + 2];
+                            let mut ec_v = ec_init.clone();
+                            let mut dp_v = vec![0xAAu8; stride + 2];
+                            unsafe {
+                                fs_tb_row_avx512(
+                                    j_lo as i32, j_hi as i32, u_start as i32, go, ge, cb,
+                                    rss.as_ptr(), raa.as_ptr(), dual as i32,
+                                    tss.as_ptr(), taa.as_ptr(),
+                                    hp.as_ptr(), hc_v.as_mut_ptr(), ec_v.as_mut_ptr(), dp_v.as_mut_ptr(),
+                                );
+                            }
+                            assert_eq!(hc_v, hc_sc, "AVX512 H mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                            assert_eq!(ec_v, ec_sc, "AVX512 E mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                            assert_eq!(dp_v, dp_sc, "AVX512 dp bits mismatch width={width} j_lo={j_lo} dual={dual} go={go} ge={ge} tie={use_tie}");
+                        }
+                    }
+                }
+            }
+        }
+        // Suppress unused mut warnings
+        let _ = (&mut mat_ss, &mut mat_aa, tested_avx2, tested_avx512);
+        #[cfg(target_arch = "x86_64")]
+        if host_has_avx2() {
+            assert!(tested_avx2);
+        }
+        if host_has_avx512() {
+            assert!(tested_avx512);
+        }
+    }
+
+    #[test]
+    fn banded_traceback_independent_oracle_and_forced_isa_parity() {
+        let mat_ss = SubMatrix::mat3di(2.1);
+        let mat_aa = SubMatrix::blosum62(1.4);
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut next_seq = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    (st % 20) as u8
+                })
+                .collect()
+        };
+
+        struct TbCase {
+            qss: Vec<u8>,
+            qaa: Vec<u8>,
+            cb: Vec<i16>,
+            tss: Vec<u8>,
+            taa: Vec<u8>,
+            go: i32,
+            ge: i32,
+            label: &'static str,
+        }
+        let mut cases: Vec<TbCase> = Vec::new();
+        for &(ql, tl) in &[
+            (1usize, 1usize), (1, 15), (15, 1), (7, 7), (8, 8), (9, 9),
+            (15, 15), (16, 16), (17, 17), (25, 40), (45, 22), (35, 35),
+        ] {
+            let qss = next_seq(ql);
+            let qaa = next_seq(ql);
+            let tss = next_seq(tl);
+            let taa = next_seq(tl);
+            let cb: Vec<i16> = (0..ql).map(|i| ((i % 5) as i16) - 2).collect();
+            cases.push(TbCase {
+                qss: qss.clone(), qaa: qaa.clone(), cb: cb.clone(),
+                tss: tss.clone(), taa: taa.clone(), go: 20, ge: 2, label: "normal",
+            });
+            cases.push(TbCase { qss, qaa, cb, tss, taa, go: 4, ge: 4, label: "equal_gap" });
+        }
+
+        // Long horizontal & vertical gaps crossing multiple vector lanes + triggering band widening:
+        // q = A(12) + B(28) + C(12), t = A(12) + C(12) (28-res insertion) and swapped (28-res deletion),
+        // plus equal-length pair with a 25-res shift in the middle requiring band > initial bw = 16!
+        let a_ss = vec![0u8; 12];
+        let c_ss = vec![19u8; 12];
+        let mid_a = vec![5u8; 26];
+        let mid_b = vec![12u8; 26];
+        let mut q_wide = Vec::new();
+        q_wide.extend_from_slice(&a_ss);
+        q_wide.extend_from_slice(&mid_a);
+        q_wide.extend_from_slice(&c_ss);
+        let mut t_wide = Vec::new();
+        t_wide.extend_from_slice(&mid_b);
+        t_wide.extend_from_slice(&a_ss);
+        t_wide.extend_from_slice(&c_ss);
+        let cb_wide = vec![0i16; q_wide.len()];
+        cases.push(TbCase {
+            qss: q_wide.clone(), qaa: q_wide, cb: cb_wide,
+            tss: t_wide.clone(), taa: t_wide, go: 10, ge: 1, label: "band_widen",
+        });
+
+        let mut isas = vec![Isa::Scalar];
+        if host_has_avx2() {
+            isas.push(Isa::Avx2);
+        }
+        if host_has_avx512() {
+            isas.push(Isa::Avx512);
+        }
+
+        let mut ws = TraceWs::default();
+        for c in &cases {
+            let (qss, qaa, cb, tss, taa, go, ge, label) =
+                (&c.qss, &c.qaa, &c.cb, &c.tss, &c.taa, &c.go, &c.ge, &c.label);
+            for dual in [true, false] {
+                let oracle_sc = oracle_global_gotoh_score(
+                    qss, qaa, cb, tss, taa, &mat_ss.sub, &mat_aa.sub, dual, *go, *ge,
+                );
+                let mut ref_cigar: Option<String> = None;
+                for &isa in &isas {
+                    let (ops_rev, end_sc) = banded_traceback_ops_with_isa(
+                        &mut ws, qss, qaa, cb, tss, taa,
+                        &mat_ss.sub, &mat_aa.sub, dual, oracle_sc, *go, *ge, isa,
+                    );
+                    assert_eq!(
+                        end_sc, oracle_sc,
+                        "traceback score != independent Gotoh oracle ({label}, isa={isa:?}, dual={dual}, ql={}, tl={})",
+                        qss.len(), tss.len()
+                    );
+                    let (rescored, qi, ti) = rescore_ops_rev(
+                        ops_rev, qss, qaa, cb, tss, taa,
+                        &mat_ss.sub, &mat_aa.sub, dual, *go, *ge,
+                    );
+                    assert_eq!((qi, ti), (qss.len(), tss.len()), "CIGAR end coordinates mismatch ({label})");
+                    assert_eq!(rescored, oracle_sc, "re-scored CIGAR != oracle score ({label}, isa={isa:?})");
+
+                    let cig_rev = format_cigar_from_ops_rev(ops_rev);
+                    let runs = banded_traceback(
+                        &mut ws, qss, qaa, cb, tss, taa,
+                        &mat_ss.sub, &mat_aa.sub, dual, oracle_sc, *go, *ge,
+                    );
+                    assert_eq!(format_cigar(&runs), cig_rev);
+                    match &ref_cigar {
+                        None => ref_cigar = Some(cig_rev),
+                        Some(rc) => assert_eq!(
+                            &cig_rev, rc,
+                            "CIGAR mismatch vs Scalar ({label}, isa={isa:?}, dual={dual})"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_sw_score_matches_independent_local_gotoh_oracle() {
+        let mat_ss = SubMatrix::mat3di(2.1);
+        let mat_aa = SubMatrix::blosum62(1.4);
+        let qss: Vec<u8> = (0..29).map(|i| ((i * 7 + 3) % 20) as u8).collect();
+        let qaa: Vec<u8> = (0..29).map(|i| ((i * 5 + 1) % 20) as u8).collect();
+        let tss: Vec<u8> = (0..37).map(|i| ((i * 7 + 1) % 20) as u8).collect();
+        let taa: Vec<u8> = (0..37).map(|i| ((i * 5 + 2) % 20) as u8).collect();
+        let cb = vec![0i16; qss.len()];
+
+        for (dual, go, ge) in [(true, 10, 1), (false, 10, 1)] {
+            // Independent local Gotoh SW oracle
+            let ql = qss.len();
+            let tl = tss.len();
+            let mut h = vec![vec![0i32; tl + 1]; ql + 1];
+            let mut e = vec![vec![0i32; tl + 1]; ql + 1];
+            let mut f = vec![vec![0i32; tl + 1]; ql + 1];
+            let mut best = 0i32;
+            for i in 1..=ql {
+                for j in 1..=tl {
+                    let mut s = mat_ss.sub[qss[i - 1] as usize][tss[j - 1] as usize] as i32;
+                    if dual {
+                        s += mat_aa.sub[qaa[i - 1] as usize][taa[j - 1] as usize] as i32;
+                    }
+                    e[i][j] = (h[i - 1][j] - go).max(e[i - 1][j] - ge).max(0);
+                    f[i][j] = (h[i][j - 1] - go).max(f[i][j - 1] - ge).max(0);
+                    h[i][j] = (h[i - 1][j - 1] + s).max(e[i][j]).max(f[i][j]).max(0);
+                    best = best.max(h[i][j]);
+                }
+            }
+            let exact = sw_exact_i32(
+                &qss, &qaa, &cb, &tss, &taa, &mat_ss.sub, &mat_aa.sub, dual, false, go, ge, None,
+            );
+            assert_eq!(exact.score, best, "sw_exact_i32 raw_score != independent local Gotoh oracle (dual={dual})");
+            let mut sw_ws = Vec::new();
+            let cfg = SwCfg { go, ge, rev: false, terminate: -1 };
+            if host_has_avx2() {
+                let prof = StripedProfile::build(&qss, &qaa, &cb, &mat_ss.sub, &mat_aa.sub, dual, false, 16);
+                let res = prof.run(&tss, &taa, SwCfg { ..cfg }, &mut sw_ws);
+                assert_eq!(res.score, best, "AVX2 SW raw_score != independent local Gotoh oracle (dual={dual})");
+            }
+            if host_has_avx512() {
+                let prof = StripedProfile::build(&qss, &qaa, &cb, &mat_ss.sub, &mat_aa.sub, dual, false, 32);
+                let res = prof.run(&tss, &taa, cfg, &mut sw_ws);
+                assert_eq!(res.score, best, "AVX512 SW raw_score != independent local Gotoh oracle (dual={dual})");
+            }
+        }
+    }
 }
