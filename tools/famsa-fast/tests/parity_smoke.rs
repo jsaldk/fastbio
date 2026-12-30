@@ -917,6 +917,7 @@ fn gpu_prim_vs_boruvka_vs_cpu_parity_and_boundaries() {
     let clear_env = || {
         for k in [
             "FAMSA_CUDA_MST",
+            "FAMSA_GPU_WAVE_DP",
             "FAMSA_PRIM_FORCE_NOCACHE",
             "FAMSA_PRIM_FORCE_NODIRECT",
             "FAMSA_PRIM_FORCE_TRI",

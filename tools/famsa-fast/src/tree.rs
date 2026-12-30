@@ -845,16 +845,16 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
 }
 
 /// Compute pairwise distance / PID matrix (f32), using GPU when available and profitable, else CPU SIMD.
-pub fn compute_dist_matrix_f32(
+pub fn compute_dist_matrix_f32_with_backend(
     seqs: &[&Sequence],
     measure: DistanceMeasure,
     pid: bool,
     square: bool,
     cuda: Option<&CudaBackend>,
-) -> Vec<f32> {
+) -> (Vec<f32>, bool) {
     let n = seqs.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let max_len = seqs.iter().map(|s| s.data.len()).max().unwrap_or(0);
     if let Some(gpu) = cuda {
@@ -862,7 +862,7 @@ pub fn compute_dist_matrix_f32(
             let (flat, offsets, lens) = pack_seqs_flat(seqs);
             let mode = if pid { 2 } else { measure.c_mode() };
             if let Ok(mat) = gpu.dist_matrix_f32(n as u32, &flat, &offsets, &lens, mode, square) {
-                return mat;
+                return (mat, true);
             }
         }
     }
@@ -912,7 +912,7 @@ pub fn compute_dist_matrix_f32(
                     }
                 },
             );
-        mat
+        (mat, false)
     } else {
         let rows: Vec<Vec<f32>> = (0..n)
             .into_par_iter()
@@ -949,8 +949,18 @@ pub fn compute_dist_matrix_f32(
         for r in rows {
             mat.extend_from_slice(&r);
         }
-        mat
+        (mat, false)
     }
+}
+
+fn compute_dist_matrix_f32(
+    seqs: &[&Sequence],
+    measure: DistanceMeasure,
+    pid: bool,
+    square: bool,
+    cuda: Option<&CudaBackend>,
+) -> Vec<f32> {
+    compute_dist_matrix_f32_with_backend(seqs, measure, pid, square, cuda).0
 }
 
 /// Export distance / PID matrix in exact FAMSA2 CSV format.
@@ -1283,24 +1293,24 @@ fn build_partial_tree(
             (linkage_tree(n, edges, true), info)
         }
         GuideTreeMethod::Upgma => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_upgma" } else { "cpu_upgma" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma" } else { "cpu_upgma" }.to_string();
             (
                 build_upgma_tree_from_dist(d, n, false),
                 MstBackendInfo { backend, fallback_reason: None },
             )
         }
         GuideTreeMethod::UpgmaModified => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
             (
                 build_upgma_tree_from_dist(d, n, true),
                 MstBackendInfo { backend, fallback_reason: None },
             )
         }
         GuideTreeMethod::Nj => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_nj" } else { "cpu_nj" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_nj" } else { "cpu_nj" }.to_string();
             (
                 build_nj_tree_from_dist(d, n),
                 MstBackendInfo { backend, fallback_reason: None },
@@ -1771,8 +1781,8 @@ pub fn build_guide_tree_checked(
             ))
         }
         GuideTreeMethod::Upgma => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_upgma" } else { "cpu_upgma" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma" } else { "cpu_upgma" }.to_string();
             Ok((
                 build_upgma_tree_from_dist(d, n, false),
                 None,
@@ -1780,8 +1790,8 @@ pub fn build_guide_tree_checked(
             ))
         }
         GuideTreeMethod::UpgmaModified => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
             Ok((
                 build_upgma_tree_from_dist(d, n, true),
                 None,
@@ -1789,8 +1799,8 @@ pub fn build_guide_tree_checked(
             ))
         }
         GuideTreeMethod::Nj => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            let backend = if cuda.is_some() { "cuda_nj" } else { "cpu_nj" }.to_string();
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_nj" } else { "cpu_nj" }.to_string();
             Ok((
                 build_nj_tree_from_dist(d, n),
                 None,
