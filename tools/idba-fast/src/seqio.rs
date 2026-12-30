@@ -382,6 +382,9 @@ fn parse_fastq_records(raw: &[u8]) -> Result<Vec<FqRec<'_>>, String> {
 }
 
 fn is_gzip_file(path: &Path) -> io::Result<bool> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(false);
+    }
     let mut f = File::open(path)?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;

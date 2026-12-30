@@ -453,6 +453,11 @@ fn count_edge_shards_typed<K: KmerKey>(
                 }
             });
         }
+        if seed_weight == 0 && !extra.is_empty() {
+            for seq in extra {
+                record_read_edges::<K>(seq, ek, &f);
+            }
+        }
         Some(f)
     } else {
         None
@@ -894,16 +899,26 @@ impl<K: KmerKey> ShardedDbg<K> {
                     total_e += 1;
                     let cnt16 = cnt.min(u16::MAX as u32) as u16;
                     let rc_edge = can.revcomp(k + 1);
-                    let (u_can, u_fwd) = can.edge_prefix().canonical_with_rc(rc_edge.edge_suffix(k));
-                    let u_slot = (if u_fwd { 0 } else { 4 }) + can.last_base();
+                    let u_raw = can.edge_prefix();
+                    let u_rc = rc_edge.edge_suffix(k);
+                    let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
+                    let u_base = can.last_base();
                     let usi = shard_of_hash(u_can.fast_hash());
-                    owned[usi].add_half_edge(HalfEdge { key: u_can, slot: u_slot, cnt: cnt16 });
+                    owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
+                    if u_raw == u_rc {
+                        owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+                    }
 
                     if rc_edge != can {
-                        let (v_can, v_fwd) = can.edge_suffix(k).canonical_with_rc(rc_edge.edge_prefix());
-                        let v_slot = (if !v_fwd { 0 } else { 4 }) + revcomp_base(can.first_base(k + 1));
+                        let v_raw = can.edge_suffix(k);
+                        let v_rc = rc_edge.edge_prefix();
+                        let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
+                        let v_base = revcomp_base(can.first_base(k + 1));
                         let vsi = shard_of_hash(v_can.fast_hash());
-                        owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: v_slot, cnt: cnt16 });
+                        owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
+                        if v_raw == v_rc {
+                            owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                        }
                     }
                 }
             }
@@ -941,24 +956,37 @@ impl<K: KmerKey> ShardedDbg<K> {
                             local_e += 1;
                             let cnt16 = cnt.min(u16::MAX as u32) as u16;
                             let rc_edge = can.revcomp(k + 1);
-                            let (u_can, u_fwd) =
-                                can.edge_prefix().canonical_with_rc(rc_edge.edge_suffix(k));
-                            let u_slot = (if u_fwd { 0 } else { 4 }) + can.last_base();
+                            let u_raw = can.edge_prefix();
+                            let u_rc = rc_edge.edge_suffix(k);
+                            let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
+                            let u_base = can.last_base();
                             let usi = shard_of_hash(u_can.fast_hash());
-                            bufs[usi].push(HalfEdge { key: u_can, slot: u_slot, cnt: cnt16 });
+                            bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
                             if bufs[usi].len() == bufs[usi].capacity() {
                                 flush_he_buf(&dbg_ref[usi], &mut bufs[usi]);
                             }
+                            if u_raw == u_rc {
+                                bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+                                if bufs[usi].len() == bufs[usi].capacity() {
+                                    flush_he_buf(&dbg_ref[usi], &mut bufs[usi]);
+                                }
+                            }
 
                             if rc_edge != can {
-                                let (v_can, v_fwd) =
-                                    can.edge_suffix(k).canonical_with_rc(rc_edge.edge_prefix());
-                                let v_slot =
-                                    (if !v_fwd { 0 } else { 4 }) + revcomp_base(can.first_base(k + 1));
+                                let v_raw = can.edge_suffix(k);
+                                let v_rc = rc_edge.edge_prefix();
+                                let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
+                                let v_base = revcomp_base(can.first_base(k + 1));
                                 let vsi = shard_of_hash(v_can.fast_hash());
-                                bufs[vsi].push(HalfEdge { key: v_can, slot: v_slot, cnt: cnt16 });
+                                bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
                                 if bufs[vsi].len() == bufs[vsi].capacity() {
                                     flush_he_buf(&dbg_ref[vsi], &mut bufs[vsi]);
+                                }
+                                if v_raw == v_rc {
+                                    bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                                    if bufs[vsi].len() == bufs[vsi].capacity() {
+                                        flush_he_buf(&dbg_ref[vsi], &mut bufs[vsi]);
+                                    }
                                 }
                             }
                         }
@@ -1001,15 +1029,25 @@ impl<K: KmerKey> ShardedDbg<K> {
         for (can, cnt) in edges_in {
             let cnt16 = cnt.min(u16::MAX as u32) as u16;
             let rc_edge = can.revcomp(k + 1);
-            let (u_can, u_fwd) = can.edge_prefix().canonical_with_rc(rc_edge.edge_suffix(k));
-            let u_slot = (if u_fwd { 0 } else { 4 }) + can.last_base();
+            let u_raw = can.edge_prefix();
+            let u_rc = rc_edge.edge_suffix(k);
+            let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
+            let u_base = can.last_base();
             let usi = shard_of_hash(u_can.fast_hash());
-            owned[usi].add_half_edge(HalfEdge { key: u_can, slot: u_slot, cnt: cnt16 });
+            owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
+            if u_raw == u_rc {
+                owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+            }
             if rc_edge != can {
-                let (v_can, v_fwd) = can.edge_suffix(k).canonical_with_rc(rc_edge.edge_prefix());
-                let v_slot = (if !v_fwd { 0 } else { 4 }) + revcomp_base(can.first_base(k + 1));
+                let v_raw = can.edge_suffix(k);
+                let v_rc = rc_edge.edge_prefix();
+                let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
+                let v_base = revcomp_base(can.first_base(k + 1));
                 let vsi = shard_of_hash(v_can.fast_hash());
-                owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: v_slot, cnt: cnt16 });
+                owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
+                if v_raw == v_rc {
+                    owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                }
             }
         }
         let n_threads = num_threads.clamp(1, 64);
@@ -1081,10 +1119,19 @@ impl<K: KmerKey> ShardedDbg<K> {
             return;
         }
         self.shards[si].edges[li][off] = 0;
+        let cur_k = self.shards[si].keys[li];
+        if cur_k == cur_k.revcomp(self.k) {
+            let other_off = (if fwd { 4 } else { 0 }) + (b as usize);
+            self.shards[si].edges[li][other_off] = 0;
+        }
         let (nkey, nfwd, back_b) = self.step(si, li, fwd, b);
         if let Some((nsi, nli)) = self.find(nkey) {
             let noff = (if !nfwd { 0 } else { 4 }) + (back_b as usize);
             self.shards[nsi].edges[nli][noff] = 0;
+            if nkey == nkey.revcomp(self.k) {
+                let other_noff = (if !nfwd { 4 } else { 0 }) + (back_b as usize);
+                self.shards[nsi].edges[nli][other_noff] = 0;
+            }
         }
     }
 

@@ -112,7 +112,7 @@ impl KmerKey for u64 {
 
     #[inline(always)]
     fn fast_hash(self) -> u64 {
-        mix64(self)
+        Kmer::fast_hash_words(self, 0, 0, 0)
     }
 
     #[inline(always)]
@@ -190,9 +190,7 @@ impl KmerKey for u128 {
 
     #[inline(always)]
     fn fast_hash(self) -> u64 {
-        let h = mix64(self as u64);
-        let hi = (self >> 64) as u64;
-        h.rotate_left(17) ^ mix64(hi.wrapping_add(0x9E3779B97F4A7C15))
+        Kmer::fast_hash_words(self as u64, (self >> 64) as u64, 0, 0)
     }
 
     #[inline(always)]
@@ -325,10 +323,7 @@ impl KmerKey for Kmer3 {
 
     #[inline(always)]
     fn fast_hash(self) -> u64 {
-        let mut h = mix64(self.w[0]);
-        h = h.rotate_left(17) ^ mix64(self.w[1].wrapping_add(0x9E3779B97F4A7C15));
-        h = h.rotate_left(17) ^ mix64(self.w[2].wrapping_add(0xBF58476D1CE4E5B9));
-        h ^ (h >> 32)
+        Kmer::fast_hash_words(self.w[0], self.w[1], self.w[2], 0)
     }
 
     #[inline(always)]
@@ -587,16 +582,21 @@ impl Kmer {
         v
     }
 
-    #[inline]
-    pub fn fast_hash(&self) -> u64 {
+    #[inline(always)]
+    pub fn fast_hash_words(w0: u64, w1: u64, w2: u64, w3: u64) -> u64 {
         let mut h = 0x517CC1B727220A95u64;
-        h ^= mix64(self.w[0]);
-        if (self.w[1] | self.w[2] | self.w[3]) != 0 {
-            h = h.rotate_left(17) ^ mix64(self.w[1].wrapping_add(0x9E3779B97F4A7C15));
-            h = h.rotate_left(17) ^ mix64(self.w[2].wrapping_add(0xBF58476D1CE4E5B9));
-            h = h.rotate_left(17) ^ mix64(self.w[3].wrapping_add(0x94D049BB133111EB));
+        h ^= mix64(w0);
+        if (w1 | w2 | w3) != 0 {
+            h = h.rotate_left(17) ^ mix64(w1.wrapping_add(0x9E3779B97F4A7C15));
+            h = h.rotate_left(17) ^ mix64(w2.wrapping_add(0xBF58476D1CE4E5B9));
+            h = h.rotate_left(17) ^ mix64(w3.wrapping_add(0x94D049BB133111EB));
         }
         h ^ (h >> 32)
+    }
+
+    #[inline]
+    pub fn fast_hash(&self) -> u64 {
+        Self::fast_hash_words(self.w[0], self.w[1], self.w[2], self.w[3])
     }
 
     #[inline]
