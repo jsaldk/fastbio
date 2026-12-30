@@ -1,0 +1,315 @@
+namespace mafft
+
+// Exact MAFFT v7.526 scoring matrices, alphabet maps, gap penalties, and
+// Miyata polarity/volume properties for FFT-NS-2 (Protein BLOSUM62 & DNA Kimura R=2 PAM200).
+
+priv const NALPHA: u64 = 26
+
+priv const PROTEIN_CHARS: [u8; 26] = b"ARNDCQEGHILKMFPSTWYVBZX.-J"
+priv const DNA_CHARS: [u8; 26] = b"agctuAGCTUnNbdhkmnrsvwyx-O"
+
+// Raw BLOSUM62 lower triangle (210 values) from MAFFT blosum.c.
+priv const BLOSUM62_RAW: [f64; 210] = [
+    5.893685,
+   -2.120252,  8.210189,
+   -2.296072, -0.659672,  8.479856,
+   -2.630151, -2.408668,  1.907550,  8.661363,
+   -0.612761, -5.083814, -3.989626, -5.189966, 12.873172,
+   -1.206025,  1.474162,  0.002529, -0.470069, -4.352838,  7.927704,
+   -1.295821, -0.173087, -0.402015,  2.265459, -5.418729,  2.781955,  7.354247,
+    0.239392, -3.456163, -0.634136, -1.970281, -3.750621, -2.677743, -3.165266,  8.344902,
+   -2.437724, -0.374792,  0.867735, -1.678363, -4.481724,  0.672051, -0.176497, -3.061315, 11.266586,
+   -1.982718, -4.485360, -4.825558, -4.681732, -1.841495, -4.154454, -4.791538, -5.587336, -4.847345,  5.997760,
+   -2.196882, -3.231860, -5.068375, -5.408471, -1.916207, -3.200863, -4.269723, -5.440437, -4.180099,  2.282412,  5.774148,
+   -1.101017,  3.163105, -0.268534, -1.052724, -4.554510,  1.908859,  1.163010, -2.291924, -1.081539, -4.005209, -3.670219,  6.756827,
+   -1.402897, -2.050705, -3.226290, -4.587785, -2.129758, -0.631437, -2.997038, -4.014898, -2.326896,  1.690191,  2.987638, -2.032119,  8.088951,
+   -3.315080, -4.179521, -4.491005, -5.225795, -3.563219, -4.746598, -4.788639, -4.661029, -1.851231, -0.241317,  0.622170, -4.618016,  0.018880,  9.069126,
+   -1.221394, -3.162863, -3.000581, -2.220163, -4.192770, -1.922917, -1.674258, -3.200320, -3.241363, -4.135001, -4.290107, -1.520445, -3.714633, -5.395930, 11.046892,
+    1.673639, -1.147170,  0.901353, -0.391548, -1.312485, -0.151708, -0.220375, -0.438748, -1.322366, -3.522266, -3.663923, -0.305170, -2.221304, -3.553533, -1.213470,  5.826527,
+   -0.068042, -1.683495, -0.069138, -1.576054, -1.299983, -1.012997, -1.294878, -2.363065, -2.528844, -1.076382, -1.796229, -1.004336, -0.999449, -3.161436, -1.612919,  2.071710,  6.817956,
+   -3.790328, -4.019108, -5.543911, -6.321502, -3.456164, -2.919725, -4.253197, -3.737232, -3.513238, -3.870811, -2.447829, -4.434676, -2.137255,  1.376341, -5.481260, -4.127804, -3.643382, 15.756041,
+   -2.646022, -2.540799, -3.122641, -4.597428, -3.610671, -2.131601, -3.030688, -4.559647,  2.538948, -1.997058, -1.593097, -2.730047, -1.492308,  4.408690, -4.379667, -2.528713, -2.408996,  3.231335,  9.892544,
+   -0.284140, -3.753871, -4.314525, -4.713963, -1.211518, -3.297575, -3.663425, -4.708118, -4.676220,  3.820569,  1.182672, -3.393535,  1.030861, -1.273542, -3.523054, -2.469318, -0.083276, -4.251392, -1.811267,  5.653391,
+]
+
+priv const BLOSUM_FREQ: [f64; 20] = [
+    0.077, 0.051, 0.043, 0.052, 0.020, 0.041, 0.062, 0.074, 0.023, 0.052,
+    0.091, 0.059, 0.024, 0.040, 0.051, 0.069, 0.059, 0.014, 0.032, 0.066,
+]
+
+priv const RAW_POLARITY: [f64; 20] = [
+     8.1, 10.5, 11.6, 13.0,  5.5, 10.5, 12.3,  9.0, 10.4,  5.2,
+     4.9, 11.3,  5.7,  5.2,  8.0,  9.2,  8.6,  5.4,  6.2,  5.9,
+]
+
+priv const RAW_VOLUME: [f64; 20] = [
+     31.0, 124.0,  56.0,  54.0,  55.0,  85.0,  83.0,   3.0,  96.0, 111.0,
+    111.0, 119.0, 105.0, 132.0,  32.5,  32.0,  61.0, 170.0, 136.0,  84.0,
+]
+
+priv struct Scoring {
+    is_dna: bool
+    nalphabets: u64
+    nscored: u64
+    amino_map: [u8; 256]
+    sub_i32: Vec<i32>
+    sub_f64: Vec<f64>
+    sub_f64_32: [f64; 1024]
+    fft_f64: Vec<f64>
+    polarity: Vec<f64>
+    volume: Vec<f64>
+    gap_open: i32
+    gap_extend: i32
+    gap_open_f64: f64
+    gap_extend_f64: f64
+}
+
+@overflow(wrap)
+priv fn pad_sub_f64_32(sub: [f64], nalpha: u64) -> [f64; 1024] {
+    let out: [f64; 1024] = [0.0; 1024]
+    let lim = if nalpha < 32 { nalpha } else { 32 }
+    for a in 0u64..lim {
+        let sb = a * nalpha
+        let db = a << 5
+        for b in 0u64..lim {
+            out[db | b] = sub[sb + b]
+        }
+    }
+    out
+}
+
+priv fn round_half_away(x: f64) -> i32 {
+    if x > 0.0 {
+        (x + 0.5).to_i32()
+    } else if x < 0.0 {
+        (x - 0.5).to_i32()
+    } else {
+        0
+    }
+}
+
+priv fn z_normalize_20(vals: [f64; 20]) -> Vec<f64> {
+    let mean: f64 = 0.0
+    for i in 0u64..20 { mean += vals[i] }
+    mean = mean / 20.0
+    let var_sum: f64 = 0.0
+    for i in 0u64..20 {
+        let d = vals[i] - mean
+        var_sum += d * d
+    }
+    let sd = std.f64.sqrt(var_sum / 20.0)
+    let out = Vec.filled<f64>(20, 0.0)
+    for i in 0u64..20 {
+        out[i] = (vals[i] - mean) / sd
+    }
+    out
+}
+
+priv fn build_amino_map(chars: [u8; 26]) -> [u8; 256] {
+    let map: [u8; 256] = [255u8; 256]
+    for i in 0u64..26 {
+        map[chars[i].to_u64()] = i.to_u8()
+    }
+    map
+}
+
+priv fn build_protein_scoring() -> Scoring {
+    let mtx = Vec.filled<f64>(400, 0.0)
+    let k: u64 = 0
+    for i in 0u64..20 {
+        for j in 0u64..(i + 1) {
+            let v = BLOSUM62_RAW[k]
+            mtx[i * 20 + j] = v
+            mtx[j * 20 + i] = v
+            k += 1
+        }
+    }
+    let avg2: f64 = 0.0
+    for i in 0u64..20 {
+        for j in 0u64..20 {
+            avg2 += mtx[i * 20 + j] * BLOSUM_FREQ[i] * BLOSUM_FREQ[j]
+        }
+    }
+    for idx in 0u64..400 { mtx[idx] -= avg2 }
+    let diag_avg: f64 = 0.0
+    for i in 0u64..20 { diag_avg += mtx[i * 20 + i] * BLOSUM_FREQ[i] }
+    let scale = 600.0 / diag_avg
+    for idx in 0u64..400 { mtx[idx] *= scale }
+
+    let sub_i32 = Vec.filled<i32>(NALPHA * NALPHA, 0)
+    let sub_f64 = Vec.filled<f64>(NALPHA * NALPHA, 0.0)
+    let fft_f64 = Vec.filled<f64>(NALPHA * NALPHA, 0.0)
+    for i in 0u64..20 {
+        for j in 0u64..20 {
+            let r = round_half_away(mtx[i * 20 + j])
+            sub_i32[i * NALPHA + j] = r
+            let rf = r.to_f64()
+            sub_f64[i * NALPHA + j] = rf
+            fft_f64[i * NALPHA + j] = rf
+        }
+    }
+
+    let pol = z_normalize_20(RAW_POLARITY)
+    let vol = z_normalize_20(RAW_VOLUME)
+    // penalty = (int)(600.0/1000.0 * -1530.0 + 0.5) = -917
+    let gap_open: i32 = -917
+    let sub_f64_32 = pad_sub_f64_32(sub_f64.view_of(), NALPHA)
+    Scoring {
+        is_dna: false,
+        nalphabets: NALPHA,
+        nscored: 20,
+        amino_map: build_amino_map(PROTEIN_CHARS),
+        sub_i32,
+        sub_f64,
+        sub_f64_32,
+        fft_f64,
+        polarity: pol,
+        volume: vol,
+        gap_open,
+        gap_extend: 0,
+        gap_open_f64: gap_open.to_f64(),
+        gap_extend_f64: 0.0,
+    }
+}
+
+priv fn build_dna_scoring() -> Scoring {
+    let kr: f64 = 2.0
+    let rate: [f64; 16] = [
+        0.0, kr,  1.0, 1.0,
+        kr,  0.0, 1.0, 1.0,
+        1.0, 1.0, 0.0, kr,
+        1.0, 1.0, kr,  0.0,
+    ]
+    let mutab: [f64; 4] = [0.0; 4]
+    let total: f64 = 0.0
+    for i in 0u64..4 {
+        let m: f64 = 0.0
+        for j in 0u64..4 { m += rate[i * 4 + j] * 0.25 }
+        mutab[i] = m
+        total += m * 0.25
+    }
+    let delta = 0.01 / total
+    let pam1: [f64; 16] = [0.0; 16]
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            if i != j {
+                pam1[i * 4 + j] = delta * rate[i * 4 + j] * 0.25
+            } else {
+                pam1[i * 4 + j] = 1.0 - delta * mutab[i]
+            }
+        }
+    }
+    let pamx: [f64; 16] = [0.0; 16]
+    for i in 0u64..4 { pamx[i * 4 + i] = 1.0 }
+    for _ in 0u64..200 {
+        let prev = pamx
+        for i in 0u64..4 {
+            for j in 0u64..4 {
+                let s: f64 = 0.0
+                for kk in 0u64..4 { s += prev[i * 4 + kk] * pam1[kk * 4 + j] }
+                pamx[i * 4 + j] = s
+            }
+        }
+    }
+    for idx in 0u64..16 {
+        let v = pamx[idx] / 0.25
+        let clamped = if v <= 0.0 { 0.00001 } else { v }
+        pamx[idx] = std.f64.log10(clamped) * 1000.0
+    }
+    let avg: f64 = 0.0
+    for idx in 0u64..16 { avg += pamx[idx] * 0.25 * 0.25 }
+    for idx in 0u64..16 { pamx[idx] -= avg }
+    let davg: f64 = 0.0
+    for i in 0u64..4 { davg += pamx[i * 4 + i] * 0.25 }
+    let sc = 600.0 / davg
+    for idx in 0u64..16 { pamx[idx] *= sc }
+
+    let sub_i32 = Vec.filled<i32>(NALPHA * NALPHA, 0)
+    for i in 0u64..4 {
+        for j in 0u64..4 {
+            sub_i32[i * NALPHA + j] = round_half_away(pamx[i * 4 + j])
+        }
+    }
+    // u (4) mirrors t (3)
+    for i in 0u64..5 {
+        sub_i32[4 * NALPHA + i] = sub_i32[3 * NALPHA + i]
+        sub_i32[i * NALPHA + 4] = sub_i32[i * NALPHA + 3]
+    }
+    // Uppercase A,G,C,T,U (5..9) mirror 0..4
+    for i in 5u64..10 {
+        for j in 5u64..10 {
+            sub_i32[i * NALPHA + j] = sub_i32[(i - 5) * NALPHA + (j - 5)]
+        }
+    }
+    // Fill IUPAC ambiguity codes (r,y,k,m,s,w and b,d,h,v); DNA_CHARS starts with "agctu..."
+    let amap = build_amino_map(DNA_CHARS)
+    let a: u64 = 0
+    let g: u64 = 1
+    let c: u64 = 2
+    let t: u64 = 3
+    let amb2_ch: [u8; 6] = ['r', 'y', 'k', 'm', 's', 'w']
+    let amb2_b1: [u64; 6] = [a, c, g, a, g, a]
+    let amb2_b2: [u64; 6] = [g, t, t, c, c, t]
+    for idx in 0u64..6 {
+        let ci = amap[amb2_ch[idx].to_u64()].to_u64()
+        let b1 = amb2_b1[idx]
+        let b2 = amb2_b2[idx]
+        for i in 0u64..26 {
+            let v = round_half_away((sub_i32[b1 * NALPHA + i].to_f64() + sub_i32[b2 * NALPHA + i].to_f64()) / 2.0)
+            sub_i32[i * NALPHA + ci] = v
+            sub_i32[ci * NALPHA + i] = v
+        }
+        sub_i32[ci * NALPHA + ci] = round_half_away((sub_i32[b1 * NALPHA + b1].to_f64() + sub_i32[b2 * NALPHA + b2].to_f64()) / 2.0)
+    }
+    let amb3_ch: [u8; 4] = ['b', 'd', 'h', 'v']
+    let amb3_b1: [u64; 4] = [c, a, a, a]
+    let amb3_b2: [u64; 4] = [g, g, c, c]
+    let amb3_b3: [u64; 4] = [t, t, t, g]
+    for idx in 0u64..4 {
+        let ci = amap[amb3_ch[idx].to_u64()].to_u64()
+        let b1 = amb3_b1[idx]
+        let b2 = amb3_b2[idx]
+        let b3 = amb3_b3[idx]
+        for i in 0u64..26 {
+            let v = round_half_away((sub_i32[b1 * NALPHA + i].to_f64() + sub_i32[b2 * NALPHA + i].to_f64() + sub_i32[b3 * NALPHA + i].to_f64()) / 3.0)
+            sub_i32[i * NALPHA + ci] = v
+            sub_i32[ci * NALPHA + i] = v
+        }
+        sub_i32[ci * NALPHA + ci] = round_half_away((sub_i32[b1 * NALPHA + b1].to_f64() + sub_i32[b2 * NALPHA + b2].to_f64() + sub_i32[b3 * NALPHA + b3].to_f64()) / 3.0)
+    }
+
+    let sub_f64 = Vec.filled<f64>(NALPHA * NALPHA, 0.0)
+    let fft_f64 = Vec.filled<f64>(NALPHA * NALPHA, 0.0)
+    for idx in 0u64..(NALPHA * NALPHA) {
+        sub_f64[idx] = sub_i32[idx].to_f64()
+    }
+    for i in 0u64..10 {
+        for j in 0u64..10 {
+            fft_f64[i * NALPHA + j] = sub_i32[i * NALPHA + j].to_f64()
+        }
+    }
+
+    // penalty = (int)(3 * 600.0/1000.0 * -1530.0 + 0.5) = -2753
+    let gap_open: i32 = -2753
+    let sub_f64_32 = pad_sub_f64_32(sub_f64.view_of(), NALPHA)
+    Scoring {
+        is_dna: true,
+        nalphabets: NALPHA,
+        nscored: 10,
+        amino_map: amap,
+        sub_i32,
+        sub_f64,
+        sub_f64_32,
+        fft_f64,
+        polarity: Vec.new<f64>(),
+        volume: Vec.new<f64>(),
+        gap_open,
+        gap_extend: 0,
+        gap_open_f64: gap_open.to_f64(),
+        gap_extend_f64: 0.0,
+    }
+}
+
+priv fn build_scoring(is_dna: bool) -> Scoring {
+    if is_dna { build_dna_scoring() } else { build_protein_scoring() }
+}

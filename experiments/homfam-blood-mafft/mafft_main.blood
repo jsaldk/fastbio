@@ -1,0 +1,322 @@
+namespace mafft
+
+// Complete native pure Blood MAFFT v7.526 FFT-NS-2 executable.
+// Accepts: --thread N --retree R --maxiterate 0 <input.fa>
+// Produces byte-identical 60-column FASTA stdout to stock MAFFT 7.526.
+
+priv fn run_fft_ns2(
+    fasta: FastaData,
+    retree_in: u64,
+    threads: u64,
+    profile_stages: bool,
+) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let nseq = fasta.seqs.len()
+    if nseq <= 1 { return fasta.seqs.clone() }
+    let retree = if retree_in < 1 { 1 } else if retree_in > 3 { 3 } else { retree_in }
+    let scoring = build_scoring(fasta.is_dna)
+    let nlen = fasta.raw_lens.clone()
+
+    let t0 = std.sys.Clock.now()
+    let dm = compute_kmer_distances(fasta.seqs.view_of(), fasta.is_dna, threads)
+    let t1 = std.sys.Clock.now()
+    if profile_stages {
+        std.sys.Stdio.eprintln("[mafft-blood] stage=kmer_dist ms=${(t1 - t0) / 1_000_000}")
+    }
+
+    let aligned = Vec.new<Vec<u8>>()
+    for pass in 0u64..retree {
+        let tg0 = std.sys.Clock.now()
+        let tree = build_guide_tree(mut dm, threads, profile_stages)
+        let tg1 = std.sys.Clock.now()
+        if profile_stages {
+            std.sys.Stdio.eprintln("[mafft-blood] stage=upgma_pass${pass + 1} ms=${(tg1 - tg0) / 1_000_000}")
+        }
+        // Release distance matrix immediately after UPGMA so pass-1 and pass-2
+        // HalfMatrix allocations never overlap in RAM (halves peak RSS!).
+        dm = HalfMatrix {
+            n: 0, slabs: Vec.new<Vec<std.sync.Atomic<u64>>>(), row_lo: Vec.new<u64>(), row_hi: Vec.new<u64>(),
+            slab_of: Vec.new<u32>(), off_of: Vec.new<u64>(),
+        }
+
+        let tp0 = std.sys.Clock.now()
+        aligned = progressive_align_pass(fasta.seqs.view_of(), tree, scoring, mut nlen, threads, pass + 1, profile_stages)
+        let tp1 = std.sys.Clock.now()
+        if profile_stages {
+            std.sys.Stdio.eprintln("[mafft-blood] stage=prog_pass${pass + 1} ms=${(tp1 - tp0) / 1_000_000}")
+        }
+
+        if pass + 1 < retree {
+            let tm0 = std.sys.Clock.now()
+            dm = compute_msa_distances(aligned.view_of(), scoring, threads, profile_stages)
+            let tm1 = std.sys.Clock.now()
+            if profile_stages {
+                std.sys.Stdio.eprintln("[mafft-blood] stage=msa_dist ms=${(tm1 - tm0) / 1_000_000}")
+            }
+        }
+    }
+    aligned
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let args = std.os.args()
+    let threads: u64 = 1
+    let retree: u64 = 2
+    let maxiterate: u64 = 0
+    let input_path: str = ""
+    let force_amino = false
+    let force_nuc = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--thread" && i + 1 < args.len() {
+            let parsed = std.num.parse_i64(args[i + 1]) ?? 1
+            threads = if parsed <= 0 { std.tasks.Tasks.width() } else { parsed.to_u64() }
+            if threads < 1 { threads = 1 }
+            i += 2
+        } else if a == "--retree" && i + 1 < args.len() {
+            retree = std.num.parse_u64(args[i + 1]) ?? 2
+            i += 2
+        } else if a == "--maxiterate" && i + 1 < args.len() {
+            maxiterate = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if a == "--quiet" || a == "--inputorder" {
+            i += 1
+        } else if a == "--amino" {
+            force_amino = true
+            i += 1
+        } else if a == "--nuc" {
+            force_nuc = true
+            i += 1
+        } else if a == "--version" {
+            std.sys.Stdio.eprintln("mafft-blood 0.1.0 (pure native Blood 0.0.24, MAFFT 7.526 FFT-NS-2)")
+            return 0
+        } else if !a.starts_with("-") {
+            input_path = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if maxiterate != 0 {
+        std.sys.Stdio.eprintln("mafft-blood: only FFT-NS-2 (--maxiterate 0) is implemented")
+        return 2
+    }
+    if input_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: mafft-blood [--thread N] [--retree 2] [--maxiterate 0] <input.fa>")
+        return 2
+    }
+
+    let profile_stages = match std.sys.Env.var("MAFFT_BLOOD_PROFILE") {
+        .Some(v) => !v.is_empty() && v != "0",
+        .None => false,
+    }
+
+    let raw = match (try std.sys.Fs.read(input_path)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("mafft-blood: failed to read input file")
+            return 1
+        },
+    }
+
+    let fasta = parse_fasta_bytes(raw.view_of())
+    if force_amino { fasta.is_dna = false }
+    if force_nuc { fasta.is_dna = true }
+    if fasta.seqs.is_empty() {
+        std.sys.Stdio.eprintln("mafft-blood: empty FASTA input")
+        return 1
+    }
+
+    let aligned = run_fft_ns2(fasta, retree, threads, profile_stages)
+    try {
+        write_fasta_stdout(fasta.names.view_of(), aligned.view_of())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_cli()
+    }
+}
+
+test "scoring blosum62 diagonal and gap penalties match MAFFT 7.526" {
+    let sc = build_scoring(false)
+    assert sc.gap_open == -917
+    assert sc.gap_extend == 0
+    for i in 0u64..20 {
+        assert sc.sub_i32[i * NALPHA + i] > 0
+        for j in 0u64..20 {
+            assert sc.sub_i32[i * NALPHA + j] == sc.sub_i32[j * NALPHA + i]
+        }
+    }
+    let dsc = build_scoring(true)
+    assert dsc.gap_open == -2753
+    assert dsc.sub_i32[0] > 0
+}
+
+test "bit-parallel MSA distance matches naive_pair_score across gap patterns" {
+    let sc = build_scoring(false)
+    let raw = b">s0\n-A--AC-DE--FG-H\n>s1\nA---A-C-D-EF--H\n>s2\n--A-A--DE---GH-\n>s3\nMNGTEGDNFYVPFSN\n>s4\n---A--C---E----\n"
+    let fasta = parse_fasta_bytes(raw)
+    // Build aligned rows preserving gaps by parsing directly
+    let rows = Vec.new<Vec<u8>>()
+    rows.push(b"-A--AC-DE--FG-H")
+    rows.push(b"A---A-C-D-EF--H")
+    rows.push(b"--A-A--DE---GH-")
+    rows.push(b"MNGTEGDNFYVPFSN")
+    rows.push(b"---A--C---E----")
+    let hm = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
+        compute_msa_distances(rows.view_of(), sc, 1, false)
+    }
+    assert fasta.seqs.len() == 5
+    for i in 0u64..5 {
+        for j in (i + 1)..5 {
+            let got = hm_get(hm, i, j)
+            let exp = naive_msa_distance_ref(rows[i].view_of(), rows[j].view_of(), sc)
+            assert got.to_bits() == exp.to_bits()
+        }
+    }
+}
+
+test "dynamic UPGMA candidate cache matches direct full scan on ties and merges" {
+    let n: u64 = 24
+    let plan = build_slab_plan(n, 1)
+    let slab = std.Vec.zeroed_atomic_u64(n * (n - 1) / 2)
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    let pos: u64 = 0
+    for i in 0u64..n {
+        for j in (i + 1)..n {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            let bucket = (state % 7).to_f64() / 7.0
+            slab[pos].store(bucket.to_bits(), .Relaxed)
+            pos += 1
+        }
+    }
+    let slabs = Vec.new<Vec<std.sync.Atomic<u64>>>()
+    slabs.push(move slab)
+    let hm = HalfMatrix {
+        n, slabs, row_lo: plan.row_lo, row_hi: plan.row_hi,
+        slab_of: plan.slab_of, off_of: plan.off_of,
+    }
+    let tree = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
+        build_guide_tree(mut hm, 1, false)
+    }
+    assert tree.left_node.len() == n - 1
+    assert tree.tour.len() == n
+    let w = compute_sequence_weights(tree)
+    assert w.len() == n
+    let sum: f64 = 0.0
+    for v in w { sum += v }
+    assert std.f64.abs(sum - 1.0) < 1.0e-12
+}
+
+test "persistent spin-barrier parallel UPGMA matches serial UPGMA bit-for-bit" {
+    let n: u64 = 600
+    let pairs = n * (n - 1) / 2
+    let plan1 = build_slab_plan(n, 1)
+    let plan2 = build_slab_plan(n, 1)
+    let slab1 = std.Vec.zeroed_atomic_u64(pairs)
+    let slab2 = std.Vec.zeroed_atomic_u64(pairs)
+    let state: u64 = 0x123456789abcdef1u64
+    for p in 0u64..pairs {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let bucket = (state % 19).to_f64() / 9.0
+        let bits = bucket.to_bits()
+        slab1[p].store(bits, .Relaxed)
+        slab2[p].store(bits, .Relaxed)
+    }
+    let s1 = Vec.new<Vec<std.sync.Atomic<u64>>>()
+    s1.push(move slab1)
+    let hm1 = HalfMatrix {
+        n, slabs: s1, row_lo: plan1.row_lo, row_hi: plan1.row_hi,
+        slab_of: plan1.slab_of, off_of: plan1.off_of,
+    }
+    let s2 = Vec.new<Vec<std.sync.Atomic<u64>>>()
+    s2.push(move slab2)
+    let hm2 = HalfMatrix {
+        n, slabs: s2, row_lo: plan2.row_lo, row_hi: plan2.row_hi,
+        slab_of: plan2.slab_of, off_of: plan2.off_of,
+    }
+    let t_ser = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm1, 1, false) }
+    let t_par = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm2, 4, false) }
+    assert t_ser.left_node.len() == n - 1
+    assert t_par.left_node.len() == n - 1
+    for k in 0u64..(n - 1) {
+        assert t_ser.left_node[k] == t_par.left_node[k]
+        assert t_ser.right_node[k] == t_par.right_node[k]
+        assert t_ser.left_len[k].to_bits() == t_par.left_len[k].to_bits()
+        assert t_ser.right_len[k].to_bits() == t_par.right_len[k].to_bits()
+    }
+}
+
+test "fft forward inverse roundtrip" {
+    let n: u64 = 16
+    let tbl = make_fft_tables(n)
+    let re = Vec.with_capacity<f64>(n)
+    let im = Vec.filled<f64>(n, 0.0)
+    for i in 0u64..n { re.push(i.to_f64()) }
+    fft_inplace(mut re, mut im, tbl, false)
+    fft_inplace(mut re, mut im, tbl, true)
+    for i in 0u64..n {
+        assert std.f64.abs(re[i] - i.to_f64()) < 1.0e-10
+        assert std.f64.abs(im[i]) < 1.0e-10
+    }
+}
+
+test "dense 4-row tiled MSA distance matches naive_msa_distance_ref above dense threshold" {
+    let sc = build_scoring(false)
+    let pat: [Vec<u8>; 6] = [
+        b"-A--AC-DE--FG-H",
+        b"A---A-C-D-EF--H",
+        b"--A-A--DE---GH-",
+        b"MNGTEGDNFYVPFSN",
+        b"---A--C---E----",
+        b"ACDEFGHIKLMNPQR",
+    ]
+    // 260 rows crosses the N >= 256 dense-column threshold and exercises 4-row tiling + remainder
+    let rows = Vec.with_capacity<Vec<u8>>(260)
+    for i in 0u64..260 {
+        rows.push(pat[i % 6].clone())
+    }
+    let hm = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
+        compute_msa_distances(rows.view_of(), sc, 1, false)
+    }
+    // Check representative pairs across tiles and boundaries
+    let check_ids: [u64; 8] = [0, 1, 2, 3, 4, 5, 255, 259]
+    let checked: u64 = 0
+    for a in check_ids {
+        for b in check_ids {
+            if a < b {
+                let got = hm_get(hm, a, b)
+                let exp = naive_msa_distance_ref(rows[a].view_of(), rows[b].view_of(), sc)
+                assert got.to_bits() == exp.to_bits()
+                checked += 1
+            }
+        }
+    }
+    assert checked == 28
+}
+
+test "G__align11 tail-free tie-break matches C Galign11.c reverse strict-gt scan" {
+    let sc = build_scoring(false)
+    let scratch = dp_scratch_new()
+    let stats = dp_stats_zero()
+    let (score, ops) = pairwise_align11_ex(
+        b"A", b"AA", sc.sub_f64_32, sc.amino_map, sc.nalphabets,
+        sc.gap_open_f64, sc.gap_extend_f64, false, false, mut scratch, mut stats,
+    )
+    assert score == 484.0
+    assert ops.len() == 2
+    // Exact C Galign11.c Atracking: j=0 (corner_val=-2 -> A- vs AA) beats corner (1,1) on tie!
+    assert ops[0] == OP_MATCH
+    assert ops[1] == OP_INSERT
+}

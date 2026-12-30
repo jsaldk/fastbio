@@ -1,0 +1,917 @@
+namespace mafft
+
+// Exact dynamic critical-path progressive alignment over compact Euler-tour guide tree.
+// v6 architecture (zero eager row copying):
+// - Compact 1-byte `step_ops` stored per merge step (zero `node_rows` / `rebuild_one_row`!).
+// - When a child lacks a cached `cpmxhist` profile (FFT step or `<= 20` seqs), an O(log N)
+//   heavy-light iterative materializer streams raw leaves directly into a reused per-worker
+//   flat byte buffer (`MatScratch`) using in-place column-map compaction (<= 17 map buffers
+//   even at N = 93,681, zero per-node heap allocs!) and builds the profile in exact Euler-tour
+//   order via `profile_from_flat`.
+// - True binary max-heap scheduler prioritized by top-down critical-path work
+//   (`work = sz * est_len + 3 * L0 * L1` accumulated to root), zero wave barriers.
+// - Per-step uncontended `Mutex<Vec<u8>>` op storage (tree subtrees are strictly disjoint!),
+//   allowing lock-free concurrent on-demand subtree materialization without blocking `sched`.
+// - Optional progressive telemetry (`MAFFT_BLOOD_PROFILE=1`): dp/fft counts, DP cells/s,
+//   anchor count, profile-build/DP/mat times, worker busy/idle time, critical-path tail.
+
+// Compute exact disttbfast.c:2850,2925 ffttry schedule, mutating nlen in place across passes.
+@overflow(wrap)
+priv fn compute_fft_try_schedule(tree: GuideTree, mut nlen: Vec<i32>) -> Vec<u8> {
+    let nsteps = tree.left_node.len()
+    let out = Vec.with_capacity<u8>(nsteps)
+    for s in 0u64..nsteps {
+        let ln = tree.left_node[s].to_u64()
+        let rn = tree.right_node[s].to_u64()
+        let m1 = tree.tour[tree.tour_lo[ln].to_u64()].to_u64()
+        let m2 = tree.tour[tree.tour_lo[rn].to_u64()].to_u64()
+        let c1 = (tree.tour_hi[ln] - tree.tour_lo[ln]).to_i32()
+        let c2 = (tree.tour_hi[rn] - tree.tour_lo[rn]).to_i32()
+        let try_fft = nlen[m1] > c1 && nlen[m2] > c2
+        nlen[m1] = (0.5 * (nlen[m1] + nlen[m2]).to_f64()).to_i32()
+        out.push(if try_fft { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn normalized_member_weights(members: [u32], weights: [f64]) -> (Vec<f64>, f64) {
+    let nm = members.len()
+    let w = Vec.with_capacity<f64>(nm)
+    let sum: f64 = 0.0
+    for m in members {
+        let v = weights[m.to_u64()]
+        w.push(v)
+        sum += v
+    }
+    if sum > 0.0 || std.f64.is_nan(sum) {
+        for i in 0u64..nm { w[i] = w[i] / sum }
+    } else {
+        for i in 0u64..nm { w[i] = 1.0 }
+    }
+    (w, sum)
+}
+
+priv struct MergePlan {
+    will_cache: Vec<u8>
+    priority: Vec<u64>
+}
+
+// Precompute in O(N):
+// - will_cache[u]: true iff internal node u = n+s produces a cached cpmxhist profile.
+// - priority[s]: top-down critical-path work estimate to root for binary max-heap dispatch.
+@overflow(wrap)
+priv fn build_merge_plan(
+    tree: GuideTree,
+    raw_seqs: [Vec<u8>],
+    step_fft: [u8],
+    weights: [f64],
+) -> MergePlan {
+    let n = tree.nseq
+    let nsteps = tree.left_node.len()
+    let total_nodes = 2 * n - 1
+    let will_cache = Vec.filled<u8>(total_nodes, 0u8)
+    let eff_sum = Vec.filled<f64>(total_nodes, 0.0)
+    let est_len = Vec.filled<u64>(total_nodes, 0u64)
+    for i in 0u64..n {
+        eff_sum[i] = weights[i]
+        est_len[i] = raw_seqs[i].len()
+    }
+
+    let step_work = Vec.with_capacity<u64>(nsteps)
+    for s in 0u64..nsteps {
+        let ln = tree.left_node[s].to_u64()
+        let rn = tree.right_node[s].to_u64()
+        let u = n + s
+        let tot = eff_sum[ln] + eff_sum[rn]
+        eff_sum[u] = tot
+        let combined = (tree.tour_hi[u] - tree.tour_lo[u]).to_u64()
+        if step_fft[s] == 0u8 && combined > 20 && tot > 0.0 {
+            will_cache[u] = 1u8
+        }
+        let l0 = est_len[ln]
+        let l1 = est_len[rn]
+        let lmax = if l0 > l1 { l0 } else { l1 }
+        let lmin = if l0 < l1 { l0 } else { l1 }
+        let est = lmax + (lmin >> 4)
+        est_len[u] = est
+        step_work.push(combined * est + 3 * l0 * l1 + 1)
+    }
+
+    let priority = Vec.filled<u64>(nsteps, 0u64)
+    let none_idx: u32 = 0xffffffffu32
+    let s_rev = nsteps
+    while s_rev > 0 {
+        s_rev -= 1
+        let u = n + s_rev
+        let p = tree.parent_step[u]
+        let parent_prio = if p != none_idx { priority[p.to_u64()] } else { 0u64 }
+        priority[s_rev] = step_work[s_rev] + parent_prio
+    }
+
+    MergePlan { will_cache, priority }
+}
+
+// Reusable per-worker O(log N) heavy-light materialization buffers (zero per-node allocs!).
+priv struct MatScratch {
+    flat_buf: Vec<u8>
+    cur_map: Vec<u32>
+    stack_maps: Vec<Vec<u32>>
+    stack_nodes: Vec<u64>
+}
+
+priv fn mat_scratch_new() -> MatScratch {
+    let stack_maps = Vec.with_capacity<Vec<u32>>(24)
+    for _ in 0u64..24 { stack_maps.push(Vec.new<u32>()) }
+    MatScratch {
+        flat_buf: Vec.new<u8>(),
+        cur_map: Vec.new<u32>(),
+        stack_maps,
+        stack_nodes: Vec.filled<u64>(24, 0u64),
+    }
+}
+
+priv fn ensure_len_u8_fill(mut v: Vec<u8>, len: u64, fill: u8) {
+    let cur = v.len()
+    if cur >= len {
+        v.truncate(len)
+        for i in 0u64..len { v[i] = fill }
+    } else {
+        for i in 0u64..cur { v[i] = fill }
+        v.reserve(len - cur)
+        for _ in cur..len { v.push(fill) }
+    }
+}
+
+@overflow(wrap)
+priv fn split_maps_inplace(
+    ops: [u8],
+    big_gap: u8,
+    small_gap: u8,
+    mut cur_map: Vec<u32>,
+    mut big_map: Vec<u32>,
+) {
+    let olen = ops.len()
+    big_map.clear()
+    let wp: u64 = 0
+    for j in 0u64..olen {
+        let op = ops[j]
+        let mapped = cur_map[j]
+        if op != big_gap {
+            big_map.push(mapped)
+        }
+        if op != small_gap {
+            cur_map[wp] = mapped
+            wp += 1
+        }
+    }
+    cur_map.truncate(wp)
+}
+
+// Single-threaded O(log N) heavy-light materialization directly into `ms.flat_buf` (sz * width).
+@overflow(wrap)
+priv fn materialize_subtree_flat_serial(
+    root_u: u64,
+    tree: GuideTree,
+    raw_seqs: [Vec<u8>],
+    step_ops: [Vec<u8>],
+    mut ms: MatScratch,
+) -> (u64, u64) {
+    let n = tree.nseq
+    let base_euler = tree.tour_lo[root_u].to_u64()
+    let sz = tree.tour_hi[root_u].to_u64() - base_euler
+    let width = step_ops[root_u - n].len()
+    let total_bytes = sz * width
+    ensure_len_u8_fill(mut ms.flat_buf, total_bytes, '-')
+
+    ms.cur_map.clear()
+    ms.cur_map.reserve(width)
+    for j in 0u64..width { ms.cur_map.push(j.to_u32()) }
+
+    let cur_u = root_u
+    let sp: u64 = 0
+    while true {
+        if cur_u < n {
+            let local_idx = tree.tour_pos[cur_u].to_u64() - base_euler
+            let row_off = local_idx * width
+            let raw = raw_seqs[cur_u].view_of()
+            let rlen = raw.len()
+            for p in 0u64..rlen {
+                ms.flat_buf[row_off + ms.cur_map[p].to_u64()] = raw[p]
+            }
+            if sp == 0 { break }
+            sp -= 1
+            cur_u = ms.stack_nodes[sp]
+            std.mem.swap(mut ms.cur_map, mut ms.stack_maps[sp])
+        } else {
+            let s = cur_u - n
+            let ln = tree.left_node[s].to_u64()
+            let rn = tree.right_node[s].to_u64()
+            let sz_l = tree.tour_hi[ln] - tree.tour_lo[ln]
+            let sz_r = tree.tour_hi[rn] - tree.tour_lo[rn]
+            let big_u = if sz_l >= sz_r { ln } else { rn }
+            let small_u = if sz_l >= sz_r { rn } else { ln }
+            let big_gap = if sz_l >= sz_r { OP_INSERT } else { OP_DELETE }
+            let small_gap = if sz_l >= sz_r { OP_DELETE } else { OP_INSERT }
+            while sp >= ms.stack_maps.len() {
+                ms.stack_maps.push(Vec.new<u32>())
+                ms.stack_nodes.push(0u64)
+            }
+            split_maps_inplace(step_ops[s].view_of(), big_gap, small_gap, mut ms.cur_map, mut ms.stack_maps[sp])
+            ms.stack_nodes[sp] = big_u
+            sp += 1
+            cur_u = small_u
+        }
+    }
+    (sz, width)
+}
+
+// Multi-threaded O(log N) heavy-light materialization reading strictly disjoint descendant
+// `step_ops_locks[s]` (100% uncontended by tree structure!).
+@overflow(wrap)
+priv fn materialize_subtree_flat_par(
+    root_u: u64,
+    tree: GuideTree,
+    raw_seqs: [Vec<u8>],
+    step_ops_locks: [std.sync.Mutex<Vec<u8>>],
+    mut ms: MatScratch,
+) -> (u64, u64) {
+    let n = tree.nseq
+    let base_euler = tree.tour_lo[root_u].to_u64()
+    let sz = tree.tour_hi[root_u].to_u64() - base_euler
+    let width = step_ops_locks[root_u - n].with { ops => ops.len() }
+    let total_bytes = sz * width
+    ensure_len_u8_fill(mut ms.flat_buf, total_bytes, '-')
+
+    ms.cur_map.clear()
+    ms.cur_map.reserve(width)
+    for j in 0u64..width { ms.cur_map.push(j.to_u32()) }
+
+    let cur_u = root_u
+    let sp: u64 = 0
+    while true {
+        if cur_u < n {
+            let local_idx = tree.tour_pos[cur_u].to_u64() - base_euler
+            let row_off = local_idx * width
+            let raw = raw_seqs[cur_u].view_of()
+            let rlen = raw.len()
+            for p in 0u64..rlen {
+                ms.flat_buf[row_off + ms.cur_map[p].to_u64()] = raw[p]
+            }
+            if sp == 0 { break }
+            sp -= 1
+            cur_u = ms.stack_nodes[sp]
+            std.mem.swap(mut ms.cur_map, mut ms.stack_maps[sp])
+        } else {
+            let s = cur_u - n
+            let ln = tree.left_node[s].to_u64()
+            let rn = tree.right_node[s].to_u64()
+            let sz_l = tree.tour_hi[ln] - tree.tour_lo[ln]
+            let sz_r = tree.tour_hi[rn] - tree.tour_lo[rn]
+            let big_u = if sz_l >= sz_r { ln } else { rn }
+            let small_u = if sz_l >= sz_r { rn } else { ln }
+            let big_gap = if sz_l >= sz_r { OP_INSERT } else { OP_DELETE }
+            let small_gap = if sz_l >= sz_r { OP_DELETE } else { OP_INSERT }
+            while sp >= ms.stack_maps.len() {
+                ms.stack_maps.push(Vec.new<u32>())
+                ms.stack_nodes.push(0u64)
+            }
+            step_ops_locks[s].with { ops =>
+                split_maps_inplace(ops.view_of(), big_gap, small_gap, mut ms.cur_map, mut ms.stack_maps[sp])
+            }
+            ms.stack_nodes[sp] = big_u
+            sp += 1
+            cur_u = small_u
+        }
+    }
+    (sz, width)
+}
+
+priv struct WorkerProfStats {
+    dp_steps: u64
+    fft_steps: u64
+    dp_cells: u64
+    n_anchors: u64
+    mat_bytes: u64
+    ns_prof: u64
+    ns_dp: u64
+    ns_mat: u64
+    ns_busy: u64
+    ns_tail: u64
+}
+
+priv fn worker_prof_stats_zero() -> WorkerProfStats {
+    WorkerProfStats {
+        dp_steps: 0, fft_steps: 0, dp_cells: 0, n_anchors: 0,
+        mat_bytes: 0, ns_prof: 0, ns_dp: 0, ns_mat: 0, ns_busy: 0, ns_tail: 0,
+    }
+}
+
+priv struct WorkItem {
+    step_idx: u64
+    prof1_opt: Option<Profile>
+    prof2_opt: Option<Profile>
+    inner_threads: u64
+    is_tail: bool
+}
+
+priv struct WorkOutput {
+    ops: Vec<u8>
+    merged_prof: Option<Profile>
+}
+
+@overflow(wrap)
+priv fn run_step_core(
+    s: u64,
+    ln: u64,
+    rn: u64,
+    move prof1_in: Option<Profile>,
+    move prof2_in: Option<Profile>,
+    inner_t: u64,
+    is_tail: bool,
+    tree: GuideTree,
+    raw_seqs: [Vec<u8>],
+    weights: [f64],
+    scoring: Scoring,
+    use_fft: bool,
+    want_cache: bool,
+    profile_stages: bool,
+    mut scratch: DpScratch,
+    mut fft_cache: FftCache,
+    mut fft_work: FftWork,
+    mut mat_scratch: MatScratch,
+    mut wstats: WorkerProfStats,
+    use_par_ops: bool,
+    step_ops_serial: [Vec<u8>],
+    step_ops_locks: [std.sync.Mutex<Vec<u8>>],
+) -> WorkOutput needs { std.tasks.Tasks, std.sys.Clock } {
+    let t_step0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+    let n = tree.nseq
+    let g1 = tree.tour.view_of()[tree.tour_lo[ln].to_u64()..tree.tour_hi[ln].to_u64()]
+    let g2 = tree.tour.view_of()[tree.tour_lo[rn].to_u64()..tree.tour_hi[rn].to_u64()]
+
+    let (w1n, eff1) = normalized_member_weights(g1, weights)
+    let (w2n, eff2) = normalized_member_weights(g2, weights)
+    let is_pair11 = g1.len() == 1 && g2.len() == 1
+    let dstats = dp_stats_zero()
+
+    if !use_fft && is_pair11 {
+        let td0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        let s1 = raw_seqs[g1[0].to_u64()].view_of()
+        let s2 = raw_seqs[g2[0].to_u64()].view_of()
+        let (_, ops) = pairwise_align11_ex(
+            s1, s2, scoring.sub_f64_32, scoring.amino_map,
+            scoring.nalphabets, scoring.gap_open_f64, scoring.gap_extend_f64,
+            false, false, mut scratch, mut dstats,
+        )
+        if profile_stages {
+            let td1 = std.sys.Clock.now()
+            wstats.dp_steps += 1
+            wstats.dp_cells += dstats.dp_cells
+            wstats.ns_dp += td1 - td0
+            wstats.ns_busy += td1 - t_step0
+            if is_tail { wstats.ns_tail += td1 - t_step0 }
+        }
+        return WorkOutput { ops, merged_prof: .None }
+    }
+
+    let prof1 = match move prof1_in {
+        .Some(p) => p,
+        .None => {
+            if ln < n {
+                let tp0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let p = profile_from_single_seq(raw_seqs[ln].view_of(), w1n[0], scoring.amino_map, scoring.nalphabets)
+                if profile_stages { wstats.ns_prof += std.sys.Clock.now() - tp0 }
+                p
+            } else {
+                let tm0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let (sz, w) = if use_par_ops {
+                    materialize_subtree_flat_par(ln, tree, raw_seqs, step_ops_locks, mut mat_scratch)
+                } else {
+                    materialize_subtree_flat_serial(ln, tree, raw_seqs, step_ops_serial, mut mat_scratch)
+                }
+                let tm1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let p = profile_from_flat(
+                    mat_scratch.flat_buf.view_of(), sz, w, w1n.view_of(),
+                    scoring.amino_map, scoring.nalphabets, inner_t,
+                )
+                if profile_stages {
+                    let tp1 = std.sys.Clock.now()
+                    wstats.ns_mat += tm1 - tm0
+                    wstats.mat_bytes += sz * w
+                    wstats.ns_prof += tp1 - tm1
+                }
+                p
+            }
+        },
+    }
+
+    let prof2 = match move prof2_in {
+        .Some(p) => p,
+        .None => {
+            if rn < n {
+                let tp0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let p = profile_from_single_seq(raw_seqs[rn].view_of(), w2n[0], scoring.amino_map, scoring.nalphabets)
+                if profile_stages { wstats.ns_prof += std.sys.Clock.now() - tp0 }
+                p
+            } else {
+                let tm0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let (sz, w) = if use_par_ops {
+                    materialize_subtree_flat_par(rn, tree, raw_seqs, step_ops_locks, mut mat_scratch)
+                } else {
+                    materialize_subtree_flat_serial(rn, tree, raw_seqs, step_ops_serial, mut mat_scratch)
+                }
+                let tm1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+                let p = profile_from_flat(
+                    mat_scratch.flat_buf.view_of(), sz, w, w2n.view_of(),
+                    scoring.amino_map, scoring.nalphabets, inner_t,
+                )
+                if profile_stages {
+                    let tp1 = std.sys.Clock.now()
+                    wstats.ns_mat += tm1 - tm0
+                    wstats.mat_bytes += sz * w
+                    wstats.ns_prof += tp1 - tm1
+                }
+                p
+            }
+        },
+    }
+
+    let td0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+    let (_, ops) = if use_fft && is_pair11 && (!std.f64.is_finite(weights[g1[0].to_u64()]) || !std.f64.is_finite(weights[g2[0].to_u64()])) {
+        pairwise_align11_ex(
+            raw_seqs[g1[0].to_u64()].view_of(),
+            raw_seqs[g2[0].to_u64()].view_of(),
+            scoring.sub_f64_32,
+            scoring.amino_map,
+            scoring.nalphabets,
+            scoring.gap_open_f64,
+            scoring.gap_extend_f64,
+            false, false, mut scratch, mut dstats,
+        )
+    } else if use_fft {
+        let tot_eff = fft_total_eff(w1n.view_of(), w2n.view_of())
+        let empty_vec = Vec.new<u8>()
+        let s1_raw = if is_pair11 { raw_seqs[g1[0].to_u64()].view_of() } else { empty_vec.view_of() }
+        let s2_raw = if is_pair11 { raw_seqs[g2[0].to_u64()].view_of() } else { empty_vec.view_of() }
+        fft_profile_align(
+            prof1, prof2, is_pair11, s1_raw, s2_raw, scoring, tot_eff, false, inner_t,
+            mut scratch, mut fft_cache, mut fft_work, mut dstats,
+        )
+    } else {
+        profile_align_with_boundary(
+            prof1, prof2, scoring.sub_f64.view_of(), scoring.sub_f64_32,
+            if scoring.is_dna { scoring.nalphabets } else { scoring.nscored },
+            scoring.gap_open_f64, scoring.gap_extend_f64,
+            false, false, default_boundary(), inner_t, mut scratch, mut dstats,
+        )
+    }
+    let td1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+
+    let total_eff = eff1 + eff2
+    let merged_prof: Option<Profile> = if want_cache && !use_fft && total_eff > 0.0 {
+        let ns1: f64 = 0.0
+        for v in w1n { ns1 += v }
+        let ns2: f64 = 0.0
+        for v in w2n { ns2 += v }
+        let be1 = ns1 * eff1 / total_eff
+        let be2 = ns2 * eff2 / total_eff
+        .Some(blend_profiles_exact(prof1, prof2, be1, be2, ops.view_of(), scoring.nalphabets))
+    } else {
+        .None
+    }
+
+    if profile_stages {
+        let t_end = std.sys.Clock.now()
+        if use_fft { wstats.fft_steps += 1 } else { wstats.dp_steps += 1 }
+        wstats.dp_cells += dstats.dp_cells
+        wstats.n_anchors += dstats.n_anchors
+        wstats.ns_dp += td1 - td0
+        wstats.ns_prof += t_end - td1
+        wstats.ns_busy += t_end - t_step0
+        if is_tail { wstats.ns_tail += t_end - t_step0 }
+    }
+    let _ = s
+    WorkOutput { ops, merged_prof }
+}
+
+// Binary max-heap on ready merge steps prioritized by top-down critical-path work.
+@overflow(wrap)
+priv fn heap_push(mut heap: Vec<u64>, step: u64, priority: [u64]) {
+    let idx = heap.len()
+    heap.push(step)
+    let p = priority[step]
+    while idx > 0 {
+        let parent = (idx - 1) >> 1
+        let ps = heap[parent]
+        if priority[ps] >= p { break }
+        heap[idx] = ps
+        idx = parent
+    }
+    heap[idx] = step
+}
+
+@overflow(wrap)
+priv fn heap_pop(mut heap: Vec<u64>, priority: [u64]) -> u64 {
+    let top = heap[0]
+    let last_idx = heap.len() - 1
+    let item = heap[last_idx]
+    heap.truncate(last_idx)
+    if last_idx > 0 {
+        let p = priority[item]
+        let idx: u64 = 0
+        while true {
+            let l = (idx << 1) + 1
+            if l >= last_idx { break }
+            let r = l + 1
+            let best = if r < last_idx && priority[heap[r]] > priority[heap[l]] { r } else { l }
+            if priority[heap[best]] <= p { break }
+            heap[idx] = heap[best]
+            idx = best
+        }
+        heap[idx] = item
+    }
+    top
+}
+
+priv struct SchedState {
+    ready_heap: Vec<u64>
+    rem_children: Vec<u8>
+    cache_profs: Vec<Option<Profile>>
+    in_flight: u64
+    done_steps: u64
+}
+
+// Single O(N * W) top-down column-map composition & parallel final materialization!
+priv struct SubtreeSeed {
+    node: u64
+    col_map: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn compose_child_map(parent_map: [u32], ops: [u8], gap_op: u8) -> Vec<u32> {
+    let olen = ops.len()
+    let out = Vec.with_capacity<u32>(olen)
+    for j in 0u64..olen {
+        if ops[j] != gap_op {
+            out.push(parent_map[j])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn materialize_subtree(
+    move seed: SubtreeSeed,
+    tree: GuideTree,
+    step_ops: [Vec<u8>],
+    raw_seqs: [Vec<u8>],
+    final_width: u64,
+) -> Vec<(u32, Vec<u8>)> {
+    let n = tree.nseq
+    let out = Vec.new<(u32, Vec<u8>)>()
+    let cur_map = seed.col_map
+    let cur_u = seed.node
+    let stack_maps = Vec.with_capacity<Vec<u32>>(24)
+    for _ in 0u64..24 { stack_maps.push(Vec.new<u32>()) }
+    let stack_nodes = Vec.filled<u64>(24, 0u64)
+    let sp: u64 = 0
+
+    while true {
+        if cur_u < n {
+            let row = Vec.filled<u8>(final_width, '-')
+            let raw = raw_seqs[cur_u].view_of()
+            let rlen = raw.len()
+            for p in 0u64..rlen {
+                row[cur_map[p].to_u64()] = raw[p]
+            }
+            out.push((cur_u.to_u32(), row))
+            if sp == 0 { break }
+            sp -= 1
+            cur_u = stack_nodes[sp]
+            std.mem.swap(mut cur_map, mut stack_maps[sp])
+        } else {
+            let s = cur_u - n
+            let ln = tree.left_node[s].to_u64()
+            let rn = tree.right_node[s].to_u64()
+            let sz_l = tree.tour_hi[ln] - tree.tour_lo[ln]
+            let sz_r = tree.tour_hi[rn] - tree.tour_lo[rn]
+            let big_u = if sz_l >= sz_r { ln } else { rn }
+            let small_u = if sz_l >= sz_r { rn } else { ln }
+            let big_gap = if sz_l >= sz_r { OP_INSERT } else { OP_DELETE }
+            let small_gap = if sz_l >= sz_r { OP_DELETE } else { OP_INSERT }
+            while sp >= stack_maps.len() {
+                stack_maps.push(Vec.new<u32>())
+                stack_nodes.push(0u64)
+            }
+            split_maps_inplace(step_ops[s].view_of(), big_gap, small_gap, mut cur_map, mut stack_maps[sp])
+            stack_nodes[sp] = big_u
+            sp += 1
+            cur_u = small_u
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn materialize_aligned(
+    raw_seqs: [Vec<u8>],
+    tree: GuideTree,
+    step_ops: [Vec<u8>],
+    threads: u64,
+) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let n = raw_seqs.len()
+    let nsteps = tree.left_node.len()
+    let root = n + nsteps - 1
+    let final_width = step_ops[nsteps - 1].len()
+    let root_map = Vec.with_capacity<u32>(final_width)
+    for j in 0u64..final_width { root_map.push(j.to_u32()) }
+
+    let conc = if threads > 0 { threads } else { 1 }
+    let aligned = Vec.with_capacity<Vec<u8>>(n)
+    for _ in 0u64..n { aligned.push(Vec.new<u8>()) }
+
+    if conc == 1 || n < 64 {
+        let pairs = materialize_subtree(
+            move SubtreeSeed { node: root, col_map: root_map },
+            tree, step_ops, raw_seqs, final_width,
+        )
+        for pair in move pairs {
+            aligned[pair.0.to_u64()] = pair.1
+        }
+        return aligned
+    }
+
+    let target_seeds = conc * 4
+    let seeds = Vec.with_capacity<SubtreeSeed>(target_seeds + 2)
+    seeds.push(SubtreeSeed { node: root, col_map: root_map })
+
+    while seeds.len() < target_seeds {
+        let best_i: u64 = 0
+        let best_sz: u32 = 0u32
+        let found = false
+        for i in 0u64..seeds.len() {
+            let u = seeds[i].node
+            if u >= n {
+                let sz = tree.tour_hi[u] - tree.tour_lo[u]
+                if sz > best_sz {
+                    best_sz = sz
+                    best_i = i
+                    found = true
+                }
+            }
+        }
+        if !found || best_sz <= 16u32 { break }
+
+        let last = seeds.len() - 1
+        let cur = std.mem.replace(mut seeds[best_i], SubtreeSeed { node: 0, col_map: Vec.new<u32>() })
+        if best_i != last {
+            let tail = std.mem.replace(mut seeds[last], SubtreeSeed { node: 0, col_map: Vec.new<u32>() })
+            seeds[best_i] = tail
+        }
+        seeds.truncate(last)
+
+        let s = cur.node - n
+        let ops = step_ops[s].view_of()
+        let lmap = compose_child_map(cur.col_map.view_of(), ops, OP_INSERT)
+        let rmap = compose_child_map(cur.col_map.view_of(), ops, OP_DELETE)
+        seeds.push(SubtreeSeed { node: tree.left_node[s].to_u64(), col_map: lmap })
+        seeds.push(SubtreeSeed { node: tree.right_node[s].to_u64(), col_map: rmap })
+    }
+
+    let nseeds = seeds.len()
+    let buckets = std.tasks.for_n_bounded(nseeds, conc, { si =>
+        let seed_copy = SubtreeSeed { node: seeds[si].node, col_map: seeds[si].col_map.clone() }
+        materialize_subtree(move seed_copy, tree, step_ops, raw_seqs, final_width)
+    })
+    for bucket in move buckets {
+        for pair in move bucket {
+            aligned[pair.0.to_u64()] = pair.1
+        }
+    }
+    aligned
+}
+
+@overflow(wrap)
+priv fn progressive_align_pass(
+    raw_seqs: [Vec<u8>],
+    tree: GuideTree,
+    scoring: Scoring,
+    mut nlen: Vec<i32>,
+    threads: u64,
+    pass_num: u64,
+    profile_stages: bool,
+) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let n = raw_seqs.len()
+    if n <= 1 {
+        let out = Vec.with_capacity<Vec<u8>>(n)
+        for i in 0u64..n { out.push(raw_seqs[i].clone()) }
+        return out
+    }
+
+    let t_pass0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+    let weights = compute_sequence_weights(tree)
+    let step_fft = compute_fft_try_schedule(tree, mut nlen)
+    let plan = build_merge_plan(tree, raw_seqs, step_fft.view_of(), weights.view_of())
+    let nsteps = tree.left_node.len()
+    let total_nodes = 2 * n - 1
+    let conc = if threads > 0 { threads } else { 1 }
+    let none_idx: u32 = 0xffffffffu32
+
+    // Fast single-threaded path (zero Mutex/Channel overhead, works under Deterministic Tasks).
+    if conc == 1 || nsteps <= 2 {
+        let cache_profs = Vec.with_capacity<Option<Profile>>(total_nodes)
+        for _ in 0u64..total_nodes { cache_profs.push(.None) }
+        let step_ops = Vec.with_capacity<Vec<u8>>(nsteps)
+        let empty_locks = Vec.new_linear<std.sync.Mutex<Vec<u8>>>()
+        let scratch = dp_scratch_new()
+        let fft_cache = fft_cache_new()
+        let fft_work = fft_work_new()
+        let mat_scratch = mat_scratch_new()
+        let wstats = worker_prof_stats_zero()
+
+        for s in 0u64..nsteps {
+            let ln = tree.left_node[s].to_u64()
+            let rn = tree.right_node[s].to_u64()
+            let use_fft = step_fft[s] == 1u8
+            let p1: Option<Profile> = if !use_fft { std.mem.replace(mut cache_profs[ln], .None) } else {
+                cache_profs[ln] = .None
+                .None
+            }
+            let p2: Option<Profile> = if !use_fft { std.mem.replace(mut cache_profs[rn], .None) } else {
+                cache_profs[rn] = .None
+                .None
+            }
+            let node_id = n + s
+            let out = run_step_core(
+                s, ln, rn, move p1, move p2, conc, false,
+                tree, raw_seqs, weights.view_of(), scoring,
+                use_fft, plan.will_cache[node_id] == 1u8, profile_stages,
+                mut scratch, mut fft_cache, mut fft_work, mut mat_scratch, mut wstats,
+                false, step_ops.view_of(), empty_locks.view_linear(),
+            )
+            step_ops.push(move out.ops)
+            cache_profs[node_id] = move out.merged_prof
+        }
+        std.Vec.drain_with(move empty_locks, { move m => let _ = std.sync.Mutex.into_inner(move m) })
+        let tm0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        let aligned = materialize_aligned(raw_seqs, tree, step_ops.view_of(), conc)
+        if profile_stages {
+            let tm1 = std.sys.Clock.now()
+            let wall_ns = tm1 - t_pass0
+            let cells_m_s = if wall_ns > 0 { (wstats.dp_cells * 1000) / wall_ns } else { 0 }
+            std.sys.Stdio.eprintln("[mafft-blood] prog_detail pass=${pass_num} dp_steps=${wstats.dp_steps} fft_steps=${wstats.fft_steps} anchors=${wstats.n_anchors} dp_cells=${wstats.dp_cells} Mcells_s=${cells_m_s} prof_ms=${wstats.ns_prof / 1_000_000} dp_ms=${wstats.ns_dp / 1_000_000} mat_ms=${wstats.ns_mat / 1_000_000} mat_mb=${wstats.mat_bytes / 1_048_576} final_mat_ms=${(tm1 - tm0) / 1_000_000}")
+        }
+        return aligned
+    }
+
+    // Multi-threaded critical-path max-heap worker pool with per-step uncontended op locks!
+    let cache_profs = Vec.with_capacity<Option<Profile>>(total_nodes)
+    for _ in 0u64..total_nodes { cache_profs.push(.None) }
+
+    let step_ops_locks = Vec.new_linear<std.sync.Mutex<Vec<u8>>>()
+    for _ in 0u64..nsteps {
+        step_ops_locks.push_linear(move std.sync.Mutex.new(Vec.new<u8>()))
+    }
+
+    let prio_v = plan.priority.view_of()
+    let rem_children = Vec.filled<u8>(nsteps, 0u8)
+    let ready_heap = Vec.with_capacity<u64>(nsteps)
+    let token_ch = std.sync.Channel.new<u8>(0)
+    for s in 0u64..nsteps {
+        let rc: u8 = 0u8
+        if tree.left_node[s].to_u64() >= n { rc += 1u8 }
+        if tree.right_node[s].to_u64() >= n { rc += 1u8 }
+        rem_children[s] = rc
+        if rc == 0u8 {
+            heap_push(mut ready_heap, s, prio_v)
+            let _ = token_ch.try_send(1u8)
+        }
+    }
+
+    let sched = std.sync.Mutex.new(SchedState {
+        ready_heap,
+        rem_children,
+        cache_profs,
+        in_flight: 0,
+        done_steps: 0,
+    })
+
+    let nworkers = if conc < nsteps { conc } else { nsteps }
+    let step_fft_v = step_fft.view_of()
+    let weights_v = weights.view_of()
+    let will_cache_v = plan.will_cache.view_of()
+    let ops_locks_v = step_ops_locks.view_linear()
+    let empty_ops = Vec.new<Vec<u8>>()
+    let empty_ops_v = empty_ops.view_of()
+
+    let t_workers0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+    let worker_stats = std.tasks.for_n_bounded(nworkers, nworkers, { _wid =>
+        let scratch = dp_scratch_new()
+        let fft_cache = fft_cache_new()
+        let fft_work = fft_work_new()
+        let mat_scratch = mat_scratch_new()
+        let wstats = worker_prof_stats_zero()
+
+        while true {
+            match (try token_ch.recv()) {
+                .Err(_) => break,
+                .Ok(_) => {
+                    let item = sched.with { mut st =>
+                        let s = heap_pop(mut st.ready_heap, prio_v)
+                        st.in_flight += 1
+                        let ln = tree.left_node[s].to_u64()
+                        let rn = tree.right_node[s].to_u64()
+                        let use_fft = step_fft_v[s] == 1u8
+                        let p1: Option<Profile> = if !use_fft { std.mem.replace(mut st.cache_profs[ln], .None) } else {
+                            st.cache_profs[ln] = .None
+                            .None
+                        }
+                        let p2: Option<Profile> = if !use_fft { std.mem.replace(mut st.cache_profs[rn], .None) } else {
+                            st.cache_profs[rn] = .None
+                            .None
+                        }
+                        let is_tail = st.ready_heap.is_empty() && st.in_flight < 4
+                        let inner_t: u64 = if st.ready_heap.is_empty() && st.in_flight < conc {
+                            let share = conc / st.in_flight
+                            if share > 1 { share } else { 1 }
+                        } else {
+                            1
+                        }
+                        WorkItem { step_idx: s, prof1_opt: p1, prof2_opt: p2, inner_threads: inner_t, is_tail }
+                    }
+                    let s = item.step_idx
+                    let ln = tree.left_node[s].to_u64()
+                    let rn = tree.right_node[s].to_u64()
+                    let node_id = n + s
+                    let out = run_step_core(
+                        s, ln, rn, move item.prof1_opt, move item.prof2_opt,
+                        item.inner_threads, item.is_tail,
+                        tree, raw_seqs, weights_v, scoring,
+                        step_fft_v[s] == 1u8, will_cache_v[node_id] == 1u8, profile_stages,
+                        mut scratch, mut fft_cache, mut fft_work, mut mat_scratch, mut wstats,
+                        true, empty_ops_v, ops_locks_v,
+                    )
+                    // Store step_ops BEFORE publishing readiness of parent step!
+                    ops_locks_v[s].with { mut slot =>
+                        slot = move out.ops
+                    }
+                    let close_now = sched.with { mut st =>
+                        st.cache_profs[node_id] = move out.merged_prof
+                        st.in_flight -= 1
+                        st.done_steps += 1
+                        let pstep = tree.parent_step[node_id]
+                        if pstep != none_idx {
+                            let ps = pstep.to_u64()
+                            st.rem_children[ps] -= 1u8
+                            if st.rem_children[ps] == 0u8 {
+                                heap_push(mut st.ready_heap, ps, prio_v)
+                                let _ = token_ch.try_send(1u8)
+                            }
+                        }
+                        st.done_steps == nsteps
+                    }
+                    if close_now {
+                        std.sync.Channel.close(token_ch)
+                    }
+                },
+            }
+        }
+        wstats
+    })
+    let t_workers1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+
+    std.sync.Channel.release(move token_ch)
+    let _ = std.sync.Mutex.into_inner(move sched)
+
+    let step_ops = Vec.with_capacity<Vec<u8>>(nsteps)
+    std.Vec.drain_with(move step_ops_locks, { move m =>
+        step_ops.push(std.sync.Mutex.into_inner(move m))
+    })
+
+    let tm0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+    let aligned = materialize_aligned(raw_seqs, tree, step_ops.view_of(), conc)
+    if profile_stages {
+        let tm1 = std.sys.Clock.now()
+        let agg = worker_prof_stats_zero()
+        for ws in worker_stats {
+            agg.dp_steps += ws.dp_steps
+            agg.fft_steps += ws.fft_steps
+            agg.dp_cells += ws.dp_cells
+            agg.n_anchors += ws.n_anchors
+            agg.mat_bytes += ws.mat_bytes
+            agg.ns_prof += ws.ns_prof
+            agg.ns_dp += ws.ns_dp
+            agg.ns_mat += ws.ns_mat
+            agg.ns_busy += ws.ns_busy
+            agg.ns_tail += ws.ns_tail
+        }
+        let pool_wall_ns = t_workers1 - t_workers0
+        let total_core_ns = pool_wall_ns * nworkers
+        let idle_ns = if total_core_ns > agg.ns_busy { total_core_ns - agg.ns_busy } else { 0 }
+        let wall_ns = tm1 - t_pass0
+        let cells_m_s = if wall_ns > 0 { (agg.dp_cells * 1000) / wall_ns } else { 0 }
+        std.sys.Stdio.eprintln("[mafft-blood] prog_detail pass=${pass_num} dp_steps=${agg.dp_steps} fft_steps=${agg.fft_steps} anchors=${agg.n_anchors} dp_cells=${agg.dp_cells} Mcells_s=${cells_m_s} cpu_prof_ms=${agg.ns_prof / 1_000_000} cpu_dp_ms=${agg.ns_dp / 1_000_000} cpu_mat_ms=${agg.ns_mat / 1_000_000} mat_mb=${agg.mat_bytes / 1_048_576} busy_ms=${agg.ns_busy / 1_000_000} idle_ms=${idle_ns / 1_000_000} tail_cpu_ms=${agg.ns_tail / 1_000_000} final_mat_ms=${(tm1 - tm0) / 1_000_000}")
+    }
+    aligned
+}

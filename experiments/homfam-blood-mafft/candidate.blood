@@ -1,0 +1,21 @@
+namespace mafft
+
+// Dynamic top-16 exact nearest-neighbor candidate certificate constants & ordering.
+// Extends PR #102's fixed-matrix top-16 scan (experiments/homfam-blood/main.blood)
+// and mixed-linkage guide tree (experiments/homfam-blood-tree/main.blood) to
+// per-slab dynamic merges with changing cluster distances and retiring nodes.
+
+priv const CAND_WIDTH: u64 = 16
+
+// Precedence test directly on f64 values matching MAFFT's setnearest strict `<`
+// walk (higher indices ascending, then lower indices ascending).
+priv fn precedes_f64(row: u64, d_a: f64, id_a: u64, d_b: f64, id_b: u64) -> bool {
+    if d_a < d_b { return true }
+    if d_a == d_b && d_a < std.f64.MAX {
+        let a_low = id_a < row
+        let b_low = id_b < row
+        if a_low != b_low { return !a_low }
+        return id_a < id_b
+    }
+    false
+}
