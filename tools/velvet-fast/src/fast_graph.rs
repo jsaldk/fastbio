@@ -329,6 +329,35 @@ fn banded_edit_distance(a: &[u8], a_fwd: bool, b: &[u8], b_fwd: bool, max_edits:
     if ans <= max_edits { Some(ans) } else { None }
 }
 
+/// Tiny L1/L2-resident 1-hash bloom prefilter (zero false negatives) to reject
+/// non-matching k-mer probes before touching a larger hash table.
+struct KmerBloom {
+    bits: Vec<u64>,
+    mask: usize,
+}
+
+impl KmerBloom {
+    fn new(n_keys: usize, max_words: usize) -> Self {
+        let words = ((n_keys * 2).next_power_of_two() / 64).clamp(64, max_words);
+        Self {
+            bits: vec![0u64; words],
+            mask: (words * 64) - 1,
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, key: u64) {
+        let h = (splitmix64(key) as usize) & self.mask;
+        self.bits[h >> 6] |= 1u64 << (h & 63);
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, key: u64) -> bool {
+        let h = (splitmix64(key) as usize) & self.mask;
+        (self.bits[h >> 6] & (1u64 << (h & 63))) != 0
+    }
+}
+
 pub struct UnitigGraph {
     k: u32,
     nodes: Vec<UNode>,
@@ -939,6 +968,11 @@ impl UnitigGraph {
             return 0;
         }
 
+        let mut in_bloom = KmerBloom::new(in_map.len() * 8, 4096);
+        for &k_in in in_map.keys() {
+            in_bloom.insert(k_in);
+        }
+
         let k = self.k;
         let mask = kmer_mask(k);
         let shift = 2 * (k - 1);
@@ -971,6 +1005,9 @@ impl UnitigGraph {
                         continue;
                     }
                     let (can, r_fwd) = canonicalize(fwd, rc);
+                    if !in_bloom.may_contain(can) {
+                        continue;
+                    }
                     let Some(hits) = in_map.get(&can) else {
                         continue;
                     };
@@ -1213,6 +1250,13 @@ impl UnitigGraph {
             }
         }
 
+        let mut anchor_bloom = KmerBloom::new(anchor.len() * 4, 32768);
+        for (&ak, av) in &anchor {
+            if av.is_some() {
+                anchor_bloom.insert(ak);
+            }
+        }
+
         let n_slots = reads.len().saturating_sub(1);
         let n_threads = threads.clamp(1, 64).min(n_slots.max(1));
         let n_cands = cands.len();
@@ -1228,11 +1272,11 @@ impl UnitigGraph {
                     continue;
                 }
                 let r1 = reads.read_codes(i);
-                let r2 = reads.read_codes(i + 1);
-                let Some((c1, d1_end, f1)) = map_read_dist_to_end(r1, k, mask, shift, &anchor, &node_lens) else {
+                let Some((c1, d1_end, f1)) = map_read_dist_to_end(r1, k, mask, shift, &anchor, &anchor_bloom, &node_lens) else {
                     continue;
                 };
-                let Some((c2, d2_end, f2)) = map_read_dist_to_end(r2, k, mask, shift, &anchor, &node_lens) else {
+                let r2 = reads.read_codes(i + 1);
+                let Some((c2, d2_end, f2)) = map_read_dist_to_end(r2, k, mask, shift, &anchor, &anchor_bloom, &node_lens) else {
                     continue;
                 };
                 if c1 == c2 {
@@ -1391,6 +1435,7 @@ fn map_read_dist_to_end(
     mask: u64,
     shift: u32,
     anchor: &FxHashMap<u64, Option<(usize, usize, bool)>>,
+    bloom: &KmerBloom,
     node_lens: &[i64],
 ) -> Option<(usize, i64, bool)> {
     let ku = k as usize;
@@ -1412,6 +1457,9 @@ fn map_read_dist_to_end(
         valid += 1;
         if valid >= ku {
             let (key, r_fwd) = canonicalize(fwd, rc);
+            if !bloom.may_contain(key) {
+                continue;
+            }
             if let Some(Some((cidx, cpos, c_fwd))) = anchor.get(&key) {
                 let o = (i + 1 - ku) as i64;
                 let read_fwd = r_fwd == *c_fwd;
@@ -1435,6 +1483,7 @@ fn map_read_5p_coord(
     mask: u64,
     shift: u32,
     anchor: &FxHashMap<u64, Option<(usize, usize, bool)>>,
+    bloom: &KmerBloom,
 ) -> Option<(usize, i64, bool)> {
     let ku = k as usize;
     if seq.len() < ku {
@@ -1455,6 +1504,9 @@ fn map_read_5p_coord(
         valid += 1;
         if valid >= ku {
             let (key, r_fwd) = canonicalize(fwd, rc);
+            if !bloom.may_contain(key) {
+                continue;
+            }
             if let Some(Some((cidx, cpos, c_fwd))) = anchor.get(&key) {
                 let o = (i + 1 - ku) as i64;
                 let read_fwd = r_fwd == *c_fwd;
@@ -1517,6 +1569,12 @@ fn estimate_insert_length(
     if anchor.is_empty() {
         return None;
     }
+    let mut anchor_bloom = KmerBloom::new(anchor.len() * 4, 65536);
+    for (&ak, av) in &anchor {
+        if av.is_some() {
+            anchor_bloom.insert(ak);
+        }
+    }
 
     let n_slots = reads.len().saturating_sub(1);
     let n_threads = threads.clamp(1, 64).min(n_slots.max(1));
@@ -1527,11 +1585,11 @@ fn estimate_insert_length(
                 continue;
             }
             let r1 = reads.read_codes(i);
-            let r2 = reads.read_codes(i + 1);
-            let Some((c1, p1, f1)) = map_read_5p_coord(r1, k, mask, shift, &anchor) else {
+            let Some((c1, p1, f1)) = map_read_5p_coord(r1, k, mask, shift, &anchor, &anchor_bloom) else {
                 continue;
             };
-            let Some((c2, p2, f2)) = map_read_5p_coord(r2, k, mask, shift, &anchor) else {
+            let r2 = reads.read_codes(i + 1);
+            let Some((c2, p2, f2)) = map_read_5p_coord(r2, k, mask, shift, &anchor, &anchor_bloom) else {
                 continue;
             };
             if c1 == c2 && f1 != f2 {
@@ -1673,6 +1731,13 @@ fn scaffold_paired_end_fast(
         }
     }
 
+    let mut anchor_bloom = KmerBloom::new(anchor.len() * 4, 32768);
+    for (&ak, av) in &anchor {
+        if av.is_some() {
+            anchor_bloom.insert(ak);
+        }
+    }
+
     let max_dist = ins_length.max(200) + 4 * ins_sd.max(50);
     let c_lens: Vec<i64> = contigs.iter().map(|c| c.seq.len() as i64).collect();
     let n_slots = reads.len().saturating_sub(1);
@@ -1685,20 +1750,21 @@ fn scaffold_paired_end_fast(
                 continue;
             }
             let r1 = reads.read_codes(i);
+            let Some((c1, d1, f1)) = map_read_dist_to_end(r1, k, mask, shift, &anchor, &anchor_bloom, &c_lens) else {
+                continue;
+            };
             let r2 = reads.read_codes(i + 1);
-            if let (Some((c1, d1, f1)), Some((c2, d2, f2))) = (
-                map_read_dist_to_end(r1, k, mask, shift, &anchor, &c_lens),
-                map_read_dist_to_end(r2, k, mask, shift, &anchor, &c_lens),
-            ) {
-                if c1 != c2 && d1 >= 0 && d2 >= 0 && d1 + d2 <= max_dist {
-                    let gap = ins_length - (d1 + d2);
-                    let e1 = (c1, f1);
-                    let e2 = (c2, f2);
-                    let key = if e1 < e2 { (e1, e2) } else { (e2, e1) };
-                    let entry = links.entry(key).or_insert((0, 0));
-                    entry.0 += 1;
-                    entry.1 += gap;
-                }
+            let Some((c2, d2, f2)) = map_read_dist_to_end(r2, k, mask, shift, &anchor, &anchor_bloom, &c_lens) else {
+                continue;
+            };
+            if c1 != c2 && d1 >= 0 && d2 >= 0 && d1 + d2 <= max_dist {
+                let gap = ins_length - (d1 + d2);
+                let e1 = (c1, f1);
+                let e2 = (c2, f2);
+                let key = if e1 < e2 { (e1, e2) } else { (e2, e1) };
+                let entry = links.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += gap;
             }
         }
         links

@@ -214,7 +214,9 @@ impl FlatShard {
                 continue;
             }
             let k = self.keys[i];
-            let mut slot = (splitmix64(k) as usize) & new_mask;
+            // Low 6 bits select the shard (`& (NUM_SHARDS - 1)`); shift right by 6
+            // so bucket indices inside a shard use independent hash bits.
+            let mut slot = ((splitmix64(k) >> 6) as usize) & new_mask;
             while new_counts[slot] != 0 || new_edges[slot] != 0 {
                 slot = (slot + 1) & new_mask;
             }
@@ -237,7 +239,7 @@ impl FlatShard {
         if self.len * 10 >= self.keys.len() * 6 {
             self.grow();
         }
-        let mut slot = (splitmix64(key) as usize) & self.mask;
+        let mut slot = ((splitmix64(key) >> 6) as usize) & self.mask;
         loop {
             let empty = self.counts[slot] == 0 && self.edges[slot] == 0;
             if empty {
