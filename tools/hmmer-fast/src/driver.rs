@@ -120,7 +120,9 @@ struct SeqDb {
 
 impl SeqDb {
     /// Calls `f` on every batch in file order.
-    fn for_each(&mut self, mut f: impl FnMut(Arc<SeqBatch>)) {
+    /// `allow_cache`: only populate the in-memory DB cache when more model groups follow and the
+    /// file is not obviously larger than `cache_cap` (avoids peak-RSS spikes from doomed caches).
+    fn for_each(&mut self, allow_cache: bool, mut f: impl FnMut(Arc<SeqBatch>)) {
         if let Some(c) = &self.cache {
             for b in c {
                 f(b.clone());
@@ -130,7 +132,11 @@ impl SeqDb {
         let path = self.path.clone();
         let batch_res = self.batch_res;
         let (tx, rx) = sync_channel::<SeqBatch>(1);
-        let mut cache: Option<Vec<Arc<SeqBatch>>> = Some(Vec::new());
+        let too_large = path != "-"
+            && std::fs::metadata(&path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() as usize > self.cache_cap.saturating_mul(3));
+        let mut cache: Option<Vec<Arc<SeqBatch>>> = if allow_cache && !too_large { Some(Vec::new()) } else { None };
         let mut cached_res = 0usize;
         std::thread::scope(|sc| {
             sc.spawn(move || {
@@ -215,13 +221,14 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
                 st.merge(pm);
             }
         };
+        let allow_cache = pending.is_some();
         if let Some(gpu) = eng.gpu.as_ref() {
             // Persistent CPU post worker pool continuously fed by the GPU cascade across all
             // batches of this model group (bounded 2-batch backlog, zero per-batch join barriers).
             gpupipe::reset_balance_for_group();
             let grp = gpupipe::upload_group_par(gpu, &models, eng.threads, true);
             let (ghits, gstats) = eng.post_stream(&models, &cfgs, |push| {
-                db.for_each(|batch| {
+                db.for_each(allow_cache, |batch| {
                     nseqs += batch.n() as u64;
                     nres += batch.residues() as u64;
                     let t = Instant::now();
@@ -238,7 +245,7 @@ pub fn hmmsearch(eng: &Engine, mut ro: RunOpts) {
                 st.merge(pm);
             }
         } else {
-            db.for_each(|batch| {
+            db.for_each(allow_cache, |batch| {
                 nseqs += batch.n() as u64;
                 nres += batch.residues() as u64;
                 absorb(eng.run(&models, &cfgs, &batch, batch.first_index));
@@ -462,23 +469,24 @@ pub fn hmmscan(eng: &Engine, mut ro: RunOpts) {
                     st.nnodes = nnodes;
                     let mut pli = ro.pli.clone();
                     let mut th = std::mem::replace(&mut *th_slots[s].lock().unwrap(), TopHits::new());
-                    let desc = if q.descs[s].is_empty() { None } else { Some(q.descs[s].as_str()) };
+                    let qdesc = q.desc(s);
+                    let desc = if qdesc.is_empty() { None } else { Some(qdesc) };
                     let mut obuf = Vec::with_capacity(4096);
-                    output::write_query_header(&mut obuf, Mode::Scan, &q.names[s], None, desc, q.len[s] as i64).unwrap();
+                    output::write_query_header(&mut obuf, Mode::Scan, q.name(s), None, desc, q.len[s] as i64).unwrap();
                     th.sort_by_sortkey();
                     th.threshold(&mut pli, &mut st);
                     output::write_query_results(&mut obuf, &th, &pli, &st, &disp, Some(&timing)).unwrap();
                     let first_overall = first_q_base + s == 0;
                     let tbuf = if has_tbl {
                         let mut b = Vec::new();
-                        output::write_tabular_targets(&mut b, &q.names[s], None, &th, &pli, first_overall).unwrap();
+                        output::write_tabular_targets(&mut b, q.name(s), None, &th, &pli, first_overall).unwrap();
                         Some(b)
                     } else {
                         None
                     };
                     let dbuf = if has_dom {
                         let mut b = Vec::new();
-                        output::write_tabular_domains(&mut b, &q.names[s], None, &th, &pli, first_overall).unwrap();
+                        output::write_tabular_domains(&mut b, q.name(s), None, &th, &pli, first_overall).unwrap();
                         Some(b)
                     } else {
                         None

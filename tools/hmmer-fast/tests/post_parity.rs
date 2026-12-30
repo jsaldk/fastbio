@@ -138,7 +138,8 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
             let l = seqs.len[i];
             let dsq = seqs.dsq(i);
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let desc = if seqs.descs[i].is_empty() { None } else { Some(seqs.descs[i].as_str()) };
+            let d = seqs.desc(i);
+            let desc = if d.is_empty() { None } else { Some(d) };
             let mut results: Vec<(usize, Hit)> = std::thread::scope(|s| {
                 let mut hs = Vec::new();
                 for _ in 0..nthreads {
@@ -161,7 +162,7 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
                             om.reconfig_length(l);
                             let nullsc = bg.null_one(l);
                             let filtersc = bg.filter_score(dsq, l);
-                            let r = post_viterbi(&mut ws, &mut om, gm, &bg, cfg, &seqs.names[i], None, desc, dsq, l, nullsc, filtersc, m as i64);
+                            let r = post_viterbi(&mut ws, &mut om, gm, &bg, cfg, seqs.name(i), None, desc, dsq, l, nullsc, filtersc, m as i64);
                             match r.outcome {
                                 PostOutcome::FailF3 => {}
                                 PostOutcome::NoDomains | PostOutcome::NotReportable => npass += 1,
@@ -184,7 +185,7 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
             });
             results.sort_by_key(|(m, _)| *m);
             all.push(QueryHits {
-                qname: seqs.names[i].clone(),
+                qname: seqs.name(i).to_string(),
                 qacc: "-".into(),
                 qlen: l,
                 hits: results.into_iter().map(|(_, h)| h).collect(),
@@ -227,8 +228,9 @@ fn run_fixture(fx: &Fixture, nthreads: usize) -> (usize, usize, usize, usize) {
                         om.reconfig_length(l);
                         let nullsc = bg.null_one(l);
                         let filtersc = bg.filter_score(dsq, l);
-                        let desc = if seqs.descs[i].is_empty() { None } else { Some(seqs.descs[i].as_str()) };
-                        let r = post_viterbi(&mut ws, &mut om, gm, &bg, cfg, &seqs.names[i], None, desc, dsq, l, nullsc, filtersc, i as i64);
+                        let d = seqs.desc(i);
+            let desc = if d.is_empty() { None } else { Some(d) };
+                        let r = post_viterbi(&mut ws, &mut om, gm, &bg, cfg, seqs.name(i), None, desc, dsq, l, nullsc, filtersc, i as i64);
                         match r.outcome {
                             PostOutcome::FailF3 => {}
                             PostOutcome::NoDomains | PostOutcome::NotReportable => npass += 1,
