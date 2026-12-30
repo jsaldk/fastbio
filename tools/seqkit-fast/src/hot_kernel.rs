@@ -816,9 +816,10 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
     }
 
     // Pre-validate all inputs (stat BEFORE open so FIFOs/process-substs are never opened twice,
-    // and check first non-whitespace byte is '>' or empty before writing any output).
+    // and check first non-whitespace byte is '>' or empty before writing any output). Close each
+    // probe FD immediately so large multi-file invocations (e.g. >1024 files) never hit EMFILE.
     let mut probe_buf = vec![0u8; 4096];
-    let mut opened: Vec<(File, bool)> = Vec::with_capacity(files.len());
+    let mut validated: Vec<(&str, bool)> = Vec::with_capacity(files.len());
     for path in files {
         if path == "-" {
             return Ok(false);
@@ -844,18 +845,11 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
         let is_gz = magic_n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
         let pn = if is_gz {
             let mut probe_r = crate::fastgz::FastGzStreamReader::new(io::BufReader::with_capacity(64 * 1024, &mut file));
-            let n = read_full_block(&mut probe_r, &mut probe_buf)?;
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                return Ok(false);
-            }
-            n
+            read_full_block(&mut probe_r, &mut probe_buf)?
         } else {
-            let n = read_full_block(&mut file, &mut probe_buf)?;
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                return Ok(false);
-            }
-            n
+            read_full_block(&mut file, &mut probe_buf)?
         };
+        drop(file);
         if pn > 0 {
             let mut fp = 0usize;
             while fp < pn && matches!(probe_buf[fp], b'\n' | b'\r' | b' ' | b'\t') {
@@ -865,7 +859,7 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
                 return Ok(false);
             }
         }
-        opened.push((file, is_gz));
+        validated.push((path.as_str(), is_gz));
     }
 
     #[cfg(unix)]
@@ -876,7 +870,8 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
     let mut crlf_out = Vec::new();
     let mut in_buf = vec![0u8; STREAM_BUF_BYTES];
 
-    for (mut file, is_gz) in opened {
+    for (path, is_gz) in validated {
+        let mut file = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
         let (mut reader, first_n): (Box<dyn Read + Send>, usize) = if is_gz {
             let mut gz_reader = crate::io::open_regular_file_reader(file, true, threads.max(1))?;
             let n = read_full_block(&mut gz_reader, &mut in_buf)?;

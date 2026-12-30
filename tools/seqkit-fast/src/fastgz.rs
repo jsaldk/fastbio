@@ -2401,18 +2401,19 @@ mod tests {
     #[test]
     fn multimember_partial_read_early_drop_with_parked_front_worker_never_deadlocks() {
         // Real partial-read + early in-process drop regression:
-        // Front member inflates > 3 MiB (> FRONT_MAX_CHUNKS * 256 KiB = 2 MiB) so the front worker
-        // parks in slot.cvar.wait; consumer reads only 1 KiB, waits 50ms, and drops reader under 5s watchdog.
+        // Front member inflates > 5.5 MiB (> 16 chunks = 4 MiB, exceeding FRONT_MAX_CHUNKS)
+        // so the front worker parks in slot.cvar.wait; consumer reads only 1 KiB, waits 40ms,
+        // and drops reader under 5s watchdog.
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write;
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-        let mut big = Vec::with_capacity(4 * 1024 * 1024);
-        for i in 0..45_000 {
+        let mut big = Vec::with_capacity(6 * 1024 * 1024);
+        for i in 0..70_000 {
             let _ = write!(&mut big, ">r{i}\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n");
         }
-        assert!(big.len() > 3 * 1024 * 1024);
+        assert!(big.len() > 5 * 1024 * 1024);
         let mut mm = Vec::new();
         for _ in 0..3 {
             let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
