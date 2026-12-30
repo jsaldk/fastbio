@@ -2737,7 +2737,7 @@ pub fn pairwise_align11_ex(
     let n = seq1.len();
     let m = seq2.len();
     if n == 0 || m == 0 {
-        return Alignment { seq1: Vec::new(), seq2: Vec::new(), score: 0.0, operations: Vec::new() };
+        return Alignment::against_gaps(n, m);
     }
 
     let nalpha = matrix.len();
@@ -2915,23 +2915,33 @@ pub fn pairwise_align11_ex(
     // Tail gap handling. After the loop `currentw` holds the last computed
     // row: row `n` when `tail_gap` (its cell `m` is the score), otherwise
     // row `n - 1` (row 0 when `n == 1`), which is C's `lasthorizontalw`.
+    // Mirrors C `Galign11.c::Atracking` `#if 1` (lines 137-161): reverse scan
+    // with strict `>` excluding the corner `(n-1, m-1)`, then corner checked
+    // last with strict `>` so any tied terminal gap wins over `(n-1, m-1)`.
     let score = if tail_gap {
         currentw[m]
     } else {
-        let mut wm = lastverticalw[0];
-        ijp[n * stride + m] = 0;
-        for i in 0..n {
-            if lastverticalw[i] >= wm {
-                wm = lastverticalw[i];
-                ijp[n * stride + m] = (n - i) as i32;
+        let mut wm = currentw[m - 1] - 1.0;
+        let mut corner_val = 0i32;
+        for j in (0..m - 1).rev() {
+            let g = currentw[j];
+            if g > wm {
+                wm = g;
+                corner_val = -((m - j) as i32);
             }
         }
-        for j in 0..m {
-            if currentw[j] >= wm {
-                wm = currentw[j];
-                ijp[n * stride + m] = -((m - j) as i32);
+        for i in (0..n - 1).rev() {
+            let g = lastverticalw[i];
+            if g > wm {
+                wm = g;
+                corner_val = (n - i) as i32;
             }
         }
+        if currentw[m - 1] > wm {
+            wm = currentw[m - 1];
+            corner_val = 0;
+        }
+        ijp[n * stride + m] = corner_val;
         wm
     };
 
@@ -3099,5 +3109,27 @@ mod tests {
         // FP rounding than from-scratch.
         assert!(max_diff < 1e-14,
             "incremental vs from-scratch diverge by {:.3e}", max_diff);
+    }
+
+    #[test]
+    fn pairwise_align11_ex_tail_gap_false_tie_prefers_trailing_gap_like_c() {
+        // Regression test for homfam_sdr N18250 vs N2478 divergence:
+        // When `tail_gap == false` and an interior end-point `(n-1, j)` ties
+        // the corner `(n-1, m-1)`, C `Galign11.c::Atracking` `#if 1` checks
+        // `lasthorizontalw[m-1] > wm` strictly last so the trailing gap wins,
+        // matching `profile_align(..., false, false)` bit-for-bit.
+        let (mtx, map) = simple_setup();
+        let s1 = b"AC";
+        let s2 = b"ACGCAC";
+        let aln11 = pairwise_align11_ex(s1, s2, &mtx, &map, -200.0, 0.0, false, false);
+        let p1 = Profile::from_aligned(&[&s1[..]], &[1.0], &map, 5);
+        let p2 = Profile::from_aligned(&[&s2[..]], &[1.0], &map, 5);
+        let gap = GapModel::new(-200.0, 0.0);
+        let aln_p = profile_align(&p1, &p2, &mtx, &gap, false, false);
+        assert_eq!(aln11.operations, aln_p.operations);
+        assert_eq!(aln11.score.to_bits(), aln_p.score.to_bits());
+        // Empty-segment edge case must emit pure gaps, not drop residues.
+        let emp = pairwise_align11_ex(b"", b"ACG", &mtx, &map, -200.0, 0.0, true, true);
+        assert_eq!(emp.operations, vec![AlignOp::Insert; 3]);
     }
 }

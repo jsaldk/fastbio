@@ -30,12 +30,14 @@ pub fn get_top_candidates(correlation: &[f64], n: usize) -> Vec<Candidate> {
     }
 
     // Single-pass bounded top-n selection (descending score, smallest index on
-    // ties, matching C's strict `>` scans in `getKouho` bit-for-bit without
-    // cloning `correlation` or running `n` full linear scans).
+    // ties, matching C's `getKouho` / `getKouho_fast` in fftFunctions.c:
+    // cutoff `> -9999.9`, and once eligible entries are exhausted repeat the
+    // last selected index, or 0 if none).
+    const KOUHO_FLOOR: f64 = -9999.9;
     let mut top: Vec<(usize, f64)> = Vec::with_capacity(n + 1);
-    let mut min_score = f64::NEG_INFINITY;
+    let mut min_score = KOUHO_FLOOR;
     for (i, &s) in correlation.iter().enumerate() {
-        if !(s > f64::NEG_INFINITY) {
+        if !(s > KOUHO_FLOOR) {
             continue;
         }
         if top.len() == n && !(s > min_score) {
@@ -57,6 +59,7 @@ pub fn get_top_candidates(correlation: &[f64], n: usize) -> Vec<Candidate> {
         }
     }
 
+    let last_idx = top.last().map(|&(idx, _)| idx).unwrap_or(0);
     let mut candidates = Vec::with_capacity(n);
     for (idx, score) in top {
         candidates.push(Candidate {
@@ -66,8 +69,8 @@ pub fn get_top_candidates(correlation: &[f64], n: usize) -> Vec<Candidate> {
     }
     while candidates.len() < n {
         candidates.push(Candidate {
-            lag: -(nlen4 as i32),
-            score: f64::NEG_INFINITY,
+            lag: last_idx as i32 - nlen4 as i32,
+            score: KOUHO_FLOOR,
         });
     }
     candidates
@@ -98,5 +101,16 @@ mod tests {
         corr[64] = 1.0; // exactly at midpoint → lag 0
         let cands = get_top_candidates(&corr, 1);
         assert_eq!(cands[0].lag, 0);
+    }
+
+    #[test]
+    fn respects_c_floor_and_repeats_last_when_exhausted() {
+        // C `getKouho` ignores entries <= -9999.9 and repeats the last chosen
+        // index once all eligible entries have been emitted.
+        let corr = vec![-20000.0, 5.0, -10000.0, 2.0];
+        let cands = get_top_candidates(&corr, 4);
+        let lags: Vec<i32> = cands.iter().map(|c| c.lag).collect();
+        // nlen2 = 4, nlen4 = 2: idx 1 -> -1, idx 3 -> +1, then repeat idx 3 -> +1
+        assert_eq!(lags, vec![-1, 1, 1, 1]);
     }
 }

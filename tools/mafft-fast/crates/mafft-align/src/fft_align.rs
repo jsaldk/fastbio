@@ -910,11 +910,16 @@ fn build_sparse_site_profile(
     len: usize,
     nalpha: usize,
 ) -> (Vec<usize>, Vec<(usize, f64)>) {
+    // C `alignableReagion` (`fftFunctions.c:265`) builds `hat1`/`hat2` by
+    // scanning `for (j = 25; j >= 0; j--)`, so site sums accumulate in
+    // descending alphabet-index order.
+    let lim = nalpha.min(26);
     let mut off = Vec::with_capacity(len + 1);
     let mut ent = Vec::with_capacity(len * 2);
     for col in &freqs[..len] {
         off.push(ent.len());
-        for (k, &v) in col[..nalpha].iter().enumerate() {
+        for k in (0..lim).rev() {
+            let v = col[k];
             if v != 0.0 {
                 ent.push((k, v));
             }
@@ -1028,15 +1033,15 @@ fn site_score(
     matrix: &[Vec<f64>],
     total_eff: f64,
 ) -> f64 {
-    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(matrix.len());
+    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(matrix.len()).min(26);
     let f1 = &prof1.freqs[i];
     let f2 = &prof2.freqs[j];
     let mut s = 0.0f64;
-    for k in 0..nalpha {
+    for k in (0..nalpha).rev() {
         let p1 = f1[k];
         if p1 == 0.0 { continue; }
         let row = &matrix[k];
-        for l in 0..nalpha.min(row.len()) {
+        for l in (0..nalpha.min(row.len())).rev() {
             let p2 = f2[l];
             if p2 == 0.0 { continue; }
             // `stra[i] += n_disFFT[k][j] * prf1[k] * prf2[j]`: arm64 clang
