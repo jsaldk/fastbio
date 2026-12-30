@@ -206,7 +206,7 @@ pub fn default_engines() -> Engines<'static> {
 
 pub fn linclust(db: &SeqDb, p: &Params) -> Clustering {
     let steps = linclust_steps_fast(db, p);
-    merge_clusters(db.n(), &steps)
+    merge_owned(db.n(), steps)
 }
 
 pub fn cascaded_cluster(db: &SeqDb, p: &Params) -> Clustering {
@@ -285,13 +285,18 @@ fn cascaded_cluster_fast(db: &SeqDb, p: &Params) -> Clustering {
         };
         let ts2 = ts0.elapsed().as_secs_f64();
         let aln = (eng.align)(&sub, &pref, &sp);
+        let phits: usize = if prof { pref.iter().map(|v| v.len()).sum() } else { 0 };
+        drop(pref);
+        drop(sub);
         let ts3 = ts0.elapsed().as_secs_f64();
         let lens: Vec<u32> = input.iter().map(|&k| db.len[k as usize]).collect();
-        let c = clust(&input, &lens, &aln_sets(&aln, &input, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        let ahits: usize = if prof { aln.iter().map(|v| v.len()).sum() } else { 0 };
+        let sets = aln_sets(aln, &input, p.similarity_type);
+        let c = clust(&input, &lens, &sets, aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        drop(sets);
+        drop(lens);
         let ts4 = ts0.elapsed().as_secs_f64();
         if prof {
-            let phits: usize = pref.iter().map(|v| v.len()).sum();
-            let ahits: usize = aln.iter().map(|v| v.len()).sum();
             eprintln!(
                 "  [prof clu step {step}] sub={:.3}s pref={:.3}s (hits={phits}) aln={:.3}s (hits={ahits}) clust={:.3}s",
                 ts1, ts2 - ts1, ts3 - ts2, ts4 - ts3
@@ -309,10 +314,10 @@ fn sub_db_threads(db: &SeqDb, keys: &[u32], threads: usize) -> SeqDb {
     db.permuted_threads(&order, threads)
 }
 
-fn aln_sets_global(res: &[Vec<AlnRec>], sim_type: u8) -> Vec<Vec<(u32, u16)>> {
-    res.iter()
+fn aln_sets_global(res: Vec<Vec<AlnRec>>, sim_type: u8) -> Vec<Vec<(u32, u16)>> {
+    res.into_iter()
         .map(|v| {
-            v.iter()
+            v.into_iter()
                 .map(|h| {
                     let s = if sim_type == 1 { h.score as f64 as u16 } else { seq_id_score(h.seq_id) };
                     (h.target, s)
@@ -346,7 +351,11 @@ fn linclust_steps_fast(db: &SeqDb, p: &Params) -> Vec<Vec<Cluster>> {
     };
     let r1 = rescore(db, &all, &pref, &rp1, db.total_residues(), threads);
     let tr1 = t0.elapsed().as_secs_f64();
-    let pre = clust(&all, &db.len, &pref_sets(&r1), u16::MAX, p.cluster_mode, MAX_ITERATIONS);
+    let r1_hits: usize = if prof { r1.iter().map(|v| v.len()).sum() } else { 0 };
+    let sets1 = pref_sets_owned(r1);
+    let pre = clust(&all, &db.len, &sets1, u16::MAX, p.cluster_mode, MAX_ITERATIONS);
+    drop(sets1);
+    drop(all);
     let tc1 = t0.elapsed().as_secs_f64();
     log(p, &format!("linclust: pre-clustering {} clusters {:.2}s", pre.len(), tc1));
     let red = reps(&pre);
@@ -359,16 +368,27 @@ fn linclust_steps_fast(db: &SeqDb, p: &Params) -> Vec<Vec<Cluster>> {
         pref[k].iter().filter(|h| in_red[h.target as usize] != 0).copied().collect()
     });
     drop(pref);
+    drop(in_red);
     let tf = t0.elapsed().as_secs_f64();
     let red_res = residues(db, &red);
     let rp2 = RescoreParams { mode: 1, filter_hits: true, cov: p.cov, min_seq_id: p.min_seq_id, ..rp1 };
     let r2 = rescore(db, &red, &filtered, &rp2, red_res, threads);
+    let filt_hits: usize = if prof { filtered.iter().map(|v| v.len()).sum() } else { 0 };
+    drop(filtered);
     let tr2 = t0.elapsed().as_secs_f64();
     let non_self_p_est: usize = r2
         .iter()
         .enumerate()
         .map(|(i, v)| v.iter().filter(|h| h.target != red[i]).count())
         .sum();
+    let (r2_hits, non_self_q): (usize, usize) = if prof {
+        (
+            r2.iter().map(|v| v.len()).sum(),
+            r2.iter().enumerate().filter(|(i, v)| v.iter().any(|h| h.target != red[*i])).count(),
+        )
+    } else {
+        (0, 0)
+    };
     let use_gpu_align = match p.device.as_str() {
         "gpu" => {
             if crate::gpu::gpu_available().is_none() {
@@ -395,20 +415,21 @@ fn linclust_steps_fast(db: &SeqDb, p: &Params) -> Vec<Vec<Cluster>> {
     } else {
         crate::align::align_subset_for_clust(db, &red, &r2, p, red_res as u64, p.similarity_type)
     };
+    drop(r2);
     let taln = t0.elapsed().as_secs_f64();
-    log(p, &format!("linclust: alignment of {} sequences {:.2}s", red.len(), taln));
+    let red_len = red.len();
+    log(p, &format!("linclust: alignment of {red_len} sequences {:.2}s", taln));
     let sub_lens: Vec<u32> = red.iter().map(|&k| db.len[k as usize]).collect();
-    let c2 = clust(&red, &sub_lens, &aln_sets_global(&aln, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+    let sets2 = aln_sets_global(aln, p.similarity_type);
+    let c2 = clust(&red, &sub_lens, &sets2, aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+    drop(sets2);
+    drop(sub_lens);
+    drop(red);
     let tc2 = t0.elapsed().as_secs_f64();
     if prof {
-        let r1_hits: usize = r1.iter().map(|v| v.len()).sum();
-        let filt_hits: usize = filtered.iter().map(|v| v.len()).sum();
-        let r2_hits: usize = r2.iter().map(|v| v.len()).sum();
-        let non_self_q = r2.iter().enumerate().filter(|(i, v)| v.iter().any(|h| h.target != red[*i])).count();
-        let non_self_p: usize = r2.iter().enumerate().map(|(i, v)| v.iter().filter(|h| h.target != red[i]).count()).sum();
         eprintln!(
-            "  [prof linclust] rescore1={:.3}s (hits={r1_hits}) clust1={:.3}s filter={:.3}s (hits={filt_hits}) rescore2={:.3}s (hits={r2_hits}) align={:.3}s (q_nonself={non_self_q}/{} pairs_nonself={non_self_p}) clust2={:.3}s",
-            tr1 - tk, tc1 - tr1, tf - tc1, tr2 - tf, taln - tr2, red.len(), tc2 - taln
+            "  [prof linclust] rescore1={:.3}s (hits={r1_hits}) clust1={:.3}s filter={:.3}s (hits={filt_hits}) rescore2={:.3}s (hits={r2_hits}) align={:.3}s (q_nonself={non_self_q}/{red_len} pairs_nonself={non_self_p_est}) clust2={:.3}s",
+            tr1 - tk, tc1 - tr1, tf - tc1, tr2 - tf, taln - tr2, tc2 - taln
         );
     }
     vec![pre, c2]
@@ -424,15 +445,23 @@ fn sub_db(db: &SeqDb, keys: &[u32]) -> SeqDb {
 }
 
 /// Sets for `clust` from prefilter-format results (score = |prefScore|).
+#[cfg(test)]
 fn pref_sets(res: &[Vec<PrefHit>]) -> Vec<Vec<(u32, u16)>> {
     res.iter().map(|v| v.iter().map(|h| (h.target, pref_score(h.score))).collect()).collect()
 }
 
-/// Sets for `clust` from alignment results of a sub-DB (targets local -> keys).
-fn aln_sets(res: &[Vec<AlnRec>], keys: &[u32], sim_type: u8) -> Vec<Vec<(u32, u16)>> {
-    res.iter()
+/// Consuming variant of `pref_sets` that frees each input hit list as it converts.
+fn pref_sets_owned(res: Vec<Vec<PrefHit>>) -> Vec<Vec<(u32, u16)>> {
+    res.into_iter()
+        .map(|v| v.into_iter().map(|h| (h.target, pref_score(h.score))).collect())
+        .collect()
+}
+
+/// Sets for `clust` from alignment results of a sub-DB (targets local -> keys), freeing each input list as it converts.
+fn aln_sets(res: Vec<Vec<AlnRec>>, keys: &[u32], sim_type: u8) -> Vec<Vec<(u32, u16)>> {
+    res.into_iter()
         .map(|v| {
-            v.iter()
+            v.into_iter()
                 .map(|h| {
                     let s = if sim_type == 1 { h.score as f64 as u16 } else { seq_id_score(h.seq_id) };
                     (keys[h.target as usize], s)
@@ -455,26 +484,13 @@ fn reps(c: &[Cluster]) -> Vec<u32> {
 }
 
 /// `mergeclusters`: first clustering over all keys of `db`, later ones over its reps.
+#[cfg(test)]
 fn merge_clusters(n: usize, steps: &[Vec<Cluster>]) -> Clustering {
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
     for c in &steps[0] {
         lists[c[0] as usize] = c.clone();
     }
-    merge_rest(lists, &steps[1..])
-}
-
-/// Move the initial cluster vectors instead of cloning them before appending later steps.
-fn merge_owned(n: usize, mut steps: Vec<Vec<Cluster>>) -> Clustering {
-    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for c in std::mem::take(&mut steps[0]) {
-        let rep = c[0] as usize;
-        lists[rep] = c;
-    }
-    merge_rest(lists, &steps[1..])
-}
-
-fn merge_rest(mut lists: Vec<Vec<u32>>, steps: &[Vec<Cluster>]) -> Clustering {
-    for step in steps {
+    for step in &steps[1..] {
         for c in step {
             let rep = c[0] as usize;
             for &m in c {
@@ -488,15 +504,87 @@ fn merge_rest(mut lists: Vec<Vec<u32>>, steps: &[Vec<Cluster>]) -> Clustering {
     Clustering { clusters: lists.into_iter().filter(|l| !l.is_empty()).collect() }
 }
 
+/// Move initial cluster vectors and consume subsequent steps in place without cloning or double-allocating.
+fn merge_owned(n: usize, steps: Vec<Vec<Cluster>>) -> Clustering {
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut it = steps.into_iter();
+    if let Some(first) = it.next() {
+        for c in first {
+            let rep = c[0] as usize;
+            lists[rep] = c;
+        }
+    }
+    for step in it {
+        for c in step {
+            let rep = c[0] as usize;
+            for m in c {
+                if m as usize != rep {
+                    let mut moved = std::mem::take(&mut lists[m as usize]);
+                    lists[rep].append(&mut moved);
+                }
+            }
+        }
+    }
+    lists.retain(|l| !l.is_empty());
+    Clustering { clusters: lists }
+}
+
 #[cfg(test)]
 #[test]
 fn owned_cascade_keeps_member_order() {
     for steps in [
         vec![vec![vec![3, 0], vec![2, 1]]],
         vec![vec![vec![3, 0], vec![2, 1], vec![4]], vec![vec![4, 2], vec![3]], vec![vec![3, 4]]],
+        vec![
+            vec![vec![0, 5], vec![1], vec![2, 3], vec![4]],
+            vec![vec![2, 0, 4], vec![1]],
+        ],
     ] {
         let n = steps[0].iter().map(Vec::len).sum();
         assert_eq!(merge_clusters(n, &steps), merge_owned(n, steps));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owned_set_converters_match_borrowing_reference() {
+    let hits = vec![
+        vec![PrefHit { target: 0, score: 100, diag: 0 }, PrefHit { target: 2, score: -42, diag: 3 }],
+        vec![],
+        vec![PrefHit { target: 2, score: 100, diag: 0 }],
+    ];
+    assert_eq!(pref_sets(&hits), pref_sets_owned(hits.clone()));
+
+    let aln = vec![
+        vec![AlnRec { target: 0, score: 120, seq_id: 1.0 }, AlnRec { target: 1, score: 85, seq_id: 0.913 }],
+        vec![AlnRec { target: 1, score: 90, seq_id: 1.0 }],
+    ];
+    let keys = [10u32, 25u32];
+    for sim_type in [0u8, 1u8] {
+        let expected_local: Vec<Vec<(u32, u16)>> = aln
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .map(|h| {
+                        let s = if sim_type == 1 { h.score as f64 as u16 } else { seq_id_score(h.seq_id) };
+                        (keys[h.target as usize], s)
+                    })
+                    .collect()
+            })
+            .collect();
+        let expected_global: Vec<Vec<(u32, u16)>> = aln
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .map(|h| {
+                        let s = if sim_type == 1 { h.score as f64 as u16 } else { seq_id_score(h.seq_id) };
+                        (h.target, s)
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(aln_sets(aln.clone(), &keys, sim_type), expected_local);
+        assert_eq!(aln_sets_global(aln.clone(), sim_type), expected_global);
     }
 }
 
@@ -510,7 +598,7 @@ fn log(p: &Params, msg: &str) {
 /// filter -> gapped alignment of the remaining representatives -> clust -> mergeclusters.
 pub fn linclust_with(db: &SeqDb, p: &Params, eng: &Engines) -> Clustering {
     let steps = linclust_steps(db, p, eng);
-    merge_clusters(db.n(), &steps)
+    merge_owned(db.n(), steps)
 }
 
 fn linclust_steps(db: &SeqDb, p: &Params, eng: &Engines) -> Vec<Vec<Cluster>> {
@@ -537,8 +625,11 @@ fn linclust_steps(db: &SeqDb, p: &Params, eng: &Engines) -> Vec<Vec<Cluster>> {
     };
     let r1 = rescore(db, &all, &pref, &rp1, db.total_residues(), threads);
     let tr1 = t0.elapsed().as_secs_f64();
-    let lens: Vec<u32> = db.len.clone();
-    let pre = clust(&all, &lens, &pref_sets(&r1), u16::MAX, p.cluster_mode, MAX_ITERATIONS);
+    let r1_hits: usize = if prof { r1.iter().map(|v| v.len()).sum() } else { 0 };
+    let sets1 = pref_sets_owned(r1);
+    let pre = clust(&all, &db.len, &sets1, u16::MAX, p.cluster_mode, MAX_ITERATIONS);
+    drop(sets1);
+    drop(all);
     let tc1 = t0.elapsed().as_secs_f64();
     log(p, &format!("linclust: pre-clustering {} clusters {:.2}s", pre.len(), tc1));
     let red = reps(&pre);
@@ -551,35 +642,50 @@ fn linclust_steps(db: &SeqDb, p: &Params, eng: &Engines) -> Vec<Vec<Cluster>> {
         pref[k].iter().filter(|h| in_red[h.target as usize] != 0).copied().collect()
     });
     drop(pref);
+    drop(in_red);
     let tf = t0.elapsed().as_secs_f64();
     let rp2 = RescoreParams { mode: 1, filter_hits: true, cov: p.cov, min_seq_id: p.min_seq_id, ..rp1 };
     let r2 = rescore(db, &red, &filtered, &rp2, residues(db, &red), threads);
+    let filt_hits: usize = if prof { filtered.iter().map(|v| v.len()).sum() } else { 0 };
+    drop(filtered);
     let tr2 = t0.elapsed().as_secs_f64();
     let sub = sub_db(db, &red);
     let mut local = vec![u32::MAX; n];
     for (i, &k) in red.iter().enumerate() {
         local[k as usize] = i as u32;
     }
+    let r2_hits: usize = if prof { r2.iter().map(|v| v.len()).sum() } else { 0 };
     let pref_local: Vec<Vec<PrefHit>> = r2
-        .iter()
-        .map(|v| v.iter().map(|h| PrefHit { target: local[h.target as usize], ..*h }).collect())
+        .into_iter()
+        .map(|v| v.into_iter().map(|h| PrefHit { target: local[h.target as usize], ..h }).collect())
         .collect();
+    drop(local);
     let tsub = t0.elapsed().as_secs_f64();
+    let (non_self_q, non_self_p): (usize, usize) = if prof {
+        (
+            pref_local.iter().enumerate().filter(|(qi, v)| v.iter().any(|h| h.target as usize != *qi)).count(),
+            pref_local.iter().enumerate().map(|(qi, v)| v.iter().filter(|h| h.target as usize != qi).count()).sum(),
+        )
+    } else {
+        (0, 0)
+    };
     let aln = (eng.align)(&sub, &pref_local, p);
+    drop(pref_local);
+    drop(sub);
     let taln = t0.elapsed().as_secs_f64();
-    log(p, &format!("linclust: alignment of {} sequences {:.2}s", red.len(), taln));
+    let red_len = red.len();
+    log(p, &format!("linclust: alignment of {red_len} sequences {:.2}s", taln));
     let sub_lens: Vec<u32> = red.iter().map(|&k| db.len[k as usize]).collect();
-    let c2 = clust(&red, &sub_lens, &aln_sets(&aln, &red, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+    let sets2 = aln_sets(aln, &red, p.similarity_type);
+    let c2 = clust(&red, &sub_lens, &sets2, aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+    drop(sets2);
+    drop(sub_lens);
+    drop(red);
     let tc2 = t0.elapsed().as_secs_f64();
     if prof {
-        let r1_hits: usize = r1.iter().map(|v| v.len()).sum();
-        let filt_hits: usize = filtered.iter().map(|v| v.len()).sum();
-        let r2_hits: usize = r2.iter().map(|v| v.len()).sum();
-        let non_self_q = pref_local.iter().enumerate().filter(|(qi, v)| v.iter().any(|h| h.target as usize != *qi)).count();
-        let non_self_p: usize = pref_local.iter().enumerate().map(|(qi, v)| v.iter().filter(|h| h.target as usize != qi).count()).sum();
         eprintln!(
-            "  [prof linclust] rescore1={:.3}s (hits={r1_hits}) clust1={:.3}s filter={:.3}s (hits={filt_hits}) rescore2={:.3}s (hits={r2_hits}) sub_db={:.3}s align={:.3}s (q_nonself={non_self_q}/{} pairs_nonself={non_self_p}) clust2={:.3}s",
-            tr1 - tk, tc1 - tr1, tf - tc1, tr2 - tf, tsub - tr2, taln - tsub, red.len(), tc2 - taln
+            "  [prof linclust] rescore1={:.3}s (hits={r1_hits}) clust1={:.3}s filter={:.3}s (hits={filt_hits}) rescore2={:.3}s (hits={r2_hits}) sub_db={:.3}s align={:.3}s (q_nonself={non_self_q}/{red_len} pairs_nonself={non_self_p}) clust2={:.3}s",
+            tr1 - tk, tc1 - tr1, tf - tc1, tr2 - tf, tsub - tr2, taln - tsub, tc2 - taln
         );
     }
     vec![pre, c2]
@@ -621,13 +727,18 @@ pub fn cascaded_cluster_with(db: &SeqDb, p: &Params, eng: &Engines) -> Clusterin
         let pref = (eng.prefilter)(&sub, &sp, opts);
         let ts2 = ts0.elapsed().as_secs_f64();
         let aln = (eng.align)(&sub, &pref, &sp);
+        let phits: usize = if prof { pref.iter().map(|v| v.len()).sum() } else { 0 };
+        drop(pref);
+        drop(sub);
         let ts3 = ts0.elapsed().as_secs_f64();
         let lens: Vec<u32> = input.iter().map(|&k| db.len[k as usize]).collect();
-        let c = clust(&input, &lens, &aln_sets(&aln, &input, p.similarity_type), aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        let ahits: usize = if prof { aln.iter().map(|v| v.len()).sum() } else { 0 };
+        let sets = aln_sets(aln, &input, p.similarity_type);
+        let c = clust(&input, &lens, &sets, aln_empty_score(p.similarity_type), p.cluster_mode, MAX_ITERATIONS);
+        drop(sets);
+        drop(lens);
         let ts4 = ts0.elapsed().as_secs_f64();
         if prof {
-            let phits: usize = pref.iter().map(|v| v.len()).sum();
-            let ahits: usize = aln.iter().map(|v| v.len()).sum();
             eprintln!(
                 "  [prof clu step {step}] sub={:.3}s pref={:.3}s (hits={phits}) aln={:.3}s (hits={ahits}) clust={:.3}s",
                 ts1, ts2 - ts1, ts3 - ts2, ts4 - ts3
