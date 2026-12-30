@@ -524,7 +524,7 @@ BpGapExt bp_semi_gapped_avx2(
     const int32_t goe = gap_open + gap_extend;
     if (x_dropoff < goe) x_dropoff = goe;
     if (n <= 0 || m <= 0) { BpGapExt z = {0, 0, 0}; return z; }
-    if (!matrix8 || gap_open < 0 || gap_extend < 0 || x_dropoff > 2000 || goe > 1000) {
+    if (!matrix8 || gap_open < 0 || gap_extend < 0 || x_dropoff > 2000 || goe > 500) {
         return bp_semi_gapped_scalar(a, m, b, n, reverse_sequence, matrix8, matrix32,
                                      gap_open, gap_extend, x_dropoff, dp_best, dp_gap);
     }
@@ -957,11 +957,10 @@ BpGapExt bp_semi_gapped_avx2(
         int32_t cur_cutoff = best_score - x_dropoff;
         const int32_t scalar_end = b_size < n ? b_size : n;
         if (b_index < scalar_end) {
-            const uint8_t* bp = reverse_sequence ? (b + (n - 1 - b_index)) : (b + b_index);
-            const intptr_t bstep = reverse_sequence ? -1 : 1;
-            for (; b_index < scalar_end; b_index++, bp += bstep) {
+            for (; b_index < scalar_end; b_index++) {
+                const uint8_t bc = reverse_sequence ? b[n - 1 - b_index] : b[b_index];
                 int32_t score_gap_col = (int32_t)g16[b_index];
-                int32_t next_score = (int32_t)b16[b_index] + (int32_t)row8[*bp & 31];
+                int32_t next_score = (int32_t)b16[b_index] + (int32_t)row8[bc & 31];
                 if (next_score < BP_MIN16) next_score = BP_MIN16;
                 if (sc < score_gap_col) sc = score_gap_col;
                 if (sc < score_gap_row) sc = score_gap_row;
@@ -1054,7 +1053,7 @@ BpGapExt bp_restricted_gapped_avx2(
     const int32_t goe = gap_open + gap_extend;
     if (x_dropoff < goe) x_dropoff = goe;
     if (n <= 0 || m <= 0) { BpGapExt z = {0, 0, 0}; return z; }
-    if (!matrix8 || gap_open < 0 || gap_extend < 0 || x_dropoff > 2000 || goe > 1000) {
+    if (!matrix8 || gap_open < 0 || gap_extend < 0 || x_dropoff > 2000 || goe > 500) {
         return bp_restricted_gapped_scalar(a, m, b, n, reverse_sequence, matrix8, matrix32,
                                            gap_open, gap_extend, x_dropoff, dp_best, dp_gap);
     }
