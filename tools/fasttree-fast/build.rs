@@ -8,10 +8,7 @@ use std::process::Command;
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let mut srcs = vec!["csrc/ft_kernels.c"];
-    if std::env::var_os("CARGO_FEATURE_LEAF_MASK").is_some() {
-        srcs.push("csrc/ft_leaf_mask.c");
-    }
+    let srcs = ["csrc/ft_kernels.c", "csrc/ft_leaf_mask.c"];
     let mut objs = Vec::new();
     for s in srcs.iter() {
         println!("cargo:rerun-if-changed={}", s);

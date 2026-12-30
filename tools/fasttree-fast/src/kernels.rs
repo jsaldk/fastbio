@@ -18,6 +18,10 @@ pub struct LkArgs {
     pub code_freq: *const f64,
     pub expeigen: *const f64,
     pub ratecat: *const u32,
+    pub act_a: *const u64,
+    pub act_b: *const u64,
+    pub vec_a: *const u64,
+    pub vec_b: *const u64,
 }
 
 #[repr(C)]
@@ -33,6 +37,10 @@ pub struct PdArgs {
     pub dist: *const f64,
     pub code_freq: *const f64,
     pub eigenval: *const f64,
+    pub act1: *const u64,
+    pub act2: *const u64,
+    pub vec1: *const u64,
+    pub vec2: *const u64,
 }
 
 #[repr(C)]
@@ -51,6 +59,9 @@ pub struct AvgArgs {
     pub code_freq: *const f64,
     pub eigentot: *const f64,
     pub tol: f64,
+    pub vec1: *const u64,
+    pub vec2: *const u64,
+    pub vec_o: *const u64,
 }
 
 #[repr(C)]
@@ -86,6 +97,10 @@ pub struct PostMatArgs {
     pub cf_t: *const f64,
     pub ei_t: *const f64,
     pub tol: f64,
+    pub act1: *const u64,
+    pub act2: *const u64,
+    pub vec1: *const u64,
+    pub vec2: *const u64,
 }
 
 #[repr(C)]
@@ -107,6 +122,9 @@ pub struct PostJcArgs {
 }
 
 extern "C" {
+    pub fn ft_seq_mask(a: *const u8, b: *const u8, n: c_int, matrix: *const f64, top: *mut f64) -> c_int;
+    pub fn ft_seq_dist_masked(a: *const u8, b: *const u8, ma: *const u64, mb: *const u64, n: c_int,
+                              matrix: *const f64, top: *mut f64) -> c_int;
     pub fn ft_lk_jc_range(g: *const JcArgs, start: c_int, end: c_int, lk_out: *mut f64, site_lk: *mut f64) -> i64;
     pub fn ft_lk_jc_serial(g: *const JcArgs, start: c_int, end: c_int, site_lk: *mut f64, used_out: *mut i64) -> f64;
     pub fn ft_pd_pieces(g: *const PdArgs, start: c_int, end: c_int, wout: *mut f64, pout: *mut f64, used: *mut i64);

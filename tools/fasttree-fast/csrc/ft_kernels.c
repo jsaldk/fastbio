@@ -15,6 +15,7 @@
  * GPL-2.0-or-later, derived from FastTree.c by Morgan N. Price.
  */
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -226,8 +227,8 @@ static int g_forced = -1;
 int ft_simd_detect(void) {
 #if FT_X86
   __builtin_cpu_init();
-  if (__builtin_cpu_supports("avx512f")) return 2;
-  if (__builtin_cpu_supports("avx2")) return 1;
+  if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) return 2;
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) return 1;
 #endif
   return 0;
 }
@@ -296,6 +297,8 @@ typedef struct {
   const double *code_freq;          /* [128][20] */
   const double *expeigen;           /* [nRateCats][nc] */
   const unsigned int *ratecat;      /* [pos] */
+  const uint64_t *act_a, *act_b;    /* optional 64-bit active masks (NULL = dense) */
+  const uint64_t *vec_a, *vec_b;    /* optional 64-bit vector masks */
 } ft_lk_args;
 
 static inline double lk_scalar(int nc, const double *e, const double *a, const double *b) {
@@ -349,7 +352,7 @@ static inline void lk4_avx2(int nc, const double *const *e, const double *const 
   _mm256_storeu_pd(out, acc);
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static long long lk_mat_range_avx2(const ft_lk_args *g, int start, int end, double *lk_out, double *site_lk) {
   const int nc = g->nc;
   const double *fgap = g->code_freq + 127 * 20;
@@ -359,6 +362,52 @@ static long long lk_mat_range_avx2(const ft_lk_args *g, int start, int end, doub
   double mixa[4][20], mixb[4][20];
   double res[4];
   int ng = 0;
+  if (g->act_a && g->act_b && (start & 63) == 0) {
+    int nout = 0;
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act_a[w] | g->act_b[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t vaw = g->vec_a[w], vbw = g->vec_b[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        const double wa = g->wa[i], wb = g->wb[i];
+        const double *fa = ((vaw >> bit) & 1ULL) ? (g->va + (iva++) * nc) : (g->code_freq + (size_t)g->ca[i] * 20);
+        if (wa > 0.0 && wa < 1.0) {
+          for (int j = 0; j < nc; j++) mixa[ng][j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+          fa = mixa[ng];
+        }
+        const double *fb = ((vbw >> bit) & 1ULL) ? (g->vb + (ivb++) * nc) : (g->code_freq + (size_t)g->cb[i] * 20);
+        if (wb > 0.0 && wb < 1.0) {
+          for (int j = 0; j < nc; j++) mixb[ng][j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+          fb = mixb[ng];
+        }
+        pe[ng] = g->expeigen + (size_t)g->ratecat[i] * nc;
+        pa[ng] = fa;
+        pb[ng] = fb;
+        pos[ng] = i;
+        ng++;
+        if (ng == 4) {
+          lk4_avx2(nc, pe, pa, pb, res);
+          for (int k = 0; k < 4; k++) {
+            lk_out[nout++] = res[k];
+            if (site_lk) site_lk[pos[k]] *= res[k];
+          }
+          ng = 0;
+        }
+      }
+    }
+    for (int k = 0; k < ng; k++) {
+      double r = lk_scalar(nc, pe[k], pa[k], pb[k]);
+      lk_out[nout++] = r;
+      if (site_lk) site_lk[pos[k]] *= r;
+    }
+    return iva | (ivb << 32);
+  }
   for (int i = start; i < end; i++) {
     double wa = g->wa[i], wb = g->wb[i];
     unsigned char ca = g->ca[i], cb = g->cb[i];
@@ -401,7 +450,7 @@ static long long lk_mat_range_avx2(const ft_lk_args *g, int start, int end, doub
   return iva | (ivb << 32);
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static double lk_mat_serial_avx2(const ft_lk_args *g, int start, int end, double *site_lk, long long *used_out) {
   const int nc = g->nc;
   const double *fgap = g->code_freq + 127 * 20;
@@ -413,44 +462,94 @@ static double lk_mat_serial_avx2(const ft_lk_args *g, int start, int end, double
   int nl = 0;
   int ng = 0;
   double lk = 1.0, loglk = 0.0;
-  for (int i = start; i < end; i++) {
-    double wa = g->wa[i], wb = g->wb[i];
-    unsigned char ca = g->ca[i], cb = g->cb[i];
-    if (wa == 0.0 && wb == 0.0 && ca == 127 && cb == 127) continue;
-    const double *fa, *fb;
-    if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * nc;
-    else fa = g->code_freq + (size_t)ca * 20;
-    if (wa > 0.0 && wa < 1.0) {
-      for (int j = 0; j < nc; j++) mixa[ng][j] = wa * fa[j] + (1.0 - wa) * fgap[j];
-      fa = mixa[ng];
-    }
-    if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * nc;
-    else fb = g->code_freq + (size_t)cb * 20;
-    if (wb > 0.0 && wb < 1.0) {
-      for (int j = 0; j < nc; j++) mixb[ng][j] = wb * fb[j] + (1.0 - wb) * fgap[j];
-      fb = mixb[ng];
-    }
-    pe[ng] = g->expeigen + (size_t)g->ratecat[i] * nc;
-    pa[ng] = fa;
-    pb[ng] = fb;
-    pos[ng] = i;
-    ng++;
-    if (ng == 4) {
-      lk4_avx2(nc, pe, pa, pb, lkb + nl);
-      if (site_lk) {
-        for (int k = 0; k < 4; k++) site_lk[pos[k]] *= lkb[nl + k];
-      }
-      nl += 4;
-      ng = 0;
-      if (nl == 256) {
-        for (int k = 0; k < 256; k++) {
-          double l = lkb[k];
-          if (!(l > 0.0)) return __builtin_nan("");
-          lk *= l;
-          while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
-          while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+  if (g->act_a && g->act_b && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act_a[w] | g->act_b[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t vaw = g->vec_a[w], vbw = g->vec_b[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        const double wa = g->wa[i], wb = g->wb[i];
+        const double *fa = ((vaw >> bit) & 1ULL) ? (g->va + (iva++) * nc) : (g->code_freq + (size_t)g->ca[i] * 20);
+        if (wa > 0.0 && wa < 1.0) {
+          for (int j = 0; j < nc; j++) mixa[ng][j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+          fa = mixa[ng];
         }
-        nl = 0;
+        const double *fb = ((vbw >> bit) & 1ULL) ? (g->vb + (ivb++) * nc) : (g->code_freq + (size_t)g->cb[i] * 20);
+        if (wb > 0.0 && wb < 1.0) {
+          for (int j = 0; j < nc; j++) mixb[ng][j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+          fb = mixb[ng];
+        }
+        pe[ng] = g->expeigen + (size_t)g->ratecat[i] * nc;
+        pa[ng] = fa;
+        pb[ng] = fb;
+        pos[ng] = i;
+        ng++;
+        if (ng == 4) {
+          lk4_avx2(nc, pe, pa, pb, lkb + nl);
+          if (site_lk) {
+            for (int k = 0; k < 4; k++) site_lk[pos[k]] *= lkb[nl + k];
+          }
+          nl += 4;
+          ng = 0;
+          if (nl == 256) {
+            for (int k = 0; k < 256; k++) {
+              double l = lkb[k];
+              if (!(l > 0.0)) return __builtin_nan("");
+              lk *= l;
+              while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+              while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+            }
+            nl = 0;
+          }
+        }
+      }
+    }
+  } else {
+    for (int i = start; i < end; i++) {
+      double wa = g->wa[i], wb = g->wb[i];
+      unsigned char ca = g->ca[i], cb = g->cb[i];
+      if (wa == 0.0 && wb == 0.0 && ca == 127 && cb == 127) continue;
+      const double *fa, *fb;
+      if (wa > 0.0 && ca == 127) fa = g->va + (iva++) * nc;
+      else fa = g->code_freq + (size_t)ca * 20;
+      if (wa > 0.0 && wa < 1.0) {
+        for (int j = 0; j < nc; j++) mixa[ng][j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+        fa = mixa[ng];
+      }
+      if (wb > 0.0 && cb == 127) fb = g->vb + (ivb++) * nc;
+      else fb = g->code_freq + (size_t)cb * 20;
+      if (wb > 0.0 && wb < 1.0) {
+        for (int j = 0; j < nc; j++) mixb[ng][j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+        fb = mixb[ng];
+      }
+      pe[ng] = g->expeigen + (size_t)g->ratecat[i] * nc;
+      pa[ng] = fa;
+      pb[ng] = fb;
+      pos[ng] = i;
+      ng++;
+      if (ng == 4) {
+        lk4_avx2(nc, pe, pa, pb, lkb + nl);
+        if (site_lk) {
+          for (int k = 0; k < 4; k++) site_lk[pos[k]] *= lkb[nl + k];
+        }
+        nl += 4;
+        ng = 0;
+        if (nl == 256) {
+          for (int k = 0; k < 256; k++) {
+            double l = lkb[k];
+            if (!(l > 0.0)) return __builtin_nan("");
+            lk *= l;
+            while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+            while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+          }
+          nl = 0;
+        }
       }
     }
   }
@@ -476,6 +575,37 @@ static long long lk_mat_range_scalar(const ft_lk_args *g, int start, int end, do
   const double *fgap = g->code_freq + 127 * 20;
   long long iva = 0, ivb = 0;
   double mixa[20], mixb[20];
+  if (g->act_a && g->act_b && (start & 63) == 0) {
+    int nout = 0;
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act_a[w] | g->act_b[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t vaw = g->vec_a[w], vbw = g->vec_b[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        const double wa = g->wa[i], wb = g->wb[i];
+        const double *fa = ((vaw >> bit) & 1ULL) ? (g->va + (iva++) * nc) : (g->code_freq + (size_t)g->ca[i] * 20);
+        if (wa > 0.0 && wa < 1.0) {
+          for (int j = 0; j < nc; j++) mixa[j] = wa * fa[j] + (1.0 - wa) * fgap[j];
+          fa = mixa;
+        }
+        const double *fb = ((vbw >> bit) & 1ULL) ? (g->vb + (ivb++) * nc) : (g->code_freq + (size_t)g->cb[i] * 20);
+        if (wb > 0.0 && wb < 1.0) {
+          for (int j = 0; j < nc; j++) mixb[j] = wb * fb[j] + (1.0 - wb) * fgap[j];
+          fb = mixb;
+        }
+        double r = lk_scalar(nc, g->expeigen + (size_t)g->ratecat[i] * nc, fa, fb);
+        lk_out[nout++] = r;
+        if (site_lk) site_lk[i] *= r;
+      }
+    }
+    return iva | (ivb << 32);
+  }
   for (int i = start; i < end; i++) {
     double wa = g->wa[i], wb = g->wb[i];
     unsigned char ca = g->ca[i], cb = g->cb[i];
@@ -573,6 +703,8 @@ typedef struct {
   const double *dist;        /* [20][20] distances, or NULL (no matrix) */
   const double *code_freq;   /* dmat codeFreq [20][20] */
   const double *eigenval;    /* [20] */
+  const uint64_t *act1, *act2;
+  const uint64_t *vec1, *vec2;
 } ft_pd_args;
 
 /* dmat:   s = 0;   s += (a[k]*b[k])*e[k]
@@ -626,7 +758,7 @@ static inline void pd_dot4_avx2(int nc, const double *const *a, const double *co
 #endif
 
 #if FT_X86
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static void pd_pieces_avx2(const ft_pd_args *g, int start, int end, double *wout, double *pout, long long *used) {
   const int nc = g->nc;
   const double *e = g->dist ? g->eigenval : NULL;
@@ -635,6 +767,66 @@ static void pd_pieces_avx2(const ft_pd_args *g, int start, int end, double *wout
   int gi[4];
   int ng = 0;
   double res[4];
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    memset(wout, 0, (size_t)(end - start) * sizeof(double));
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      const uint64_t v1w = g->vec1[w] & end_mask, v2w = g->vec2[w] & end_mask;
+      uint64_t m = (g->act1[w] & g->act2[w]) & end_mask;
+      if (m) {
+        const int base = w << 6;
+        while (m) {
+          int bit = __builtin_ctzll(m);
+          m &= m - 1;
+          int i = base + bit;
+          const double w1v = g->w1[i], w2v = g->w2[i];
+          if (!(w1v > 0.0 && w2v > 0.0)) continue;
+          const unsigned c1 = g->c1[i], c2 = g->c2[i];
+          const uint64_t lo = (1ULL << bit) - 1ULL;
+          const double *f1 = ((v1w >> bit) & 1ULL) ? (g->v1 + (iv1 + __builtin_popcountll(v1w & lo)) * nc) : NULL;
+          const double *f2 = ((v2w >> bit) & 1ULL) ? (g->v2 + (iv2 + __builtin_popcountll(v2w & lo)) * nc) : NULL;
+          const int k = i - start;
+          wout[k] = w1v * w2v;
+          double piece;
+          if (g->dist) {
+            if (c1 != 127 && c2 != 127) {
+              piece = g->dist[c1 * 20 + c2];
+            } else if (g->cd2 && c1 != 127) {
+              piece = g->cd2[(size_t)i * nc + c1];
+            } else {
+              const double *a = f1 ? f1 : g->code_freq + c1 * 20;
+              const double *b = f2 ? f2 : g->code_freq + c2 * 20;
+              ga[ng] = a; gb[ng] = b; gi[ng] = k; ng++;
+              piece = 0.0;
+            }
+          } else {
+            if (c1 != 127) {
+              if (c2 != 127) piece = (c1 == c2) ? 0.0 : 1.0;
+              else piece = 1.0 - f2[c1];
+            } else if (c2 != 127) {
+              piece = 1.0 - f1[c2];
+            } else {
+              ga[ng] = f1; gb[ng] = f2; gi[ng] = k; ng++;
+              piece = 0.0;
+            }
+          }
+          pout[k] = piece;
+          if (ng == 4) {
+            pd_dot4_avx2(nc, ga, gb, e, res);
+            for (int q = 0; q < 4; q++) pout[gi[q]] = res[q];
+            ng = 0;
+          }
+        }
+      }
+      iv1 += __builtin_popcountll(v1w);
+      iv2 += __builtin_popcountll(v2w);
+    }
+    for (int q = 0; q < ng; q++) pout[gi[q]] = pd_dot_scalar(nc, ga[q], gb[q], e);
+    used[0] = iv1;
+    used[1] = iv2;
+    return;
+  }
   for (int i = start; i < end; i++) {
     const double w1 = g->w1[i], w2 = g->w2[i];
     const unsigned c1 = g->c1[i], c2 = g->c2[i];
@@ -750,8 +942,100 @@ void ft_pd_fold(int n, const double *w, const double *p, double *top, double *de
   *denom = d;
 }
 
+#if FT_X86
+__attribute__((target("avx2,popcnt")))
+static void profile_dist_masked_avx2(const ft_pd_args *g, int n, double *top, double *denom, long long *used) {
+  const int nc = g->nc;
+  const double *e = g->dist ? g->eigenval : NULL;
+  double wbuf[256], pbuf[256];
+  const double *ga[4], *gb[4];
+  int gi[4];
+  int ng = 0, na = 0;
+  double res[4];
+  double t = 0.0, d = 0.0;
+  long long iv1 = 0, iv2 = 0;
+  const int nw = (n + 63) >> 6;
+  for (int w = 0; w < nw; w++) {
+    const uint64_t end_mask = (w + 1 == nw && (n & 63)) ? ((1ULL << (n & 63)) - 1ULL) : ~0ULL;
+    const uint64_t v1w = g->vec1[w] & end_mask, v2w = g->vec2[w] & end_mask;
+    uint64_t m = (g->act1[w] & g->act2[w]) & end_mask;
+    if (m) {
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        const double w1v = g->w1[i], w2v = g->w2[i];
+        if (!(w1v > 0.0 && w2v > 0.0)) continue;
+        const unsigned c1 = g->c1[i], c2 = g->c2[i];
+        const uint64_t lo = (1ULL << bit) - 1ULL;
+        const double *f1 = ((v1w >> bit) & 1ULL) ? (g->v1 + (iv1 + __builtin_popcountll(v1w & lo)) * nc) : NULL;
+        const double *f2 = ((v2w >> bit) & 1ULL) ? (g->v2 + (iv2 + __builtin_popcountll(v2w & lo)) * nc) : NULL;
+        wbuf[na] = w1v * w2v;
+        double piece;
+        if (g->dist) {
+          if (c1 != 127 && c2 != 127) {
+            piece = g->dist[c1 * 20 + c2];
+          } else if (g->cd2 && c1 != 127) {
+            piece = g->cd2[(size_t)i * nc + c1];
+          } else {
+            const double *a = f1 ? f1 : g->code_freq + c1 * 20;
+            const double *b = f2 ? f2 : g->code_freq + c2 * 20;
+            ga[ng] = a; gb[ng] = b; gi[ng] = na; ng++;
+            piece = 0.0;
+          }
+        } else {
+          if (c1 != 127) {
+            if (c2 != 127) piece = (c1 == c2) ? 0.0 : 1.0;
+            else piece = 1.0 - f2[c1];
+          } else if (c2 != 127) {
+            piece = 1.0 - f1[c2];
+          } else {
+            ga[ng] = f1; gb[ng] = f2; gi[ng] = na; ng++;
+            piece = 0.0;
+          }
+        }
+        pbuf[na] = piece;
+        na++;
+        if (ng == 4) {
+          pd_dot4_avx2(nc, ga, gb, e, res);
+          for (int q = 0; q < 4; q++) pbuf[gi[q]] = res[q];
+          ng = 0;
+        }
+        if (na == 256) {
+          for (int q = 0; q < ng; q++) pbuf[gi[q]] = pd_dot_scalar(nc, ga[q], gb[q], e);
+          ng = 0;
+          for (int q = 0; q < 256; q++) {
+            d += wbuf[q];
+            t += wbuf[q] * pbuf[q];
+          }
+          na = 0;
+        }
+      }
+    }
+    iv1 += __builtin_popcountll(v1w);
+    iv2 += __builtin_popcountll(v2w);
+  }
+  for (int q = 0; q < ng; q++) pbuf[gi[q]] = pd_dot_scalar(nc, ga[q], gb[q], e);
+  for (int q = 0; q < na; q++) {
+    d += wbuf[q];
+    t += wbuf[q] * pbuf[q];
+  }
+  *top = t;
+  *denom = d;
+  used[0] = iv1;
+  used[1] = iv2;
+}
+#endif
+
 /* Whole-profile serial ProfileDist: returns top/denom and vectors used. */
 void ft_profile_dist(const ft_pd_args *g, int n, double *top, double *denom, long long *used) {
+#if FT_X86
+  if (g->act1 && g->act2 && ft_simd_level() >= 1) {
+    profile_dist_masked_avx2(g, n, top, denom, used);
+    return;
+  }
+#endif
   double wbuf[256], pbuf[256];
   ft_pd_args h = *g;
   double t = 0.0, d = 0.0;
@@ -787,6 +1071,7 @@ typedef struct {
   const double *code_freq;     /* dmat codeFreq [20][20], or NULL (no matrix) */
   const double *eigentot;      /* NULL if no matrix */
   double tol;                  /* fPostTotalTolerance */
+  const uint64_t *vec1, *vec2, *vec_o;
 } ft_avg_args;
 
 static inline void add_mult(double *f, const double *a, double w, int nc) {
@@ -835,7 +1120,7 @@ static inline void avg_total4_avx2(int nc, double *const *f, const double *et, d
 #endif
 
 #if FT_X86
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static void avg_vectors_avx2(const ft_avg_args *g, int start, int end, long long *used) {
   const int nc = g->nc;
   long long iv1 = 0, iv2 = 0, ivo = 0;
@@ -843,6 +1128,54 @@ static void avg_vectors_avx2(const ft_avg_args *g, int start, int end, long long
   double *grp[4];
   int ng = 0;
   double res[4];
+  if (g->vec1 && g->vec2 && g->vec_o && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      const uint64_t v1w = g->vec1[w] & end_mask, v2w = g->vec2[w] & end_mask;
+      uint64_t mo = g->vec_o[w] & end_mask;
+      if (mo) {
+        const int base = w << 6;
+        while (mo) {
+          int bit = __builtin_ctzll(mo);
+          mo &= mo - 1;
+          int i = base + bit;
+          const double w1v = g->w1[i], w2v = g->w2[i];
+          const unsigned c1 = g->c1[i], c2 = g->c2[i];
+          const uint64_t lo = (1ULL << bit) - 1ULL;
+          const double *f1 = ((v1w >> bit) & 1ULL) ? (g->v1 + (iv1 + __builtin_popcountll(v1w & lo)) * nc) : NULL;
+          const double *f2 = ((v2w >> bit) & 1ULL) ? (g->v2 + (iv2 + __builtin_popcountll(v2w & lo)) * nc) : NULL;
+          double *f = g->vo + (ivo++) * nc;
+          for (int k = 0; k < nc; k++) f[k] = 0.0;
+          if (w1v > 0.0) {
+            double wt = w1v * w1f;
+            if (f1) add_mult(f, f1, wt, nc);
+            else if (g->code_freq) add_mult(f, g->code_freq + c1 * 20, wt, nc);
+            else f[c1] += wt;
+          }
+          if (w2v > 0.0) {
+            double wt = w2v * w2f;
+            if (f2) add_mult(f, f2, wt, nc);
+            else if (g->code_freq) add_mult(f, g->code_freq + c2 * 20, wt, nc);
+            else f[c2] += wt;
+          }
+          grp[ng++] = f;
+          if (ng == 4) {
+            avg_total4_avx2(nc, grp, g->eigentot, res);
+            for (int q = 0; q < 4; q++) avg_finish(grp[q], res[q], g);
+            ng = 0;
+          }
+        }
+      }
+      iv1 += __builtin_popcountll(v1w);
+      iv2 += __builtin_popcountll(v2w);
+    }
+    for (int q = 0; q < ng; q++) avg_finish(grp[q], avg_total_scalar(grp[q], g->eigentot, nc), g);
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return;
+  }
   for (int i = start; i < end; i++) {
     const double w1 = g->w1[i], w2 = g->w2[i];
     const unsigned c1 = g->c1[i], c2 = g->c2[i];
@@ -1155,6 +1488,8 @@ typedef struct {
   const double *cf_t;          /* 20xLD (only AA) */
   const double *ei_t;          /* 20xLD (only AA) */
   double tol;
+  const uint64_t *act1, *act2;
+  const uint64_t *vec1, *vec2;
 } ft_post_mat_args;
 
 typedef struct {
@@ -1173,6 +1508,55 @@ static int post_aa_range_scalar(const ft_post_mat_args *g, int start, int end, l
   const double *fgap = g->code_freq + 127 * 20;
   long long iv1 = 0, iv2 = 0, ivo = 0;
   double f1mix[20], f2mix[20], fm1[20], fm2[20];
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act1[w] | g->act2[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t v1w = g->vec1[w], v2w = g->vec2[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        g->wo[i] = 1.0;
+        const unsigned int r = g->ratecat[i];
+        const double *e1 = g->expeigen1 + (size_t)r * 20;
+        const double *e2 = g->expeigen2 + (size_t)r * 20;
+        const double *f1, *f2;
+        if ((v1w >> bit) & 1ULL) f1 = g->v1 + (iv1++) * 20;
+        else {
+          double w1v = g->w1[i];
+          const double *base1 = g->code_freq + (size_t)g->c1[i] * 20;
+          if (w1v > 0.0 && w1v < 1.0) {
+            for (int j = 0; j < 20; j++) f1mix[j] = w1v * base1[j] + (1.0 - w1v) * fgap[j];
+            f1 = f1mix;
+          } else f1 = base1;
+        }
+        if ((v2w >> bit) & 1ULL) f2 = g->v2 + (iv2++) * 20;
+        else {
+          double w2v = g->w2[i];
+          const double *base2 = g->code_freq + (size_t)g->c2[i] * 20;
+          if (w2v > 0.0 && w2v < 1.0) {
+            for (int j = 0; j < 20; j++) f2mix[j] = w2v * base2[j] + (1.0 - w2v) * fgap[j];
+            f2 = f2mix;
+          } else f2 = base2;
+        }
+        for (int j = 0; j < 20; j++) {
+          fm1[j] = f1[j] * e1[j];
+          fm2[j] = f2[j] * e2[j];
+        }
+        int fail = post_aa_scalar(1, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * 20);
+        if (fail) return i + 1;
+        ivo++;
+      }
+    }
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return 0;
+  }
   for (int i = start; i < end; i++) {
     double w1 = g->w1[i], w2 = g->w2[i];
     unsigned char c1 = g->c1[i], c2 = g->c2[i];
@@ -1216,7 +1600,7 @@ static int post_aa_range_scalar(const ft_post_mat_args *g, int start, int end, l
 
 #if FT_X86
 #define POST_AA_BATCH 64
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static int post_aa_range_avx2(const ft_post_mat_args *g, int start, int end, long long *used) {
   const double *fgap = g->code_freq + 127 * 20;
   long long iv1 = 0, iv2 = 0, ivo = 0;
@@ -1225,6 +1609,66 @@ static int post_aa_range_avx2(const ft_post_mat_args *g, int start, int end, lon
   double f1mix[NC], f2mix[NC];
   int first_pos[POST_AA_BATCH];
   int nb = 0;
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act1[w] | g->act2[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t v1w = g->vec1[w], v2w = g->vec2[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        g->wo[i] = 1.0;
+        const unsigned int r = g->ratecat[i];
+        const double *e1 = g->expeigen1 + (size_t)r * NC;
+        const double *e2 = g->expeigen2 + (size_t)r * NC;
+        const double *f1, *f2;
+        if ((v1w >> bit) & 1ULL) f1 = g->v1 + (iv1++) * NC;
+        else {
+          double w1v = g->w1[i];
+          const double *base1 = g->code_freq + (size_t)g->c1[i] * NC;
+          if (w1v > 0.0 && w1v < 1.0) {
+            for (int j = 0; j < NC; j++) f1mix[j] = w1v * base1[j] + (1.0 - w1v) * fgap[j];
+            f1 = f1mix;
+          } else f1 = base1;
+        }
+        if ((v2w >> bit) & 1ULL) f2 = g->v2 + (iv2++) * NC;
+        else {
+          double w2v = g->w2[i];
+          const double *base2 = g->code_freq + (size_t)g->c2[i] * NC;
+          if (w2v > 0.0 && w2v < 1.0) {
+            for (int j = 0; j < NC; j++) f2mix[j] = w2v * base2[j] + (1.0 - w2v) * fgap[j];
+            f2 = f2mix;
+          } else f2 = base2;
+        }
+        double *r1 = fm1 + nb * NC;
+        double *r2 = fm2 + nb * NC;
+        for (int j = 0; j < NC; j += 4) {
+          _mm256_store_pd(r1 + j, _mm256_mul_pd(_mm256_loadu_pd(f1 + j), _mm256_loadu_pd(e1 + j)));
+          _mm256_store_pd(r2 + j, _mm256_mul_pd(_mm256_loadu_pd(f2 + j), _mm256_loadu_pd(e2 + j)));
+        }
+        first_pos[nb++] = i;
+        if (nb == POST_AA_BATCH) {
+          int fail = post_aa_avx2(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+          if (fail) return first_pos[fail - 1] + 1;
+          ivo += nb;
+          nb = 0;
+        }
+      }
+    }
+    if (nb > 0) {
+      int fail = post_aa_avx2(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+      if (fail) return first_pos[fail - 1] + 1;
+      ivo += nb;
+    }
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return 0;
+  }
   for (int i = start; i < end; i++) {
     double w1 = g->w1[i], w2 = g->w2[i];
     unsigned char c1 = g->c1[i], c2 = g->c2[i];
@@ -1277,7 +1721,7 @@ static int post_aa_range_avx2(const ft_post_mat_args *g, int start, int end, lon
   return 0;
 }
 
-__attribute__((target("avx512f")))
+__attribute__((target("avx512f,popcnt")))
 static int post_aa_range_avx512(const ft_post_mat_args *g, int start, int end, long long *used) {
   const double *fgap = g->code_freq + 127 * 20;
   long long iv1 = 0, iv2 = 0, ivo = 0;
@@ -1286,6 +1730,68 @@ static int post_aa_range_avx512(const ft_post_mat_args *g, int start, int end, l
   double f1mix[NC], f2mix[NC];
   int first_pos[POST_AA_BATCH];
   int nb = 0;
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act1[w] | g->act2[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t v1w = g->vec1[w], v2w = g->vec2[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        g->wo[i] = 1.0;
+        const unsigned int r = g->ratecat[i];
+        const double *e1 = g->expeigen1 + (size_t)r * NC;
+        const double *e2 = g->expeigen2 + (size_t)r * NC;
+        const double *f1, *f2;
+        if ((v1w >> bit) & 1ULL) f1 = g->v1 + (iv1++) * NC;
+        else {
+          double w1v = g->w1[i];
+          const double *base1 = g->code_freq + (size_t)g->c1[i] * NC;
+          if (w1v > 0.0 && w1v < 1.0) {
+            for (int j = 0; j < NC; j++) f1mix[j] = w1v * base1[j] + (1.0 - w1v) * fgap[j];
+            f1 = f1mix;
+          } else f1 = base1;
+        }
+        if ((v2w >> bit) & 1ULL) f2 = g->v2 + (iv2++) * NC;
+        else {
+          double w2v = g->w2[i];
+          const double *base2 = g->code_freq + (size_t)g->c2[i] * NC;
+          if (w2v > 0.0 && w2v < 1.0) {
+            for (int j = 0; j < NC; j++) f2mix[j] = w2v * base2[j] + (1.0 - w2v) * fgap[j];
+            f2 = f2mix;
+          } else f2 = base2;
+        }
+        double *r1 = fm1 + nb * NC;
+        double *r2 = fm2 + nb * NC;
+        _mm512_storeu_pd(r1 + 0, _mm512_mul_pd(_mm512_loadu_pd(f1 + 0), _mm512_loadu_pd(e1 + 0)));
+        _mm512_storeu_pd(r1 + 8, _mm512_mul_pd(_mm512_loadu_pd(f1 + 8), _mm512_loadu_pd(e1 + 8)));
+        _mm256_storeu_pd(r1 + 16, _mm256_mul_pd(_mm256_loadu_pd(f1 + 16), _mm256_loadu_pd(e1 + 16)));
+        _mm512_storeu_pd(r2 + 0, _mm512_mul_pd(_mm512_loadu_pd(f2 + 0), _mm512_loadu_pd(e2 + 0)));
+        _mm512_storeu_pd(r2 + 8, _mm512_mul_pd(_mm512_loadu_pd(f2 + 8), _mm512_loadu_pd(e2 + 8)));
+        _mm256_storeu_pd(r2 + 16, _mm256_mul_pd(_mm256_loadu_pd(f2 + 16), _mm256_loadu_pd(e2 + 16)));
+        first_pos[nb++] = i;
+        if (nb == POST_AA_BATCH) {
+          int fail = post_aa_avx512(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+          if (fail) return first_pos[fail - 1] + 1;
+          ivo += nb;
+          nb = 0;
+        }
+      }
+    }
+    if (nb > 0) {
+      int fail = post_aa_avx512(nb, fm1, fm2, g->cf_t, g->statinv, g->ei_t, g->tol, g->vo + ivo * NC);
+      if (fail) return first_pos[fail - 1] + 1;
+      ivo += nb;
+    }
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return 0;
+  }
   for (int i = start; i < end; i++) {
     double w1 = g->w1[i], w2 = g->w2[i];
     unsigned char c1 = g->c1[i], c2 = g->c2[i];
@@ -1359,6 +1865,71 @@ static int post_nt_mat_range_scalar(const ft_post_mat_args *g, int start, int en
   const double *fgap = g->code_freq + 127 * 20;
   long long iv1 = 0, iv2 = 0, ivo = 0;
   double f1mix[4], f2mix[4], fm1[4], fm2[4], fp[4];
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act1[w] | g->act2[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t v1w = g->vec1[w], v2w = g->vec2[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        g->wo[i] = 1.0;
+        const unsigned int r = g->ratecat[i];
+        const double *e1 = g->expeigen1 + (size_t)r * 4;
+        const double *e2 = g->expeigen2 + (size_t)r * 4;
+        const double *f1, *f2;
+        if ((v1w >> bit) & 1ULL) f1 = g->v1 + (iv1++) * 4;
+        else {
+          double w1v = g->w1[i];
+          const double *base1 = g->code_freq + (size_t)g->c1[i] * 20;
+          if (w1v > 0.0 && w1v < 1.0) {
+            for (int j = 0; j < 4; j++) f1mix[j] = w1v * base1[j] + (1.0 - w1v) * fgap[j];
+            f1 = f1mix;
+          } else f1 = base1;
+        }
+        if ((v2w >> bit) & 1ULL) f2 = g->v2 + (iv2++) * 4;
+        else {
+          double w2v = g->w2[i];
+          const double *base2 = g->code_freq + (size_t)g->c2[i] * 20;
+          if (w2v > 0.0 && w2v < 1.0) {
+            for (int j = 0; j < 4; j++) f2mix[j] = w2v * base2[j] + (1.0 - w2v) * fgap[j];
+            f2 = f2mix;
+          } else f2 = base2;
+        }
+        for (int j = 0; j < 4; j++) {
+          fm1[j] = f1[j] * e1[j];
+          fm2[j] = f2[j] * e2[j];
+        }
+        for (int j = 0; j < 4; j++) {
+          const double *cfj = g->code_freq + j * 20;
+          double o1 = 0.0, o2 = 0.0;
+          for (int k = 0; k < 4; k++) {
+            o1 += fm1[k] * cfj[k];
+            o2 += fm2[k] * cfj[k];
+          }
+          fp[j] = o1 * o2 * g->statinv[j];
+        }
+        double tot = ((fp[0] + fp[1]) + fp[2]) + fp[3];
+        if (!(tot > g->tol)) return i + 1;
+        double inv = 1.0 / tot;
+        for (int j = 0; j < 4; j++) fp[j] *= inv;
+        double *o = g->vo + (ivo++) * 4;
+        for (int j = 0; j < 4; j++) {
+          double s = 0.0;
+          for (int k = 0; k < 4; k++) s += fp[k] * g->eigeninv_t[k * 20 + j];
+          o[j] = s;
+        }
+      }
+    }
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return 0;
+  }
   for (int i = start; i < end; i++) {
     double w1 = g->w1[i], w2 = g->w2[i];
     unsigned char c1 = g->c1[i], c2 = g->c2[i];
@@ -1417,7 +1988,7 @@ static int post_nt_mat_range_scalar(const ft_post_mat_args *g, int start, int en
 }
 
 #if FT_X86
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 static int post_nt_mat_range_avx2(const ft_post_mat_args *g, int start, int end, long long *used) {
   const double *fgap = g->code_freq + 127 * 20;
   const __m256d fg = _mm256_loadu_pd(fgap);
@@ -1435,6 +2006,75 @@ static int post_nt_mat_range_avx2(const ft_post_mat_args *g, int start, int end,
   const __m256d eit2 = _mm256_loadu_pd(g->eigeninv_t + 2 * 20);
   const __m256d eit3 = _mm256_loadu_pd(g->eigeninv_t + 3 * 20);
   long long iv1 = 0, iv2 = 0, ivo = 0;
+  if (g->act1 && g->act2 && (start & 63) == 0) {
+    const int w0 = start >> 6, w1 = (end + 63) >> 6;
+    for (int w = w0; w < w1; w++) {
+      const uint64_t end_mask = (w + 1 == w1 && (end & 63)) ? ((1ULL << (end & 63)) - 1ULL) : ~0ULL;
+      uint64_t m = (g->act1[w] | g->act2[w]) & end_mask;
+      if (!m) continue;
+      const uint64_t v1w = g->vec1[w], v2w = g->vec2[w];
+      const int base = w << 6;
+      while (m) {
+        int bit = __builtin_ctzll(m);
+        m &= m - 1;
+        int i = base + bit;
+        g->wo[i] = 1.0;
+        const unsigned int r = g->ratecat[i];
+        __m256d e1 = _mm256_loadu_pd(g->expeigen1 + (size_t)r * 4);
+        __m256d e2 = _mm256_loadu_pd(g->expeigen2 + (size_t)r * 4);
+        __m256d f1, f2;
+        if ((v1w >> bit) & 1ULL) {
+          f1 = _mm256_loadu_pd(g->v1 + (iv1++) * 4);
+        } else {
+          double w1v = g->w1[i];
+          f1 = _mm256_loadu_pd(g->code_freq + (size_t)g->c1[i] * 20);
+          if (w1v > 0.0 && w1v < 1.0) {
+            __m256d vw = _mm256_set1_pd(w1v);
+            f1 = _mm256_add_pd(_mm256_mul_pd(vw, f1), _mm256_mul_pd(_mm256_sub_pd(one, vw), fg));
+          }
+        }
+        if ((v2w >> bit) & 1ULL) {
+          f2 = _mm256_loadu_pd(g->v2 + (iv2++) * 4);
+        } else {
+          double w2v = g->w2[i];
+          f2 = _mm256_loadu_pd(g->code_freq + (size_t)g->c2[i] * 20);
+          if (w2v > 0.0 && w2v < 1.0) {
+            __m256d vw = _mm256_set1_pd(w2v);
+            f2 = _mm256_add_pd(_mm256_mul_pd(vw, f2), _mm256_mul_pd(_mm256_sub_pd(one, vw), fg));
+          }
+        }
+        __m256d fm1 = _mm256_mul_pd(f1, e1);
+        __m256d fm2 = _mm256_mul_pd(f2, e2);
+        __m256d o1 = _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0x00), ct0);
+        __m256d o2 = _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0x00), ct0);
+        o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0x55), ct1));
+        o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0x55), ct1));
+        o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0xAA), ct2));
+        o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0xAA), ct2));
+        o1 = _mm256_add_pd(o1, _mm256_mul_pd(_mm256_permute4x64_pd(fm1, 0xFF), ct3));
+        o2 = _mm256_add_pd(o2, _mm256_mul_pd(_mm256_permute4x64_pd(fm2, 0xFF), ct3));
+        __m256d fpv = _mm256_mul_pd(_mm256_mul_pd(o1, o2), si);
+        __m256d fp0 = _mm256_permute4x64_pd(fpv, 0x00);
+        __m256d fp1 = _mm256_permute4x64_pd(fpv, 0x55);
+        __m256d fp2 = _mm256_permute4x64_pd(fpv, 0xAA);
+        __m256d fp3 = _mm256_permute4x64_pd(fpv, 0xFF);
+        __m256d totv = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(fp0, fp1), fp2), fp3);
+        double tot = _mm256_cvtsd_f64(totv);
+        if (!(tot > g->tol)) return i + 1;
+        __m256d inv = _mm256_set1_pd(1.0 / tot);
+        __m256d fpn = _mm256_mul_pd(fpv, inv);
+        __m256d out = _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0x00), eit0);
+        out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0x55), eit1));
+        out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0xAA), eit2));
+        out = _mm256_add_pd(out, _mm256_mul_pd(_mm256_permute4x64_pd(fpn, 0xFF), eit3));
+        _mm256_storeu_pd(g->vo + (ivo++) * 4, out);
+      }
+    }
+    used[0] = iv1;
+    used[1] = iv2;
+    used[2] = ivo;
+    return 0;
+  }
   for (int i = start; i < end; i++) {
     double w1 = g->w1[i], w2 = g->w2[i];
     unsigned char c1 = g->c1[i], c2 = g->c2[i];

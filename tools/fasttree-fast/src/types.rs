@@ -40,6 +40,59 @@ pub struct Profile {
     pub code_dist: Vec<f64>,
     pub n_on: Vec<i32>,
     pub n_off: Vec<i32>,
+    /// Bit i = 1 iff !(weights[i] == 0.0 && codes[i] == NOCODE). Tail bits >= n_pos are 0.
+    pub active_mask: Vec<u64>,
+    /// Bit i = 1 iff weights[i] > 0.0 && codes[i] == NOCODE. Tail bits >= n_pos are 0.
+    pub vec_mask: Vec<u64>,
+}
+
+impl Profile {
+    #[inline]
+    pub fn mask_words(n_pos: usize) -> usize {
+        (n_pos + 63) >> 6
+    }
+
+    pub fn fill_all_ones_masks(&mut self, n_pos: usize) {
+        let nw = Self::mask_words(n_pos);
+        self.active_mask.clear();
+        self.active_mask.resize(nw, !0u64);
+        self.vec_mask.clear();
+        self.vec_mask.resize(nw, !0u64);
+        let rem = n_pos & 63;
+        if rem != 0 && nw > 0 {
+            let tail = (1u64 << rem) - 1;
+            self.active_mask[nw - 1] = tail;
+            self.vec_mask[nw - 1] = tail;
+        }
+    }
+
+    pub fn rebuild_masks(&mut self) {
+        let n = self.weights.len();
+        let nw = Self::mask_words(n);
+        self.active_mask.clear();
+        self.active_mask.resize(nw, 0);
+        self.vec_mask.clear();
+        self.vec_mask.resize(nw, 0);
+        for w in 0..nw {
+            let start = w << 6;
+            let end = (start + 64).min(n);
+            let mut am = 0u64;
+            let mut vm = 0u64;
+            for i in start..end {
+                let wt = self.weights[i];
+                let c = self.codes[i];
+                let bit = 1u64 << (i - start);
+                if !(wt == 0.0 && c == NOCODE) {
+                    am |= bit;
+                }
+                if wt > 0.0 && c == NOCODE {
+                    vm |= bit;
+                }
+            }
+            self.active_mask[w] = am;
+            self.vec_mask[w] = vm;
+        }
+    }
 }
 
 pub type ProfileRef = Arc<Profile>;

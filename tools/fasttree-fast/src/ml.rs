@@ -504,7 +504,7 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         }
     }
     counters::inc(&counters::N_POSTERIOR_COMPUTE);
-    Arc::new(Profile {
+    let mut p = Profile {
         weights: out_weights,
         codes: out_codes,
         vectors: out_vectors,
@@ -512,7 +512,11 @@ pub fn posterior_profile(p1: &Profile, p2: &Profile, len1: f64, len2: f64, trans
         code_dist: Vec::new(),
         n_on,
         n_off,
-    })
+        active_mask: Vec::new(),
+        vec_mask: Vec::new(),
+    };
+    p.rebuild_masks();
+    Arc::new(p)
 }
 
 #[inline(always)]
@@ -1982,6 +1986,7 @@ mod tests {
             v.truncate(nv * n_codes);
             p.n_vectors = nv as i32;
             p.vectors = v;
+            p.rebuild_masks();
             p
         }
         fn mktm(&mut self) -> TransMat {

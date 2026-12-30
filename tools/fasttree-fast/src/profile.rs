@@ -61,6 +61,7 @@ pub fn seq_to_profile(_nj: &Nj, seq: &[u8], n_pos: i32, constraint_seq: Option<&
         } else {
             profile.codes[i] = c;
             profile.weights[i] = 1.0;
+            profile.active_mask[i >> 6] |= 1u64 << (i & 63);
         }
     }
     if n_constraints > 0 {
@@ -99,18 +100,13 @@ pub fn seq_dist(codes1: &[u8], codes2: &[u8], n_pos: i32, dmat: Option<&Distance
     let mut n_use: i32 = 0;
     let n = n_pos as usize;
     let (codes1, codes2) = (&codes1[..n], &codes2[..n]);
-    #[cfg(feature = "leaf-mask")]
-    if n >= 32 {
-        extern "C" {
-            fn ft_seq_mask(a: *const u8, b: *const u8, n: i32,
-                           matrix: *const f64, top: *mut f64) -> i32;
-        }
+    if crate::accel::fast_paths() && n >= 32 {
         let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
         // SAFETY: slices have n bytes. Matrix is absent or exactly 20x20
         // contiguous doubles. The kernel checks indices and writes one sum.
         const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
         let used = unsafe {
-            ft_seq_mask(codes1.as_ptr(), codes2.as_ptr(), n_pos, matrix, &mut top)
+            crate::kernels::ft_seq_mask(codes1.as_ptr(), codes2.as_ptr(), n_pos, matrix, &mut top)
         };
         if used >= 0 {
             hit.weight = used as f64;
@@ -149,6 +145,33 @@ pub fn seq_dist(codes1: &[u8], codes2: &[u8], n_pos: i32, dmat: Option<&Distance
     hit.weight = n_use as f64;
     hit.dist = if n_use > 0 { top / n_use as f64 } else { 1.0 };
     counters::inc(&counters::SEQ_OPS);
+}
+
+/// Leaf-vs-leaf distance using precomputed 64-bit active masks on validated leaf profiles.
+pub fn seq_dist_profiles(p1: &Profile, p2: &Profile, n_pos: i32, dmat: Option<&DistanceMatrix>, hit: &mut BestHit) {
+    let n = n_pos as usize;
+    let nw = Profile::mask_words(n);
+    if crate::accel::fast_paths() && p1.active_mask.len() == nw && p2.active_mask.len() == nw {
+        let matrix = dmat.map_or(std::ptr::null(), |d| d.distances.as_ptr().cast::<f64>());
+        let mut top = 0.0f64;
+        const _: () = assert!(MAXCODES == 20 && NOCODE == 127);
+        let used = unsafe {
+            crate::kernels::ft_seq_dist_masked(
+                p1.codes.as_ptr(),
+                p2.codes.as_ptr(),
+                p1.active_mask.as_ptr(),
+                p2.active_mask.as_ptr(),
+                n_pos,
+                matrix,
+                &mut top,
+            )
+        };
+        hit.weight = used as f64;
+        hit.dist = if used > 0 { top / used as f64 } else { 1.0 };
+        counters::inc(&counters::SEQ_OPS);
+        return;
+    }
+    seq_dist(&p1.codes, &p2.codes, n_pos, dmat, hit);
 }
 
 pub fn corrected_pair_distances(profiles: &[&Profile], dmat: Option<&DistanceMatrix>, n_pos: i32, distances: &mut [f64]) {
@@ -536,7 +559,56 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
     /* First, set codes and weights and see how big vectors will be */
     let mut out = new_profile(n_pos, n_constraints);
     let fast = crate::accel::fast_paths() && o.verbose <= 10;
-    if fast {
+    let nw = Profile::mask_words(n);
+    if fast && p1.active_mask.len() == nw && p2.active_mask.len() == nw {
+        let one_m_bw = 1.0 - bionj_weight;
+        let (w1, c1, w2, c2) = (&p1.weights[..n], &p1.codes[..n], &p2.weights[..n], &p2.codes[..n]);
+        let (am1, am2) = (&p1.active_mask[..nw], &p2.active_mask[..nw]);
+        let (ow, oc) = (&mut out.weights[..n], &mut out.codes[..n]);
+        let (oam, ovm) = (&mut out.active_mask[..nw], &mut out.vec_mask[..nw]);
+        let mut nv = 0i32;
+        for w in 0..nw {
+            let mut m = am1[w] | am2[w];
+            if m == 0 {
+                continue;
+            }
+            let base = w << 6;
+            let mut am = 0u64;
+            let mut vm = 0u64;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let i = base + bit;
+                if i >= n {
+                    break;
+                }
+                let w1v = w1[i];
+                let w2v = w2[i];
+                let wv = bionj_weight * w1v + one_m_bw * w2v;
+                ow[i] = wv;
+                let c1v = c1[i];
+                let c2v = c2[i];
+                let take1 = (w1v > 0.0) & (c1v != NOCODE) & ((w2v <= 0.0) | (c1v == c2v));
+                let take2 = (w1v <= 0.0) & (w2v > 0.0) & (c2v != NOCODE);
+                let code = if wv > 0.0 {
+                    if take1 { c1v } else if take2 { c2v } else { NOCODE }
+                } else {
+                    NOCODE
+                };
+                oc[i] = code;
+                if !(wv == 0.0 && code == NOCODE) {
+                    am |= 1u64 << bit;
+                }
+                if wv > 0.0 && code == NOCODE {
+                    vm |= 1u64 << bit;
+                    nv += 1;
+                }
+            }
+            oam[w] = am;
+            ovm[w] = vm;
+        }
+        out.n_vectors = nv;
+    } else if fast {
         /* branch-free version of the loop below */
         let (w1, c1, w2, c2) = (&p1.weights[..n], &p1.codes[..n], &p2.weights[..n], &p2.codes[..n]);
         let (ow, oc) = (&mut out.weights[..n], &mut out.codes[..n]);
@@ -571,22 +643,25 @@ pub fn average_profile(p1: &Profile, p2: &Profile, n_pos: i32, n_constraints: i3
         } else {
             fill(ow, oc, 0)
         };
-    }
-    for i in 0..if fast { 0 } else { n } {
-        out.weights[i] = bionj_weight * p1.weights[i] + (1.0 - bionj_weight) * p2.weights[i];
-        out.codes[i] = NOCODE;
-        if out.weights[i] > 0.0 {
-            if p1.weights[i] > 0.0 && p1.codes[i] != NOCODE
-                && (p2.weights[i] <= 0.0 || p1.codes[i] == p2.codes[i])
-            {
-                out.codes[i] = p1.codes[i];
-            } else if p1.weights[i] <= 0.0 && p2.weights[i] > 0.0 && p2.codes[i] != NOCODE {
-                out.codes[i] = p2.codes[i];
-            }
-            if out.codes[i] == NOCODE {
-                out.n_vectors += 1;
+        out.rebuild_masks();
+    } else {
+        for i in 0..n {
+            out.weights[i] = bionj_weight * p1.weights[i] + (1.0 - bionj_weight) * p2.weights[i];
+            out.codes[i] = NOCODE;
+            if out.weights[i] > 0.0 {
+                if p1.weights[i] > 0.0 && p1.codes[i] != NOCODE
+                    && (p2.weights[i] <= 0.0 || p1.codes[i] == p2.codes[i])
+                {
+                    out.codes[i] = p1.codes[i];
+                } else if p1.weights[i] <= 0.0 && p2.weights[i] > 0.0 && p2.codes[i] != NOCODE {
+                    out.codes[i] = p2.codes[i];
+                }
+                if out.codes[i] == NOCODE {
+                    out.n_vectors += 1;
+                }
             }
         }
+        out.rebuild_masks();
     }
 
     /* Allocate and set the vectors */
@@ -704,6 +779,7 @@ pub fn out_profile(profiles: &[&Profile], n_pos: i32, n_constraints: i32, dmat: 
     } else {
         out_profile_serial(profiles, &mut out, n, inweight, dmat, n_codes);
     }
+    out.fill_all_ones_masks(n);
     if o.verbose > 10 {
         eprintln!("Average {} profiles", n_profiles);
     }
@@ -958,18 +1034,21 @@ pub fn set_code_dist(profile: &mut Profile, n_pos: i32, dmat: &DistanceMatrix) {
     assert!(i_freq == profile.n_vectors as usize);
 }
 
-/// returned has no vectors (weights/codes allocated, zero-filled)
+/// returned has no vectors (weights zero-filled, codes NOCODE, masks zero-filled)
 pub fn new_profile(n_pos: i32, n_constraints: i32) -> Profile {
     let n = n_pos as usize;
     let nc = n_constraints as usize;
+    let nw = Profile::mask_words(n);
     Profile {
         weights: vec![0.0; n],
-        codes: vec![0; n],
+        codes: vec![NOCODE; n],
         vectors: Vec::new(),
         n_vectors: 0,
         code_dist: Vec::new(),
         n_on: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
         n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
+        active_mask: vec![0u64; nw],
+        vec_mask: vec![0u64; nw],
     }
 }
 
@@ -1021,7 +1100,6 @@ mod tests {
         ("N.cpd5", 0x3fbea8b2760e2185),
     ];
 
-    #[cfg(feature = "leaf-mask")]
     #[test]
     fn leaf_mask_matches_ordered_distance() {
         let _g = crate::opts::test_guard();
@@ -1034,6 +1112,16 @@ mod tests {
         let a: Vec<u8> = (0..515).map(|i| if i % 7 == 0 { NOCODE } else { (i % 20) as u8 }).collect();
         let b: Vec<u8> = (0..515).map(|i| if i % 5 == 0 { NOCODE } else { (i % 13) as u8 }).collect();
         for n in [0, 1, 31, 32, 33, 63, 64, 65, 256, 515] {
+            let mut pa = new_profile(n as i32, 0);
+            let mut pb = new_profile(n as i32, 0);
+            for i in 0..n {
+                pa.codes[i] = a[i];
+                pa.weights[i] = if a[i] == NOCODE { 0.0 } else { 1.0 };
+                pb.codes[i] = b[i];
+                pb.weights[i] = if b[i] == NOCODE { 0.0 } else { 1.0 };
+            }
+            pa.rebuild_masks();
+            pb.rebuild_masks();
             for dm in [Some(&matrix), None] {
                 let (mut top, mut used) = (0.0_f64, 0_usize);
                 for (&x, &y) in a[..n].iter().zip(&b[..n]) {
@@ -1049,6 +1137,10 @@ mod tests {
                 let dist = if used == 0 { 1.0 } else { top / used as f64 };
                 assert_eq!(hit.weight.to_bits(), (used as f64).to_bits());
                 assert_eq!(hit.dist.to_bits(), dist.to_bits());
+                let mut hit_m = BestHit::default();
+                seq_dist_profiles(&pa, &pb, n as i32, dm, &mut hit_m);
+                assert_eq!(hit_m.weight.to_bits(), (used as f64).to_bits());
+                assert_eq!(hit_m.dist.to_bits(), dist.to_bits());
             }
         }
     }
