@@ -1,0 +1,5 @@
+Package {
+    name: "mafft_blood"
+    version: "0.1.0"
+    entry: "mafft.main"
+}

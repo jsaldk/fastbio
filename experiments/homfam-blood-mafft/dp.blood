@@ -1,0 +1,1783 @@
+namespace mafft
+
+// Exact MAFFT v7.526 profile representation, profile blending (cpmxhist),
+// Gotoh affine-gap profile-profile DP (A__align), 1-vs-1 DP (G__align11),
+// and FFT-anchored segment alignment (Falign).
+// v6 architecture:
+// - 5-YMM register-pinned `scarr` + 4-column AVX2 SOA `match_calc_row4` (0 FMA).
+// - 4-wide AVX2 Hillis-Steele prefix-scan inner DP kernel in BOTH `A__align` and
+//   `G__align11` (`penalty_ex == 0.0`, exact `>`/`>=`, 0 FMA, zero inner branches).
+// - Zero-alloc flat `mb_flat` parallel `match_calc` for critical-path tail merges.
+// - Short-sequence FFT skip (`min(n, m) <= 2 * win_size + 1`).
+// - Contiguous flat-buffer `profile_from_flat` (zero `Vec<Vec<u8>>` indirection).
+
+priv const OP_MATCH: u8 = 0u8
+priv const OP_DELETE: u8 = 1u8
+priv const OP_INSERT: u8 = 2u8
+
+priv struct Profile {
+    // Flat [length * nalphabets] row-major frequency table
+    freqs: Vec<f64>
+    gap_freq: Vec<f64>
+    nongap_freq: Vec<f64>
+    ogcp: Vec<f64>
+    fgcp: Vec<f64>
+    length: u64
+    nalphabets: u64
+}
+
+@derive(Copy)
+priv struct BoundaryFreqs {
+    head1: f64
+    head2: f64
+    tail1: f64
+    tail2: f64
+}
+
+priv fn default_boundary() -> BoundaryFreqs {
+    BoundaryFreqs { head1: 1.0, head2: 1.0, tail1: 1.0, tail2: 1.0 }
+}
+
+@derive(Copy)
+priv struct DpStats {
+    dp_cells: u64
+    n_anchors: u64
+}
+
+priv fn dp_stats_zero() -> DpStats {
+    DpStats { dp_cells: 0, n_anchors: 0 }
+}
+
+priv struct DpScratch {
+    ogcp1: Vec<f64>
+    fgcp1: Vec<f64>
+    ogcp2: Vec<f64>
+    fgcp2: Vec<f64>
+    sp1_off: Vec<u32>
+    sp1_idx: Vec<u8>
+    sp1_val: Vec<f64>
+    sp2_off: Vec<u32>
+    sp2_idx: Vec<u8>
+    sp2_val: Vec<f64>
+    // 4-column AVX2 SOA packed profile 2
+    sp2_blk_off: Vec<u32>
+    sp2_blk_idx: Vec<u8>
+    sp2_blk_val: Vec<f64>
+    // Flat reusable buffer for parallel block match_calc (zero per-row Vec allocs!)
+    mb_flat: Vec<f64>
+    bcarr: Vec<f64>
+    ijp: Vec<i32>
+    initverticalw: Vec<f64>
+    currentw: Vec<f64>
+    previousw: Vec<f64>
+    mj: Vec<f64>
+    mpj: Vec<i32>
+    lastverticalw: Vec<f64>
+    h_last: Vec<f64>
+    c1: Vec<u8>
+    c2: Vec<u8>
+}
+
+priv fn dp_scratch_new() -> DpScratch {
+    DpScratch {
+        ogcp1: Vec.new<f64>(),
+        fgcp1: Vec.new<f64>(),
+        ogcp2: Vec.new<f64>(),
+        fgcp2: Vec.new<f64>(),
+        sp1_off: Vec.new<u32>(),
+        sp1_idx: Vec.new<u8>(),
+        sp1_val: Vec.new<f64>(),
+        sp2_off: Vec.new<u32>(),
+        sp2_idx: Vec.new<u8>(),
+        sp2_val: Vec.new<f64>(),
+        sp2_blk_off: Vec.new<u32>(),
+        sp2_blk_idx: Vec.new<u8>(),
+        sp2_blk_val: Vec.new<f64>(),
+        mb_flat: Vec.new<f64>(),
+        bcarr: Vec.filled<f64>(NALPHA, 0.0),
+        ijp: Vec.new<i32>(),
+        initverticalw: Vec.new<f64>(),
+        currentw: Vec.new<f64>(),
+        previousw: Vec.new<f64>(),
+        mj: Vec.new<f64>(),
+        mpj: Vec.new<i32>(),
+        lastverticalw: Vec.new<f64>(),
+        h_last: Vec.new<f64>(),
+        c1: Vec.new<u8>(),
+        c2: Vec.new<u8>(),
+    }
+}
+
+priv fn ensure_len_f64(mut v: Vec<f64>, len: u64, fill: f64) {
+    let cur = v.len()
+    if cur >= len {
+        v.truncate(len)
+    } else {
+        v.reserve(len - cur)
+        for _ in cur..len { v.push(fill) }
+    }
+}
+
+priv fn ensure_len_i32(mut v: Vec<i32>, len: u64) {
+    let cur = v.len()
+    if cur >= len {
+        v.truncate(len)
+    } else {
+        v.reserve(len - cur)
+        for _ in cur..len { v.push(0) }
+    }
+}
+
+priv struct ColumnChunkAcc {
+    freqs: Vec<f64>
+    gap_freq: Vec<f64>
+    opening: Vec<f64>
+    closing: Vec<f64>
+}
+
+// Accumulate profile columns [a..b) directly from a contiguous [nm * length] flat byte buffer
+// in strict Euler-tour row order (0..nm), preserving bit-exact MAFFT IEEE-754 summation!
+@overflow(wrap)
+priv fn accumulate_profile_flat_chunk(
+    flat: [u8],
+    nm: u64,
+    weights: [f64],
+    amino_map: [u8; 256],
+    nalpha: u64,
+    length: u64,
+    a: u64,
+    b: u64,
+) -> ColumnChunkAcc {
+    let wlen = b - a
+    let freqs = Vec.filled<f64>(wlen * nalpha, 0.0)
+    let gap_freq = Vec.filled<f64>(wlen, 0.0)
+    let opening = Vec.filled<f64>(wlen, 0.0)
+    let closing = Vec.filled<f64>(wlen, 0.0)
+
+    for m_idx in 0u64..nm {
+        let base = m_idx * length
+        let w = weights[m_idx]
+        let gc_prev = a > 0 && (flat[base + a - 1] == '-' || flat[base + a - 1] == '.')
+        for pos in a..b {
+            let ch = flat[base + pos]
+            let is_gap = ch == '-' || ch == '.'
+            let col = pos - a
+            if is_gap {
+                gap_freq[col] += w
+                if !gc_prev { opening[col] += w }
+            } else if gc_prev && pos > a {
+                closing[col - 1] += w
+            }
+            let idx = amino_map[ch.to_u64()].to_u64()
+            if idx < nalpha {
+                freqs[col * nalpha + idx] += w
+            }
+            gc_prev = is_gap
+        }
+        if b < length {
+            if gc_prev && flat[base + b] != '-' && flat[base + b] != '.' {
+                closing[b - 1 - a] += w
+            }
+        } else if gc_prev && b > a {
+            closing[b - 1 - a] += w
+        }
+    }
+    ColumnChunkAcc { freqs, gap_freq, opening, closing }
+}
+
+@overflow(wrap)
+priv fn profile_from_single_seq(
+    seq: [u8],
+    w: f64,
+    amino_map: [u8; 256],
+    nalpha: u64,
+) -> Profile {
+    let length = seq.len()
+    let freqs = Vec.filled<f64>(length * nalpha, 0.0)
+    let gap_freq = Vec.filled<f64>(length, 0.0)
+    let ogcp = Vec.filled<f64>(length, 0.0)
+    let fgcp = Vec.filled<f64>(length, 0.0)
+
+    let gc_prev = false
+    for pos in 0u64..length {
+        let ch = seq[pos]
+        let is_gap = ch == '-' || ch == '.'
+        if is_gap {
+            gap_freq[pos] += w
+            if !gc_prev { ogcp[pos] += w }
+        } else if gc_prev && pos > 0 {
+            fgcp[pos - 1] += w
+        }
+        let idx = amino_map[ch.to_u64()].to_u64()
+        if idx < nalpha {
+            freqs[pos * nalpha + idx] += w
+        }
+        gc_prev = is_gap
+    }
+    if gc_prev && length > 0 {
+        fgcp[length - 1] += w
+    }
+    let nongap_freq = Vec.with_capacity<f64>(length)
+    for g in gap_freq { nongap_freq.push(1.0 - g) }
+    Profile { freqs, gap_freq, nongap_freq, ogcp, fgcp, length, nalphabets: nalpha }
+}
+
+@overflow(wrap)
+priv fn profile_from_flat(
+    flat: [u8],
+    nm: u64,
+    length: u64,
+    weights: [f64],
+    amino_map: [u8; 256],
+    nalpha: u64,
+    threads: u64,
+) -> Profile needs { std.tasks.Tasks } {
+    if nm == 0 || length == 0 {
+        return Profile {
+            freqs: Vec.new<f64>(),
+            gap_freq: Vec.new<f64>(),
+            nongap_freq: Vec.new<f64>(),
+            ogcp: Vec.new<f64>(),
+            fgcp: Vec.new<f64>(),
+            length: 0,
+            nalphabets: nalpha,
+        }
+    }
+    if nm == 1 {
+        return profile_from_single_seq(flat[0..length], weights[0], amino_map, nalpha)
+    }
+    let conc = if threads > 0 { threads } else { 1 }
+    if length * nm >= 32768 && length >= 256 && conc > 1 {
+        let raw_chunk = (length + 4 * conc - 1) / (4 * conc)
+        let chunk = if raw_chunk < 128 { 128 } else { raw_chunk }
+        let nchunks = (length + chunk - 1) / chunk
+        let parts = std.tasks.for_n_bounded(nchunks, conc, { c =>
+            let a = c * chunk
+            let b = if a + chunk < length { a + chunk } else { length }
+            accumulate_profile_flat_chunk(flat, nm, weights, amino_map, nalpha, length, a, b)
+        })
+        let freqs = Vec.with_capacity<f64>(length * nalpha)
+        let gap_freq = Vec.with_capacity<f64>(length)
+        let ogcp = Vec.with_capacity<f64>(length)
+        let fgcp = Vec.with_capacity<f64>(length)
+        for p in parts {
+            freqs.append_copy(p.freqs)
+            gap_freq.append_copy(p.gap_freq)
+            ogcp.append_copy(p.opening)
+            fgcp.append_copy(p.closing)
+        }
+        let nongap_freq = Vec.with_capacity<f64>(length)
+        for g in gap_freq { nongap_freq.push(1.0 - g) }
+        return Profile { freqs, gap_freq, nongap_freq, ogcp, fgcp, length, nalphabets: nalpha }
+    }
+
+    let acc = accumulate_profile_flat_chunk(flat, nm, weights, amino_map, nalpha, length, 0, length)
+    let nongap_freq = Vec.with_capacity<f64>(length)
+    for g in acc.gap_freq { nongap_freq.push(1.0 - g) }
+    Profile {
+        freqs: acc.freqs,
+        gap_freq: acc.gap_freq,
+        nongap_freq,
+        ogcp: acc.opening,
+        fgcp: acc.closing,
+        length,
+        nalphabets: nalpha,
+    }
+}
+
+@overflow(wrap)
+priv fn sub_profile(prof: Profile, start: u64, end: u64) -> Profile {
+    let slen = if end > start { end - start } else { 0 }
+    let na = prof.nalphabets
+    let freqs = Vec.with_capacity<f64>(slen * na)
+    let gap_freq = Vec.with_capacity<f64>(slen)
+    let nongap_freq = Vec.with_capacity<f64>(slen)
+    let ogcp = Vec.with_capacity<f64>(slen)
+    let fgcp = Vec.with_capacity<f64>(slen)
+    for p in start..end {
+        let base = p * na
+        for k in 0u64..na { freqs.push(prof.freqs[base + k]) }
+        gap_freq.push(prof.gap_freq[p])
+        nongap_freq.push(prof.nongap_freq[p])
+        ogcp.push(prof.ogcp[p])
+        fgcp.push(prof.fgcp[p])
+    }
+    Profile { freqs, gap_freq, nongap_freq, ogcp, fgcp, length: slen, nalphabets: na }
+}
+
+@overflow(wrap)
+priv fn blend_og_side(mut res: [f64], ori: [f64], gf: [f64], ops: [u8], gap_op: u8, eff: f64) {
+    let alen = res.len()
+    let p: u64 = 0
+    for j in 0u64..alen {
+        if ops[j] == gap_op {
+            if j == 0 {
+                res[j] += eff
+            } else if ops[j - 1] != gap_op && p > 0 {
+                let gfv = if p - 1 < gf.len() { gf[p - 1] } else { 1.0 }
+                res[j] = gfv * eff + res[j]
+            }
+        } else {
+            if j == 0 || ops[j - 1] != gap_op {
+                if p < ori.len() {
+                    res[j] = ori[p] * eff + res[j]
+                }
+            }
+            p += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn blend_fg_side(mut res: [f64], ori: [f64], gf: [f64], ops: [u8], gap_op: u8, eff: f64) {
+    let alen = res.len()
+    let p: u64 = 0
+    for j in 0u64..alen {
+        let next_is_gap = if j + 1 < alen { ops[j + 1] == gap_op } else { false }
+        if ops[j] == gap_op {
+            if j == alen - 1 {
+                res[j] += eff
+            } else if !next_is_gap {
+                let gfv = if p < gf.len() { gf[p] } else { 1.0 }
+                res[j] = gfv * eff + res[j]
+            }
+        } else {
+            if !next_is_gap {
+                if p < ori.len() {
+                    res[j] = ori[p] * eff + res[j]
+                }
+            }
+            p += 1
+        }
+    }
+}
+
+// Exact port of C createcpmxresult + creategapfreqresult + createogresult + createfgresult.
+@overflow(wrap)
+priv fn blend_profiles_exact(
+    prof1: Profile,
+    prof2: Profile,
+    eff1: f64,
+    eff2: f64,
+    ops: [u8],
+    nalpha: u64,
+) -> Profile {
+    let alen = ops.len()
+    let freqs = Vec.filled<f64>(alen * nalpha, 0.0)
+    let nongap_ext = Vec.filled<f64>(alen + 1, 0.0)
+    let ogcp = Vec.filled<f64>(alen, 0.0)
+    let fgcp = Vec.filled<f64>(alen, 0.0)
+
+    let p1: u64 = 0
+    for j in 0u64..alen {
+        if ops[j] != OP_INSERT {
+            if p1 < prof1.length {
+                let dst = j * nalpha
+                let src = p1 * nalpha
+                for k in 0u64..nalpha {
+                    freqs[dst + k] = prof1.freqs[src + k] * eff1 + freqs[dst + k]
+                }
+            }
+            p1 += 1
+        }
+    }
+    let p2: u64 = 0
+    for j in 0u64..alen {
+        if ops[j] != OP_DELETE {
+            if p2 < prof2.length {
+                let dst = j * nalpha
+                let src = p2 * nalpha
+                for k in 0u64..nalpha {
+                    freqs[dst + k] = prof2.freqs[src + k] * eff2 + freqs[dst + k]
+                }
+            }
+            p2 += 1
+        }
+    }
+
+    p1 = 0
+    for j in 0u64..(alen + 1) {
+        if j < alen && ops[j] == OP_INSERT {
+            // skip
+        } else {
+            if p1 < prof1.nongap_freq.len() {
+                nongap_ext[j] = prof1.nongap_freq[p1] * eff1 + nongap_ext[j]
+            }
+            p1 += 1
+        }
+    }
+    p2 = 0
+    for j in 0u64..alen {
+        if ops[j] != OP_DELETE {
+            if p2 < prof2.nongap_freq.len() {
+                nongap_ext[j] = prof2.nongap_freq[p2] * eff2 + nongap_ext[j]
+            }
+            p2 += 1
+        }
+    }
+
+    blend_og_side(mut ogcp.items.slice_mut(0, alen), prof1.ogcp.view_of(), prof1.nongap_freq.view_of(), ops, OP_INSERT, eff1)
+    blend_og_side(mut ogcp.items.slice_mut(0, alen), prof2.ogcp.view_of(), prof2.nongap_freq.view_of(), ops, OP_DELETE, eff2)
+    blend_fg_side(mut fgcp.items.slice_mut(0, alen), prof1.fgcp.view_of(), prof1.nongap_freq.view_of(), ops, OP_INSERT, eff1)
+    blend_fg_side(mut fgcp.items.slice_mut(0, alen), prof2.fgcp.view_of(), prof2.nongap_freq.view_of(), ops, OP_DELETE, eff2)
+
+    let nongap_freq = Vec.with_capacity<f64>(alen)
+    let gap_freq = Vec.with_capacity<f64>(alen)
+    for j in 0u64..alen {
+        let nf = nongap_ext[j]
+        nongap_freq.push(nf)
+        let gf = 1.0 - nf
+        gap_freq.push(if gf > 0.0 { gf } else { 0.0 })
+    }
+    Profile { freqs, gap_freq, nongap_freq, ogcp, fgcp, length: alen, nalphabets: nalpha }
+}
+
+@overflow(wrap)
+priv fn fill_sparse_cpmx(
+    freqs: [f64],
+    len: u64,
+    nalpha: u64,
+    score_limit: u64,
+    mut offsets: Vec<u32>,
+    mut idx: Vec<u8>,
+    mut val: Vec<f64>,
+) {
+    offsets.clear()
+    idx.clear()
+    val.clear()
+    for pos in 0u64..len {
+        offsets.push(idx.len().to_u32())
+        let base = pos * nalpha
+        for a in 0u64..score_limit {
+            let v = freqs[base + a]
+            if v != 0.0 {
+                idx.push(a.to_u8())
+                val.push(v)
+            }
+        }
+    }
+    offsets.push(idx.len().to_u32())
+}
+
+// Pack prof2.freqs into 4-column AVX2 SOA blocks in exact ascending letter order 0..score_limit.
+// Adding `scarr[a] * 0.0` into a `+0.0`-initialized accumulator is a provable IEEE-754 identity
+// (0 FMA, finite scarr -> `(-0.0) + (+0.0) = +0.0`, `(-0.0) + x = x`).
+@overflow(wrap)
+priv fn fill_sparse_cpmx_blk4(
+    freqs: [f64],
+    m: u64,
+    nalpha: u64,
+    score_limit: u64,
+    mut blk_off: Vec<u32>,
+    mut blk_idx: Vec<u8>,
+    mut blk_val: Vec<f64>,
+) {
+    blk_off.clear()
+    blk_idx.clear()
+    blk_val.clear()
+    let nblks = m >> 2
+    for b in 0u64..nblks {
+        blk_off.push(blk_idx.len().to_u32())
+        let j0 = b << 2
+        let b0 = j0 * nalpha
+        let b1 = (j0 + 1) * nalpha
+        let b2 = (j0 + 2) * nalpha
+        let b3 = (j0 + 3) * nalpha
+        for a in 0u64..score_limit {
+            let f0 = freqs[b0 + a]
+            let f1 = freqs[b1 + a]
+            let f2 = freqs[b2 + a]
+            let f3 = freqs[b3 + a]
+            if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+                blk_idx.push(a.to_u8())
+                blk_val.push(f0)
+                blk_val.push(f1)
+                blk_val.push(f2)
+                blk_val.push(f3)
+            }
+        }
+    }
+    blk_off.push(blk_idx.len().to_u32())
+}
+
+// 5-YMM (or 7-YMM for DNA) register-pinned `scarr` + 4-column AVX2 SOA `match_calc` (0 FMA!).
+@overflow(wrap)
+priv fn match_calc_row4(
+    row_pos: u64,
+    n: u64,
+    m: u64,
+    score_limit: u64,
+    matrix32: [f64; 1024],
+    sp1_off: [u32],
+    sp1_idx: [u8],
+    sp1_val: [f64],
+    sp2_off: [u32],
+    sp2_idx: [u8],
+    sp2_val: [f64],
+    sp2_blk_off: [u32],
+    sp2_blk_idx: [u8],
+    sp2_blk_val: [f64],
+    mut out: [f64],
+) {
+    if row_pos >= n {
+        for j in 0u64..m { out[j] = 0.0 }
+        return
+    }
+    let r_lo = sp1_off[row_pos].to_u64()
+    let r_hi = sp1_off[row_pos + 1].to_u64()
+    if r_lo == r_hi {
+        for j in 0u64..m { out[j] = 0.0 }
+        return
+    }
+
+    let z4 = std.simd.f64x4.splat(0.0)
+    let sc: [f64; 32] = [0.0; 32]
+
+    if score_limit <= 20 {
+        let s0 = z4; let s1 = z4; let s2 = z4; let s3 = z4; let s4 = z4
+        for rp in r_lo..r_hi {
+            let j = (sp1_idx[rp] & 31u8).to_u64()
+            let f1v = std.simd.f64x4.splat(sp1_val[rp])
+            let mb = j << 5
+            s0 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb), f1v), s0)
+            s1 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 4), f1v), s1)
+            s2 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 8), f1v), s2)
+            s3 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 12), f1v), s3)
+            s4 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 16), f1v), s4)
+        }
+        std.simd.f64x4.store_slice(s0, mut sc, 0)
+        std.simd.f64x4.store_slice(s1, mut sc, 4)
+        std.simd.f64x4.store_slice(s2, mut sc, 8)
+        std.simd.f64x4.store_slice(s3, mut sc, 12)
+        std.simd.f64x4.store_slice(s4, mut sc, 16)
+    } else {
+        let s0 = z4; let s1 = z4; let s2 = z4; let s3 = z4; let s4 = z4; let s5 = z4; let s6 = z4
+        for rp in r_lo..r_hi {
+            let j = (sp1_idx[rp] & 31u8).to_u64()
+            let f1v = std.simd.f64x4.splat(sp1_val[rp])
+            let mb = j << 5
+            s0 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb), f1v), s0)
+            s1 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 4), f1v), s1)
+            s2 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 8), f1v), s2)
+            s3 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 12), f1v), s3)
+            s4 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 16), f1v), s4)
+            s5 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 20), f1v), s5)
+            s6 = std.simd.f64x4.add(std.simd.f64x4.mul(std.simd.f64x4.load_slice(matrix32, mb + 24), f1v), s6)
+        }
+        std.simd.f64x4.store_slice(s0, mut sc, 0)
+        std.simd.f64x4.store_slice(s1, mut sc, 4)
+        std.simd.f64x4.store_slice(s2, mut sc, 8)
+        std.simd.f64x4.store_slice(s3, mut sc, 12)
+        std.simd.f64x4.store_slice(s4, mut sc, 16)
+        std.simd.f64x4.store_slice(s5, mut sc, 20)
+        std.simd.f64x4.store_slice(s6, mut sc, 24)
+    }
+
+    let nblks = m >> 2
+    for b in 0u64..nblks {
+        let lo = sp2_blk_off[b].to_u64()
+        let hi = sp2_blk_off[b + 1].to_u64()
+        let acc = z4
+        for p in lo..hi {
+            let sv = std.simd.f64x4.splat(sc[(sp2_blk_idx[p] & 31u8).to_u64()])
+            let fv = std.simd.f64x4.load_slice(sp2_blk_val, p << 2)
+            acc = std.simd.f64x4.add(std.simd.f64x4.mul(sv, fv), acc)
+        }
+        std.simd.f64x4.store_slice(acc, mut out, b << 2)
+    }
+
+    for j in (nblks << 2)..m {
+        let lo = sp2_off[j].to_u64()
+        let hi = sp2_off[j + 1].to_u64()
+        let acc: f64 = 0.0
+        for p in lo..hi {
+            acc = sc[(sp2_idx[p] & 31u8).to_u64()] * sp2_val[p] + acc
+        }
+        out[j] = acc
+    }
+}
+
+priv fn ops_against_gaps(n: u64, m: u64) -> Vec<u8> {
+    let ops = Vec.with_capacity<u8>(n + m)
+    for _ in 0u64..n { ops.push(OP_DELETE) }
+    for _ in 0u64..m { ops.push(OP_INSERT) }
+    ops
+}
+
+// Exact port of MAFFT Salignmm.c A__align (profile-profile Gotoh affine-gap DP):
+// - 4-column AVX2 SOA `match_calc_row4` (flat `mb_flat` parallel when `n*m >= 65536 && conc > 1`)
+// - 4-wide AVX2 Hillis-Steele prefix-scan inner DP loop (`penalty_ex == 0.0`, 0 FMA, exact ties)
+@overflow(wrap)
+priv fn profile_align_with_boundary(
+    prof1: Profile,
+    prof2: Profile,
+    matrix: [f64],
+    matrix32: [f64; 1024],
+    score_limit: u64,
+    penalty: f64,
+    penalty_ex: f64,
+    head_gap: bool,
+    tail_gap: bool,
+    boundary: BoundaryFreqs,
+    threads: u64,
+    mut scratch: DpScratch,
+    mut stats: DpStats,
+) -> (f64, Vec<u8>) needs { std.tasks.Tasks } {
+    let n = prof1.length
+    let m = prof2.length
+    if n == 0 || m == 0 {
+        return (0.0, ops_against_gaps(n, m))
+    }
+    stats.dp_cells += n * m
+
+    let nalpha = prof1.nalphabets
+    let stride = m + 1
+    let cells = (n + 1) * stride
+
+    let ogcp1 = std.mem.replace(mut scratch.ogcp1, Vec.new<f64>())
+    let fgcp1 = std.mem.replace(mut scratch.fgcp1, Vec.new<f64>())
+    let ogcp2 = std.mem.replace(mut scratch.ogcp2, Vec.new<f64>())
+    let fgcp2 = std.mem.replace(mut scratch.fgcp2, Vec.new<f64>())
+    let sp1_off = std.mem.replace(mut scratch.sp1_off, Vec.new<u32>())
+    let sp1_idx = std.mem.replace(mut scratch.sp1_idx, Vec.new<u8>())
+    let sp1_val = std.mem.replace(mut scratch.sp1_val, Vec.new<f64>())
+    let sp2_off = std.mem.replace(mut scratch.sp2_off, Vec.new<u32>())
+    let sp2_idx = std.mem.replace(mut scratch.sp2_idx, Vec.new<u8>())
+    let sp2_val = std.mem.replace(mut scratch.sp2_val, Vec.new<f64>())
+    let sp2_blk_off = std.mem.replace(mut scratch.sp2_blk_off, Vec.new<u32>())
+    let sp2_blk_idx = std.mem.replace(mut scratch.sp2_blk_idx, Vec.new<u8>())
+    let sp2_blk_val = std.mem.replace(mut scratch.sp2_blk_val, Vec.new<f64>())
+    let mb_flat = std.mem.replace(mut scratch.mb_flat, Vec.new<f64>())
+    let bcarr = std.mem.replace(mut scratch.bcarr, Vec.new<f64>())
+    let ijp = std.mem.replace(mut scratch.ijp, Vec.new<i32>())
+    let initverticalw = std.mem.replace(mut scratch.initverticalw, Vec.new<f64>())
+    let currentw = std.mem.replace(mut scratch.currentw, Vec.new<f64>())
+    let previousw = std.mem.replace(mut scratch.previousw, Vec.new<f64>())
+    let mj = std.mem.replace(mut scratch.mj, Vec.new<f64>())
+    let mpj = std.mem.replace(mut scratch.mpj, Vec.new<i32>())
+    let lastverticalw = std.mem.replace(mut scratch.lastverticalw, Vec.new<f64>())
+    let h_last = std.mem.replace(mut scratch.h_last, Vec.new<f64>())
+
+    ensure_len_f64(mut ogcp1, n + 1, 0.0)
+    ensure_len_f64(mut fgcp1, n + 1, 0.0)
+    for i in 0u64..n {
+        ogcp1[i] = 0.5 * (1.0 - prof1.ogcp[i]) * penalty * prof1.nongap_freq[i]
+        fgcp1[i] = 0.5 * (1.0 - prof1.fgcp[i]) * penalty * prof1.nongap_freq[i]
+    }
+    ogcp1[n] = 0.0
+    fgcp1[n] = 0.0
+
+    ensure_len_f64(mut ogcp2, m + 1, 0.0)
+    ensure_len_f64(mut fgcp2, m + 1, 0.0)
+    for j in 0u64..m {
+        ogcp2[j] = 0.5 * (1.0 - prof2.ogcp[j]) * penalty * prof2.nongap_freq[j]
+        fgcp2[j] = 0.5 * (1.0 - prof2.fgcp[j]) * penalty * prof2.nongap_freq[j]
+    }
+    ogcp2[m] = 0.0
+    fgcp2[m] = 0.0
+
+    let hgf1 = boundary.head1
+    let hgf2 = boundary.head2
+    let gf1_0 = prof1.nongap_freq[0]
+    let gf2_0 = prof2.nongap_freq[0]
+
+    fill_sparse_cpmx(prof1.freqs.view_of(), n, nalpha, score_limit, mut sp1_off, mut sp1_idx, mut sp1_val)
+    fill_sparse_cpmx(prof2.freqs.view_of(), m, nalpha, score_limit, mut sp2_off, mut sp2_idx, mut sp2_val)
+    fill_sparse_cpmx_blk4(prof2.freqs.view_of(), m, nalpha, score_limit, mut sp2_blk_off, mut sp2_blk_idx, mut sp2_blk_val)
+    ensure_len_f64(mut bcarr, nalpha, 0.0)
+    ensure_len_i32(mut ijp, cells)
+    ensure_len_f64(mut initverticalw, n + 1, 0.0)
+    ensure_len_f64(mut currentw, m + 1, 0.0)
+    ensure_len_f64(mut previousw, m + 1, 0.0)
+    ensure_len_f64(mut mj, m + 1, std.f64.NEG_INFINITY)
+    ensure_len_i32(mut mpj, m + 1)
+    ensure_len_f64(mut lastverticalw, n + 1, 0.0)
+    ensure_len_f64(mut h_last, m + 1, 0.0)
+
+    // initverticalw[0..n+1]
+    for l in 0u64..score_limit {
+        let s: f64 = 0.0
+        for j in 0u64..score_limit {
+            s = matrix[j * nalpha + l] * prof2.freqs[j] + s
+        }
+        bcarr[l] = s
+    }
+    for i in 0u64..n {
+        let lo = sp1_off[i].to_u64()
+        let hi = sp1_off[i + 1].to_u64()
+        let acc: f64 = 0.0
+        for p in lo..hi {
+            acc = bcarr[sp1_idx[p].to_u64()] * sp1_val[p] + acc
+        }
+        initverticalw[i] = acc
+    }
+    initverticalw[n] = 0.0
+    if head_gap {
+        for i in 1u64..(n + 1) {
+            let t1 = fgcp1[i - 1] * gf2_0
+            let t2 = ogcp1[0] * hgf2 + t1
+            initverticalw[i] = initverticalw[i] + t2
+            initverticalw[i] = penalty_ex * i.to_f64() + initverticalw[i]
+        }
+    }
+
+    // currentw[0..m+1]
+    for l in 0u64..score_limit {
+        let s: f64 = 0.0
+        for j in 0u64..score_limit {
+            s = matrix[j * nalpha + l] * prof1.freqs[j] + s
+        }
+        bcarr[l] = s
+    }
+    for j in 0u64..m {
+        let lo = sp2_off[j].to_u64()
+        let hi = sp2_off[j + 1].to_u64()
+        let acc: f64 = 0.0
+        for p in lo..hi {
+            acc = bcarr[sp2_idx[p].to_u64()] * sp2_val[p] + acc
+        }
+        currentw[j] = acc
+    }
+    currentw[m] = 0.0
+    if head_gap {
+        for j in 1u64..(m + 1) {
+            let t1 = fgcp2[j - 1] * gf1_0
+            let t2 = ogcp2[0] * hgf1 + t1
+            currentw[j] = currentw[j] + t2
+            currentw[j] = penalty_ex * j.to_f64() + currentw[j]
+        }
+    }
+
+    mj[0] = std.f64.NEG_INFINITY
+    mpj[0] = 0
+    for j in 1u64..(m + 1) {
+        let gf2_jm1 = prof2.nongap_freq[j - 1]
+        mj[j] = ogcp1[1] * gf2_jm1 + currentw[j - 1]
+        mpj[j] = 0
+    }
+
+    for i in 0u64..(n + 1) { ijp[i * stride] = (i + 1).to_i32() }
+    for j in 0u64..(m + 1) { ijp[j] = -(j + 1).to_i32() }
+
+    lastverticalw[0] = currentw[m - 1]
+    for j in 0u64..(m + 1) { h_last[j] = currentw[j] }
+    h_last[0] = initverticalw[0]
+
+    let lasti = if tail_gap { n + 1 } else { n }
+    let conc = if threads > 0 { threads } else { 1 }
+    let par_match = n * m >= 65536 && conc > 1
+    let mb_start: u64 = 0
+    let mb_count: u64 = 0
+
+    let ngf1 = prof1.nongap_freq.view_of()
+    let ngf2 = prof2.nongap_freq.view_of()
+    let og2_v_all = ogcp2.view_of()
+    let fg2_v_all = fgcp2.view_of()
+    let sp1_off_v = sp1_off.view_of()
+    let sp1_idx_v = sp1_idx.view_of()
+    let sp1_val_v = sp1_val.view_of()
+    let sp2_off_v = sp2_off.view_of()
+    let sp2_idx_v = sp2_idx.view_of()
+    let sp2_val_v = sp2_val.view_of()
+    let sp2_blk_off_v = sp2_blk_off.view_of()
+    let sp2_blk_idx_v = sp2_blk_idx.view_of()
+    let sp2_blk_val_v = sp2_blk_val.view_of()
+    let tail2 = boundary.tail2
+    let zero_ex = penalty_ex == 0.0
+    let neg_inf = std.f64.NEG_INFINITY
+    let zero_i4 = std.simd.i32x4.splat(0)
+    let four_i4 = std.simd.i32x4.splat(4)
+
+    for i in 1u64..lasti {
+        std.mem.swap(mut previousw, mut currentw)
+        previousw[0] = initverticalw[i - 1]
+
+        if par_match {
+            if i >= mb_start + mb_count {
+                mb_start = i
+                let rem = lasti - i
+                mb_count = if rem < 64 { rem } else { 64 }
+                ensure_len_f64(mut mb_flat, mb_count * m, 0.0)
+                let base_r = mb_start
+                std.tasks.par_for_chunks_mut(mut mb_flat.items.slice_mut(0, mb_count * m), m, { r, mut row_out =>
+                    match_calc_row4(
+                        base_r + r, n, m, score_limit, matrix32,
+                        sp1_off_v, sp1_idx_v, sp1_val_v,
+                        sp2_off_v, sp2_idx_v, sp2_val_v,
+                        sp2_blk_off_v, sp2_blk_idx_v, sp2_blk_val_v,
+                        mut row_out,
+                    )
+                })
+            }
+            let r_off = (i - mb_start) * m
+            let _ = std.slice.copy_from(
+                mut currentw.items.slice_mut(0, m),
+                mb_flat.view_of()[r_off..(r_off + m)],
+            )
+        } else {
+            match_calc_row4(
+                i, n, m, score_limit, matrix32,
+                sp1_off_v, sp1_idx_v, sp1_val_v,
+                sp2_off_v, sp2_idx_v, sp2_val_v,
+                sp2_blk_off_v, sp2_blk_idx_v, sp2_blk_val_v,
+                mut currentw.items.slice_mut(0, m),
+            )
+        }
+        currentw[m] = 0.0
+        currentw[0] = initverticalw[i]
+
+        let gf1_im1 = ngf1[i - 1]
+        let gf1_i = if i < n { ngf1[i] } else { boundary.tail1 }
+        let fgcp1_im1 = fgcp1[i - 1]
+        let ogcp1_i = ogcp1[i]
+        let row_off = i * stride
+        let i_i32 = i.to_i32()
+        let im1_i32 = (i - 1).to_i32()
+
+        let mi = og2_v_all[1] * gf1_im1 + previousw[0]
+        let mpi: i32 = 0
+
+        if zero_ex {
+            // 4-wide AVX2 Hillis-Steele prefix-scan inner DP loop (exact `>`/`>=`, 0 FMA!)
+            let gf1_im1_v = std.simd.f64x4.splat(gf1_im1)
+            let gf1_i_v = std.simd.f64x4.splat(gf1_i)
+            let fgcp1_im1_v = std.simd.f64x4.splat(fgcp1_im1)
+            let ogcp1_i_v = std.simd.f64x4.splat(ogcp1_i)
+            let i_vec = std.simd.i32x4.splat(i_i32)
+            let im1_vec = std.simd.i32x4.splat(im1_i32)
+            let prev_sl = previousw.view_of()
+            let cur_sl = currentw.items.slice_mut(0, m + 1)
+            let mj_sl = mj.items.slice_mut(0, m + 1)
+            let mpj_sl = mpj.items.slice_mut(0, m + 1)
+            let ijp_row = ijp.items.slice_mut(row_off, row_off + m + 1)
+
+            let j: u64 = 1
+            let j_vec = std.simd.i32x4.from_array([1, 2, 3, 4])
+            while j + 4 <= m {
+                let prev_v = std.simd.f64x4.load_slice(prev_sl, j - 1)
+                let og2_v = std.simd.f64x4.load_slice(og2_v_all, j)
+                let fg2_v = std.simd.f64x4.load_slice(fg2_v_all, j - 1)
+                let gf2_j_v = std.simd.f64x4.load_slice(ngf2, j)
+                let gf2_jm1_v = std.simd.f64x4.load_slice(ngf2, j - 1)
+
+                let g_mi = std.simd.f64x4.add(std.simd.f64x4.mul(og2_v, gf1_im1_v), prev_v)
+                let j_i32 = j.to_i32()
+                let vals0 = std.simd.f64x4.from_array([mi, std.simd.f64x4.lane(g_mi, 0), std.simd.f64x4.lane(g_mi, 1), std.simd.f64x4.lane(g_mi, 2)])
+                let idxs0 = std.simd.i32x4.from_array([mpi, j_i32 - 1, j_i32, j_i32 + 1])
+
+                let v_sh1 = std.simd.f64x4.from_array([neg_inf, std.simd.f64x4.lane(vals0, 0), std.simd.f64x4.lane(vals0, 1), std.simd.f64x4.lane(vals0, 2)])
+                let i_sh1 = std.simd.i32x4.from_array([0, std.simd.i32x4.lane(idxs0, 0), std.simd.i32x4.lane(idxs0, 1), std.simd.i32x4.lane(idxs0, 2)])
+                let keep1 = vals0 >= v_sh1
+                let vals1 = std.simd.f64x4.select(keep1, vals0, v_sh1)
+                let idxs1 = std.simd.i32x4.select(keep1, idxs0, i_sh1)
+
+                let v_sh2 = std.simd.f64x4.from_array([neg_inf, neg_inf, std.simd.f64x4.lane(vals1, 0), std.simd.f64x4.lane(vals1, 1)])
+                let i_sh2 = std.simd.i32x4.from_array([0, 0, std.simd.i32x4.lane(idxs1, 0), std.simd.i32x4.lane(idxs1, 1)])
+                let keep2 = vals1 >= v_sh2
+                let mi_v = std.simd.f64x4.select(keep2, vals1, v_sh2)
+                let mpi_v = std.simd.i32x4.select(keep2, idxs1, i_sh2)
+
+                let m3 = std.simd.f64x4.lane(mi_v, 3)
+                let p3 = std.simd.i32x4.lane(mpi_v, 3)
+                let g3 = std.simd.f64x4.lane(g_mi, 3)
+                if g3 >= m3 {
+                    mi = g3
+                    mpi = j_i32 + 2
+                } else {
+                    mi = m3
+                    mpi = p3
+                }
+
+                let g_jskip = std.simd.f64x4.add(std.simd.f64x4.mul(fg2_v, gf1_i_v), mi_v)
+                let take_j = g_jskip > prev_v
+                let wm = std.simd.f64x4.select(take_j, g_jskip, prev_v)
+                let tr = std.simd.i32x4.select(take_j, std.simd.i32x4.wrapping_sub(mpi_v, j_vec), zero_i4)
+
+                let mj_v = std.simd.f64x4.load_slice(mj_sl, j)
+                let mpj_v = std.simd.i32x4.load_slice(mpj_sl, j)
+                let g_iskip = std.simd.f64x4.add(std.simd.f64x4.mul(fgcp1_im1_v, gf2_j_v), mj_v)
+                let take_i = g_iskip > wm
+                wm = std.simd.f64x4.select(take_i, g_iskip, wm)
+                tr = std.simd.i32x4.select(take_i, std.simd.i32x4.wrapping_sub(i_vec, mpj_v), tr)
+
+                let g_mj = std.simd.f64x4.add(std.simd.f64x4.mul(ogcp1_i_v, gf2_jm1_v), prev_v)
+                let upd_mj = g_mj >= mj_v
+                std.simd.f64x4.store_slice(std.simd.f64x4.select(upd_mj, g_mj, mj_v), mut mj_sl, j)
+                std.simd.i32x4.store_slice(std.simd.i32x4.select(upd_mj, im1_vec, mpj_v), mut mpj_sl, j)
+
+                std.simd.i32x4.store_slice(tr, mut ijp_row, j)
+                let cur_v = std.simd.f64x4.load_slice(cur_sl, j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(cur_v, wm), mut cur_sl, j)
+
+                j += 4
+                j_vec = std.simd.i32x4.wrapping_add(j_vec, four_i4)
+            }
+            // Scalar tail for remaining 0..3 columns strictly < m
+            while j < m {
+                let gf2_j = ngf2[j]
+                let gf2_jm1 = ngf2[j - 1]
+                let prevw_jm1 = prev_sl[j - 1]
+                let wm = prevw_jm1
+                let tr: i32 = 0
+
+                let g_jskip = fg2_v_all[j - 1] * gf1_i + mi
+                if g_jskip > wm {
+                    wm = g_jskip
+                    tr = mpi - j.to_i32()
+                }
+                let g_mi = og2_v_all[j] * gf1_im1 + prevw_jm1
+                if g_mi >= mi {
+                    mi = g_mi
+                    mpi = (j - 1).to_i32()
+                }
+
+                let mj_j = mj_sl[j]
+                let g_iskip = fgcp1_im1 * gf2_j + mj_j
+                if g_iskip > wm {
+                    wm = g_iskip
+                    tr = i_i32 - mpj_sl[j]
+                }
+                let g_mj = ogcp1_i * gf2_jm1 + prevw_jm1
+                if g_mj >= mj_j {
+                    mj_sl[j] = g_mj
+                    mpj_sl[j] = im1_i32
+                }
+
+                ijp_row[j] = tr
+                cur_sl[j] += wm
+                j += 1
+            }
+            // Peeled j == m
+            let prevw_mm1 = prev_sl[m - 1]
+            let wm = prevw_mm1
+            let tr: i32 = 0
+            let g_jskip = fg2_v_all[m - 1] * gf1_i + mi
+            if g_jskip > wm {
+                wm = g_jskip
+                tr = mpi - m.to_i32()
+            }
+            let mj_m = mj_sl[m]
+            let g_iskip = fgcp1_im1 * tail2 + mj_m
+            if g_iskip > wm {
+                wm = g_iskip
+                tr = i_i32 - mpj_sl[m]
+            }
+            let g_mj = ogcp1_i * ngf2[m - 1] + prevw_mm1
+            if g_mj >= mj_m {
+                mj_sl[m] = g_mj
+                mpj_sl[m] = im1_i32
+            }
+            ijp_row[m] = tr
+            cur_sl[m] += wm
+        } else {
+            for j in 1u64..m {
+                let gf2_j = ngf2[j]
+                let gf2_jm1 = ngf2[j - 1]
+                let prevw_jm1 = previousw[j - 1]
+                let wm = prevw_jm1
+                let tr: i32 = 0
+
+                let g_jskip = fg2_v_all[j - 1] * gf1_i + mi
+                if g_jskip > wm {
+                    wm = g_jskip
+                    tr = mpi - j.to_i32()
+                }
+                let g_mi = og2_v_all[j] * gf1_im1 + prevw_jm1
+                if g_mi >= mi {
+                    mi = g_mi
+                    mpi = (j - 1).to_i32()
+                }
+                mi += penalty_ex
+
+                let mj_j = mj[j]
+                let g_iskip = fgcp1_im1 * gf2_j + mj_j
+                if g_iskip > wm {
+                    wm = g_iskip
+                    tr = i_i32 - mpj[j]
+                }
+                let g_mj = ogcp1_i * gf2_jm1 + prevw_jm1
+                if g_mj >= mj_j {
+                    mj[j] = g_mj
+                    mpj[j] = im1_i32
+                }
+                mj[j] += penalty_ex
+
+                ijp[row_off + j] = tr
+                currentw[j] += wm
+            }
+            let prevw_mm1 = previousw[m - 1]
+            let wm = prevw_mm1
+            let tr: i32 = 0
+            let g_jskip = fg2_v_all[m - 1] * gf1_i + mi
+            if g_jskip > wm {
+                wm = g_jskip
+                tr = mpi - m.to_i32()
+            }
+            let mj_m = mj[m]
+            let g_iskip = fgcp1_im1 * tail2 + mj_m
+            if g_iskip > wm {
+                wm = g_iskip
+                tr = i_i32 - mpj[m]
+            }
+            let g_mj = ogcp1_i * ngf2[m - 1] + prevw_mm1
+            if g_mj >= mj_m {
+                mj[m] = g_mj
+                mpj[m] = im1_i32
+            }
+            mj[m] += penalty_ex
+            ijp[row_off + m] = tr
+            currentw[m] += wm
+        }
+
+        lastverticalw[i] = currentw[m - 1]
+        if i + 1 == lasti {
+            h_last[0] = initverticalw[i]
+            for j in 1u64..(m + 1) { h_last[j] = currentw[j] }
+        }
+    }
+
+    // Tail gap handling (Atracking: reverse scan, strict `>`, corner fallback).
+    let best_score = h_last[m]
+    if !tail_gap {
+        let corner = h_last[m - 1]
+        let wm = corner - 1.0
+        let j_rev = m - 1
+        while j_rev > 0 {
+            j_rev -= 1
+            let g = h_last[j_rev]
+            if g > wm {
+                wm = g
+                ijp[n * stride + m] = -((m - j_rev).to_i32())
+            }
+        }
+        let i_rev = n - 1
+        while i_rev > 0 {
+            i_rev -= 1
+            let g = lastverticalw[i_rev]
+            if g > wm {
+                wm = g
+                ijp[n * stride + m] = (n - i_rev).to_i32()
+            }
+        }
+        if corner > wm {
+            wm = corner
+            ijp[n * stride + m] = 0
+        }
+        best_score = wm
+    }
+
+    // Traceback
+    let ops_rev = Vec.with_capacity<u8>(n + m)
+    let iin = n.to_i32()
+    let jin = m.to_i32()
+    let klim = n + m
+    let k: u64 = 0
+    while k <= klim {
+        let v = ijp[iin.to_u64() * stride + jin.to_u64()]
+        let ifi: i32 = if v < 0 { iin - 1 } else if v > 0 { iin - v } else { iin - 1 }
+        let jfi: i32 = if v < 0 { jin + v } else if v > 0 { jin - 1 } else { jin - 1 }
+
+        let l1 = iin - ifi
+        while l1 > 1 {
+            ops_rev.push(OP_DELETE)
+            k += 1
+            l1 -= 1
+        }
+        let l2 = jin - jfi
+        while l2 > 1 {
+            ops_rev.push(OP_INSERT)
+            k += 1
+            l2 -= 1
+        }
+        if iin <= 0 || jin <= 0 { break }
+        ops_rev.push(OP_MATCH)
+        k += 1
+        iin = ifi
+        jin = jfi
+    }
+    ops_rev.reverse()
+
+    scratch.ogcp1 = ogcp1
+    scratch.fgcp1 = fgcp1
+    scratch.ogcp2 = ogcp2
+    scratch.fgcp2 = fgcp2
+    scratch.sp1_off = sp1_off
+    scratch.sp1_idx = sp1_idx
+    scratch.sp1_val = sp1_val
+    scratch.sp2_off = sp2_off
+    scratch.sp2_idx = sp2_idx
+    scratch.sp2_val = sp2_val
+    scratch.sp2_blk_off = sp2_blk_off
+    scratch.sp2_blk_idx = sp2_blk_idx
+    scratch.sp2_blk_val = sp2_blk_val
+    scratch.mb_flat = mb_flat
+    scratch.bcarr = bcarr
+    scratch.ijp = ijp
+    scratch.initverticalw = initverticalw
+    scratch.currentw = currentw
+    scratch.previousw = previousw
+    scratch.mj = mj
+    scratch.mpj = mpj
+    scratch.lastverticalw = lastverticalw
+    scratch.h_last = h_last
+
+    (best_score, ops_rev)
+}
+
+// Exact port of MAFFT Galign11.c G__align11 (1-vs-1 Gotoh DP with flat penalty),
+// using 4-wide AVX2 Hillis-Steele prefix scan (`penalty_ex == 0.0`, 0 FMA) and
+// bounds-check-free `matrix32` row loads.
+@overflow(wrap)
+priv fn pairwise_align11_ex(
+    seq1: [u8],
+    seq2: [u8],
+    matrix32: [f64; 1024],
+    amino_map: [u8; 256],
+    nalpha: u64,
+    penalty: f64,
+    penalty_ex: f64,
+    head_gap: bool,
+    tail_gap: bool,
+    mut scratch: DpScratch,
+    mut stats: DpStats,
+) -> (f64, Vec<u8>) {
+    let n = seq1.len()
+    let m = seq2.len()
+    if n == 0 || m == 0 {
+        return (0.0, ops_against_gaps(n, m))
+    }
+    stats.dp_cells += n * m
+
+    let c1 = std.mem.replace(mut scratch.c1, Vec.new<u8>())
+    let c2 = std.mem.replace(mut scratch.c2, Vec.new<u8>())
+    let initverticalw = std.mem.replace(mut scratch.initverticalw, Vec.new<f64>())
+    let currentw = std.mem.replace(mut scratch.currentw, Vec.new<f64>())
+    let previousw = std.mem.replace(mut scratch.previousw, Vec.new<f64>())
+    let ijp = std.mem.replace(mut scratch.ijp, Vec.new<i32>())
+    let mj = std.mem.replace(mut scratch.mj, Vec.new<f64>())
+    let mpj = std.mem.replace(mut scratch.mpj, Vec.new<i32>())
+    let lastverticalw = std.mem.replace(mut scratch.lastverticalw, Vec.new<f64>())
+
+    // Map unknown codes (>= nalpha) to sentinel 31 (all-zero row/col in matrix32!)
+    c1.clear()
+    for ch in seq1 {
+        let code = amino_map[ch.to_u64()]
+        c1.push(if code.to_u64() < nalpha { code } else { 31u8 })
+    }
+    c2.clear()
+    for ch in seq2 {
+        let code = amino_map[ch.to_u64()]
+        c2.push(if code.to_u64() < nalpha { code } else { 31u8 })
+    }
+
+    let stride = m + 1
+    ensure_len_f64(mut initverticalw, n + 1, 0.0)
+    ensure_len_f64(mut currentw, m + 1, 0.0)
+    ensure_len_f64(mut previousw, m + 1, 0.0)
+    ensure_len_i32(mut ijp, (n + 1) * stride)
+    ensure_len_f64(mut mj, m + 1, std.f64.NEG_INFINITY)
+    ensure_len_i32(mut mpj, m + 1)
+    ensure_len_f64(mut lastverticalw, n + 1, 0.0)
+
+    let c2_0 = (c2[0] & 31u8).to_u64()
+    for i in 0u64..n {
+        let a = (c1[i] & 31u8).to_u64()
+        initverticalw[i] = matrix32[(a << 5) | c2_0]
+    }
+    initverticalw[n] = 0.0
+    if head_gap {
+        for i in 1u64..(n + 1) { initverticalw[i] += penalty }
+    }
+
+    let c1_0 = (c1[0] & 31u8).to_u64()
+    let m0_base = c1_0 << 5
+    for j in 0u64..m {
+        currentw[j] = matrix32[m0_base | (c2[j] & 31u8).to_u64()]
+    }
+    currentw[m] = 0.0
+    if head_gap {
+        for j in 1u64..(m + 1) { currentw[j] += penalty }
+    }
+
+    for i in 0u64..(n + 1) { ijp[i * stride] = (i + 1).to_i32() }
+    for j in 0u64..(m + 1) { ijp[j] = -(j + 1).to_i32() }
+
+    mj[0] = std.f64.NEG_INFINITY
+    mpj[0] = 0
+    for j in 1u64..(m + 1) {
+        mj[j] = currentw[j - 1]
+        mpj[j] = 0
+    }
+
+    lastverticalw[0] = currentw[m - 1]
+    let lasti = if tail_gap { n + 1 } else { n }
+    let zero_ex = penalty_ex == 0.0
+    let neg_inf = std.f64.NEG_INFINITY
+    let pen_v = std.simd.f64x4.splat(penalty)
+    let zero_i4 = std.simd.i32x4.splat(0)
+    let four_i4 = std.simd.i32x4.splat(4)
+
+    for i in 1u64..lasti {
+        std.mem.swap(mut previousw, mut currentw)
+        previousw[0] = initverticalw[i - 1]
+        if i < n {
+            let mbase = (c1[i] & 31u8).to_u64() << 5
+            for j in 0u64..m {
+                currentw[j] = matrix32[mbase | (c2[j] & 31u8).to_u64()]
+            }
+        } else {
+            for j in 0u64..m { currentw[j] = 0.0 }
+        }
+        currentw[m] = 0.0
+        currentw[0] = initverticalw[i]
+
+        let mi = previousw[0]
+        let mpi: i32 = 0
+        let f_ex_i = if i < n { penalty_ex } else { 0.0 }
+        let row_off = i * stride
+        let i_i32 = i.to_i32()
+        let im1_i32 = (i - 1).to_i32()
+
+        if zero_ex {
+            let i_vec = std.simd.i32x4.splat(i_i32)
+            let im1_vec = std.simd.i32x4.splat(im1_i32)
+            let prev_sl = previousw.view_of()
+            let cur_sl = currentw.items.slice_mut(0, m + 1)
+            let mj_sl = mj.items.slice_mut(0, m + 1)
+            let mpj_sl = mpj.items.slice_mut(0, m + 1)
+            let ijp_row = ijp.items.slice_mut(row_off, row_off + m + 1)
+
+            let j: u64 = 1
+            let j_vec = std.simd.i32x4.from_array([1, 2, 3, 4])
+            while j + 4 <= m + 1 {
+                let prev_v = std.simd.f64x4.load_slice(prev_sl, j - 1)
+                let j_i32 = j.to_i32()
+                let vals0 = std.simd.f64x4.from_array([mi, std.simd.f64x4.lane(prev_v, 0), std.simd.f64x4.lane(prev_v, 1), std.simd.f64x4.lane(prev_v, 2)])
+                let idxs0 = std.simd.i32x4.from_array([mpi, j_i32 - 1, j_i32, j_i32 + 1])
+
+                let v_sh1 = std.simd.f64x4.from_array([neg_inf, std.simd.f64x4.lane(vals0, 0), std.simd.f64x4.lane(vals0, 1), std.simd.f64x4.lane(vals0, 2)])
+                let i_sh1 = std.simd.i32x4.from_array([0, std.simd.i32x4.lane(idxs0, 0), std.simd.i32x4.lane(idxs0, 1), std.simd.i32x4.lane(idxs0, 2)])
+                let keep1 = vals0 >= v_sh1
+                let vals1 = std.simd.f64x4.select(keep1, vals0, v_sh1)
+                let idxs1 = std.simd.i32x4.select(keep1, idxs0, i_sh1)
+
+                let v_sh2 = std.simd.f64x4.from_array([neg_inf, neg_inf, std.simd.f64x4.lane(vals1, 0), std.simd.f64x4.lane(vals1, 1)])
+                let i_sh2 = std.simd.i32x4.from_array([0, 0, std.simd.i32x4.lane(idxs1, 0), std.simd.i32x4.lane(idxs1, 1)])
+                let keep2 = vals1 >= v_sh2
+                let mi_v = std.simd.f64x4.select(keep2, vals1, v_sh2)
+                let mpi_v = std.simd.i32x4.select(keep2, idxs1, i_sh2)
+
+                let m3 = std.simd.f64x4.lane(mi_v, 3)
+                let p3 = std.simd.i32x4.lane(mpi_v, 3)
+                let g3 = std.simd.f64x4.lane(prev_v, 3)
+                if g3 >= m3 {
+                    mi = g3
+                    mpi = j_i32 + 2
+                } else {
+                    mi = m3
+                    mpi = p3
+                }
+
+                let g_del = std.simd.f64x4.add(mi_v, pen_v)
+                let take_j = g_del > prev_v
+                let wm = std.simd.f64x4.select(take_j, g_del, prev_v)
+                let tr = std.simd.i32x4.select(take_j, std.simd.i32x4.wrapping_sub(mpi_v, j_vec), zero_i4)
+
+                let mj_v = std.simd.f64x4.load_slice(mj_sl, j)
+                let mpj_v = std.simd.i32x4.load_slice(mpj_sl, j)
+                let g_ins = std.simd.f64x4.add(mj_v, pen_v)
+                let take_i = g_ins > wm
+                wm = std.simd.f64x4.select(take_i, g_ins, wm)
+                tr = std.simd.i32x4.select(take_i, std.simd.i32x4.wrapping_sub(i_vec, mpj_v), tr)
+
+                let upd_mj = prev_v >= mj_v
+                std.simd.f64x4.store_slice(std.simd.f64x4.select(upd_mj, prev_v, mj_v), mut mj_sl, j)
+                std.simd.i32x4.store_slice(std.simd.i32x4.select(upd_mj, im1_vec, mpj_v), mut mpj_sl, j)
+
+                std.simd.i32x4.store_slice(tr, mut ijp_row, j)
+                let cur_v = std.simd.f64x4.load_slice(cur_sl, j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(cur_v, wm), mut cur_sl, j)
+
+                j += 4
+                j_vec = std.simd.i32x4.wrapping_add(j_vec, four_i4)
+            }
+            while j < m + 1 {
+                let prev_jm1 = prev_sl[j - 1]
+                let wm = prev_jm1
+                let tr: i32 = 0
+
+                let g_del = mi + penalty
+                if g_del > wm {
+                    wm = g_del
+                    tr = mpi - j.to_i32()
+                }
+                if prev_jm1 >= mi {
+                    mi = prev_jm1
+                    mpi = (j - 1).to_i32()
+                }
+
+                let mj_j = mj_sl[j]
+                let g_ins = mj_j + penalty
+                if g_ins > wm {
+                    wm = g_ins
+                    tr = i_i32 - mpj_sl[j]
+                }
+                if prev_jm1 >= mj_j {
+                    mj_sl[j] = prev_jm1
+                    mpj_sl[j] = im1_i32
+                }
+
+                ijp_row[j] = tr
+                cur_sl[j] += wm
+                j += 1
+            }
+        } else {
+            for j in 1u64..m {
+                let prev_jm1 = previousw[j - 1]
+                let wm = prev_jm1
+                let tr: i32 = 0
+
+                let g_del = mi + penalty
+                if g_del > wm {
+                    wm = g_del
+                    tr = mpi - j.to_i32()
+                }
+                if prev_jm1 >= mi {
+                    mi = prev_jm1
+                    mpi = (j - 1).to_i32()
+                }
+                mi += f_ex_i
+
+                let mj_j = mj[j]
+                let g_ins = mj_j + penalty
+                if g_ins > wm {
+                    wm = g_ins
+                    tr = i_i32 - mpj[j]
+                }
+                if prev_jm1 >= mj_j {
+                    mj[j] = prev_jm1
+                    mpj[j] = im1_i32
+                }
+                mj[j] += penalty_ex
+
+                ijp[row_off + j] = tr
+                currentw[j] += wm
+            }
+            let prev_mm1 = previousw[m - 1]
+            let wm = prev_mm1
+            let tr: i32 = 0
+            let g_del = mi + penalty
+            if g_del > wm {
+                wm = g_del
+                tr = mpi - m.to_i32()
+            }
+            let mj_m = mj[m]
+            let g_ins = mj_m + penalty
+            if g_ins > wm {
+                wm = g_ins
+                tr = i_i32 - mpj[m]
+            }
+            if prev_mm1 >= mj_m {
+                mj[m] = prev_mm1
+                mpj[m] = im1_i32
+            }
+            ijp[row_off + m] = tr
+            currentw[m] += wm
+        }
+        lastverticalw[i] = currentw[m - 1]
+    }
+
+    let score = if tail_gap {
+        currentw[m]
+    } else {
+        // Exact Galign11.c Atracking: reverse scan with strict `>`, corner checked last!
+        let corner = currentw[m - 1]
+        let wm = corner - 1.0
+        let corner_val: i32 = 0
+        let j_rev = m - 1
+        while j_rev > 0 {
+            j_rev -= 1
+            let g = currentw[j_rev]
+            if g > wm {
+                wm = g
+                corner_val = -((m - j_rev).to_i32())
+            }
+        }
+        let i_rev = n - 1
+        while i_rev > 0 {
+            i_rev -= 1
+            let g = lastverticalw[i_rev]
+            if g > wm {
+                wm = g
+                corner_val = (n - i_rev).to_i32()
+            }
+        }
+        if corner > wm {
+            wm = corner
+            corner_val = 0
+        }
+        ijp[n * stride + m] = corner_val
+        wm
+    }
+
+    let ops_rev = Vec.with_capacity<u8>(n + m)
+    let iin = n.to_i32()
+    let jin = m.to_i32()
+    let klim = n + m
+    let k: u64 = 0
+    while k <= klim {
+        let v = ijp[iin.to_u64() * stride + jin.to_u64()]
+        let ifi: i32 = if v < 0 { iin - 1 } else if v > 0 { iin - v } else { iin - 1 }
+        let jfi: i32 = if v < 0 { jin + v } else if v > 0 { jin - 1 } else { jin - 1 }
+
+        let l1 = iin - ifi
+        while l1 > 1 { ops_rev.push(OP_DELETE); k += 1; l1 -= 1 }
+        let l2 = jin - jfi
+        while l2 > 1 { ops_rev.push(OP_INSERT); k += 1; l2 -= 1 }
+        if iin <= 0 || jin <= 0 { break }
+        ops_rev.push(OP_MATCH)
+        k += 1
+        iin = ifi
+        jin = jfi
+    }
+    ops_rev.reverse()
+
+    scratch.c1 = c1
+    scratch.c2 = c2
+    scratch.initverticalw = initverticalw
+    scratch.currentw = currentw
+    scratch.previousw = previousw
+    scratch.ijp = ijp
+    scratch.mj = mj
+    scratch.mpj = mpj
+    scratch.lastverticalw = lastverticalw
+
+    (score, ops_rev)
+}
+
+@overflow(wrap)
+priv fn fft_site_score_hats(
+    h1_off: [u32],
+    h1_idx: [u8],
+    h1_val: [f64],
+    pos1: u64,
+    h2_off: [u32],
+    h2_idx: [u8],
+    h2_val: [f64],
+    pos2: u64,
+    nalpha: u64,
+    site_mtx: [f64],
+    total_eff: f64,
+) -> f64 {
+    let lo1 = h1_off[pos1].to_u64()
+    let hi1 = h1_off[pos1 + 1].to_u64()
+    let lo2 = h2_off[pos2].to_u64()
+    let hi2 = h2_off[pos2 + 1].to_u64()
+    if lo1 == hi1 || lo2 == hi2 { return 0.0 / total_eff }
+    let s: f64 = 0.0
+    for p1 in lo1..hi1 {
+        let rbase = h1_idx[p1].to_u64() * nalpha
+        let f1 = h1_val[p1]
+        for p2 in lo2..hi2 {
+            s = (site_mtx[rbase + h2_idx[p2].to_u64()] * f1) * h2_val[p2] + s
+        }
+    }
+    s / total_eff
+}
+
+priv fn fft_total_eff(eff1: [f64], eff2: [f64]) -> f64 {
+    let t: f64 = 0.0
+    for a in eff1 {
+        for b in eff2 {
+            t = a * b + t
+        }
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn find_fft_anchors(
+    prof1: Profile,
+    prof2: Profile,
+    scoring: Scoring,
+    total_eff: f64,
+    mut fft_cache: FftCache,
+    mut fft_work: FftWork,
+) -> (Vec<u64>, Vec<u64>) {
+    let n = prof1.length
+    let m = prof2.length
+    let win_size: u64 = if scoring.is_dna { 100 } else { 20 }
+    // Provable exact short-sequence skip: detect_segments_at_lag requires length > win_size
+    // out of (vlen - win_size - 1) windows => vlen >= 2*win_size + 2!
+    if n <= 2 * win_size + 1 || m <= 2 * win_size + 1 {
+        return (Vec.new<u64>(), Vec.new<u64>())
+    }
+
+    let soukan = if scoring.is_dna {
+        correlate_dna_fft(prof1.freqs.view_of(), n, prof2.freqs.view_of(), m, scoring.nalphabets, mut fft_cache, mut fft_work)
+    } else {
+        correlate_protein_fft(
+            prof1.freqs.view_of(), n, prof2.freqs.view_of(), m,
+            scoring.nalphabets, scoring.polarity.view_of(), scoring.volume.view_of(),
+            scoring.nscored, mut fft_cache, mut fft_work,
+        )
+    }
+
+    let lags = get_top_candidates(soukan.view_of(), 20)
+    let threshold: f64 = if scoring.is_dna { 80.0 / 100.0 * 600.0 * 100.0 } else { 80.0 / 100.0 * 600.0 * 20.0 }
+    let max_seg: u64 = 150
+
+    let all_segs = Vec.new<PairSeg>()
+    let site_mtx = scoring.fft_f64.view_of()
+    let na = scoring.nalphabets
+    build_hats_desc(prof1.freqs.view_of(), n, na, mut fft_work.hat1_off, mut fft_work.hat1_idx, mut fft_work.hat1_val)
+    build_hats_desc(prof2.freqs.view_of(), m, na, mut fft_work.hat2_off, mut fft_work.hat2_idx, mut fft_work.hat2_val)
+    let h1_off = fft_work.hat1_off.view_of()
+    let h1_idx = fft_work.hat1_idx.view_of()
+    let h1_val = fft_work.hat1_val.view_of()
+    let h2_off = fft_work.hat2_off.view_of()
+    let h2_idx = fft_work.hat2_idx.view_of()
+    let h2_val = fft_work.hat2_val.view_of()
+
+    for lag in lags {
+        let lag_i64 = lag.to_i64()
+        let n_i64 = n.to_i64()
+        let m_i64 = m.to_i64()
+        if lag_i64 <= -n_i64 || lag_i64 >= m_i64 { continue }
+
+        let vlen_i64 = if lag_i64 >= 0 {
+            let rem = m_i64 - lag_i64
+            if n_i64 < rem { n_i64 } else { rem }
+        } else {
+            let rem = n_i64 + lag_i64
+            if rem < m_i64 { rem } else { m_i64 }
+        }
+        if vlen_i64 <= 0 {
+            break
+        }
+        let vlen = vlen_i64.to_u64()
+        if vlen <= win_size {
+            break
+        }
+        ensure_len_f64(mut fft_work.scores, vlen, 0.0)
+        let sc_sl = fft_work.scores.items.slice_mut(0, vlen)
+        if lag_i64 >= 0 {
+            let off = lag_i64.to_u64()
+            for i in 0u64..vlen {
+                sc_sl[i] = fft_site_score_hats(h1_off, h1_idx, h1_val, i, h2_off, h2_idx, h2_val, i + off, na, site_mtx, total_eff)
+            }
+        } else {
+            let off = (-lag_i64).to_u64()
+            for i in 0u64..vlen {
+                sc_sl[i] = fft_site_score_hats(h1_off, h1_idx, h1_val, i + off, h2_off, h2_idx, h2_val, i, na, site_mtx, total_eff)
+            }
+        }
+
+        let found = detect_segments_at_lag(fft_work.scores.view_of(), win_size, threshold, max_seg, lag, n, m, mut all_segs)
+        if found == 0 { break }
+    }
+
+    let nseg = all_segs.len()
+    if nseg == 0 {
+        return (Vec.new<u64>(), Vec.new<u64>())
+    }
+
+    let keys1 = Vec.with_capacity<u64>(nseg)
+    let keys2 = Vec.with_capacity<u64>(nseg)
+    for i in 0u64..nseg {
+        keys1.push((all_segs[i].center1 << 32) | i)
+        keys2.push((all_segs[i].center2 << 32) | i)
+    }
+    std.slice.sort_u64(mut keys1.items.slice_mut(0, nseg))
+    std.slice.sort_u64(mut keys2.items.slice_mut(0, nseg))
+
+    let sort1 = Vec.with_capacity<u64>(nseg)
+    let rank1 = Vec.filled<u64>(nseg, 0)
+    let rank2 = Vec.filled<u64>(nseg, 0)
+    for r in 0u64..nseg {
+        let i1 = keys1[r] & 0xffffffffu64
+        let i2 = keys2[r] & 0xffffffffu64
+        sort1.push(i1)
+        rank1[i1] = r
+        rank2[i2] = r
+    }
+
+    let size = nseg + 2
+    let cross = Vec.filled<f64>(size * size, 0.0)
+    for i in 0u64..nseg {
+        cross[(rank1[i] + 1) * size + (rank2[i] + 1)] = all_segs[i].score
+    }
+    cross[0] = 1.0e7
+    cross[(size - 1) * size + (size - 1)] = 1.0e7
+
+    let (sel_i, sel_j) = block_align2(cross.view_of(), size, scoring.gap_open_f64)
+    let anc1 = Vec.new<u64>()
+    let anc2 = Vec.new<u64>()
+    for k in 0u64..sel_i.len() {
+        let si = sel_i[k]
+        let sj = sel_j[k]
+        if si == 0 || si == size - 1 || sj == 0 || sj == size - 1 { continue }
+        let r1 = si - 1
+        let r2 = sj - 1
+        if r1 >= nseg || r2 >= nseg { continue }
+        let seg_idx = sort1[r1]
+        if rank2[seg_idx] != r2 { continue }
+        let seg = all_segs[seg_idx]
+        if seg.center1 < n && seg.center2 < m {
+            anc1.push(seg.center1)
+            anc2.push(seg.center2)
+        }
+    }
+    (anc1, anc2)
+}
+
+@overflow(wrap)
+priv fn fft_profile_align(
+    prof1: Profile,
+    prof2: Profile,
+    is_pair11: bool,
+    seq1_raw: [u8],
+    seq2_raw: [u8],
+    scoring: Scoring,
+    total_eff: f64,
+    outgap: bool,
+    threads: u64,
+    mut scratch: DpScratch,
+    mut fft_cache: FftCache,
+    mut fft_work: FftWork,
+    mut stats: DpStats,
+) -> (f64, Vec<u8>) needs { std.tasks.Tasks } {
+    if prof1.length == 0 || prof2.length == 0 {
+        return (0.0, ops_against_gaps(prof1.length, prof2.length))
+    }
+
+    let (anc1, anc2) = find_fft_anchors(prof1, prof2, scoring, total_eff, mut fft_cache, mut fft_work)
+    if anc1.is_empty() {
+        if is_pair11 {
+            return pairwise_align11_ex(
+                seq1_raw, seq2_raw, scoring.sub_f64_32, scoring.amino_map,
+                scoring.nalphabets, scoring.gap_open_f64, scoring.gap_extend_f64,
+                outgap, outgap, mut scratch, mut stats,
+            )
+        }
+        return profile_align_with_boundary(
+            prof1, prof2, scoring.sub_f64.view_of(), scoring.sub_f64_32,
+            if scoring.is_dna { scoring.nalphabets } else { scoring.nscored },
+            scoring.gap_open_f64, scoring.gap_extend_f64,
+            outgap, outgap, default_boundary(), threads, mut scratch, mut stats,
+        )
+    }
+
+    let cut1 = Vec.with_capacity<u64>(anc1.len() + 2)
+    let cut2 = Vec.with_capacity<u64>(anc2.len() + 2)
+    cut1.push(0)
+    cut2.push(0)
+    for k in 0u64..anc1.len() {
+        let a1 = anc1[k]
+        let a2 = anc2[k]
+        if a1 >= prof1.length || a2 >= prof2.length { continue }
+        let p1 = cut1[cut1.len() - 1]
+        let p2 = cut2[cut2.len() - 1]
+        if a1 < p1 || a2 < p2 || (a1 == p1 && a2 == p2) { continue }
+        cut1.push(a1)
+        cut2.push(a2)
+    }
+    stats.n_anchors += cut1.len() - 1
+    cut1.push(prof1.length)
+    cut2.push(prof2.length)
+    let nsegs = cut1.len() - 1
+    let conc = if threads > 0 { threads } else { 1 }
+
+    let seg_results = if nsegs > 1 && conc > 1 {
+        std.tasks.for_n_bounded(nsegs, conc, { i =>
+            let local_scratch = dp_scratch_new()
+            let local_stats = dp_stats_zero()
+            let p1 = cut1[i]
+            let p2 = cut2[i]
+            let q1 = cut1[i + 1]
+            let q2 = cut2[i + 1]
+            let hgp = if i == 0 { outgap } else { true }
+            let tgp = if i == nsegs - 1 { outgap } else { true }
+            let (sc, ops) = if q1 == p1 && q2 == p2 {
+                let empty_ops = Vec.new<u8>()
+                (0.0f64, empty_ops)
+            } else if is_pair11 {
+                pairwise_align11_ex(
+                    seq1_raw[p1..q1], seq2_raw[p2..q2], scoring.sub_f64_32,
+                    scoring.amino_map, scoring.nalphabets,
+                    scoring.gap_open_f64, scoring.gap_extend_f64, hgp, tgp,
+                    mut local_scratch, mut local_stats,
+                )
+            } else {
+                let s1 = sub_profile(prof1, p1, q1)
+                let s2 = sub_profile(prof2, p2, q2)
+                if q1 > p1 && q1 < prof1.length { s1.fgcp[q1 - p1 - 1] = prof1.gap_freq[q1 - 1] }
+                if q2 > p2 && q2 < prof2.length { s2.fgcp[q2 - p2 - 1] = prof2.gap_freq[q2 - 1] }
+                let bnd = BoundaryFreqs {
+                    head1: if p1 > 0 { prof1.nongap_freq[p1 - 1] } else { 1.0 },
+                    head2: if p2 > 0 { prof2.nongap_freq[p2 - 1] } else { 1.0 },
+                    tail1: if q1 < prof1.length { prof1.nongap_freq[q1] } else { 1.0 },
+                    tail2: if q2 < prof2.length { prof2.nongap_freq[q2] } else { 1.0 },
+                }
+                profile_align_with_boundary(
+                    s1, s2, scoring.sub_f64.view_of(), scoring.sub_f64_32,
+                    if scoring.is_dna { scoring.nalphabets } else { scoring.nscored },
+                    scoring.gap_open_f64, scoring.gap_extend_f64,
+                    hgp, tgp, bnd, 1, mut local_scratch, mut local_stats,
+                )
+            }
+            (sc, ops, local_stats.dp_cells)
+        })
+    } else {
+        let tmp = Vec.with_capacity<(f64, Vec<u8>, u64)>(nsegs)
+        for i in 0u64..nsegs {
+            let p1 = cut1[i]
+            let p2 = cut2[i]
+            let q1 = cut1[i + 1]
+            let q2 = cut2[i + 1]
+            let hgp = if i == 0 { outgap } else { true }
+            let tgp = if i == nsegs - 1 { outgap } else { true }
+            let before_cells = stats.dp_cells
+            let (sc, ops) = if q1 == p1 && q2 == p2 {
+                let empty_ops = Vec.new<u8>()
+                (0.0f64, empty_ops)
+            } else if is_pair11 {
+                pairwise_align11_ex(
+                    seq1_raw[p1..q1], seq2_raw[p2..q2], scoring.sub_f64_32,
+                    scoring.amino_map, scoring.nalphabets,
+                    scoring.gap_open_f64, scoring.gap_extend_f64, hgp, tgp,
+                    mut scratch, mut stats,
+                )
+            } else {
+                let s1 = sub_profile(prof1, p1, q1)
+                let s2 = sub_profile(prof2, p2, q2)
+                if q1 > p1 && q1 < prof1.length { s1.fgcp[q1 - p1 - 1] = prof1.gap_freq[q1 - 1] }
+                if q2 > p2 && q2 < prof2.length { s2.fgcp[q2 - p2 - 1] = prof2.gap_freq[q2 - 1] }
+                let bnd = BoundaryFreqs {
+                    head1: if p1 > 0 { prof1.nongap_freq[p1 - 1] } else { 1.0 },
+                    head2: if p2 > 0 { prof2.nongap_freq[p2 - 1] } else { 1.0 },
+                    tail1: if q1 < prof1.length { prof1.nongap_freq[q1] } else { 1.0 },
+                    tail2: if q2 < prof2.length { prof2.nongap_freq[q2] } else { 1.0 },
+                }
+                profile_align_with_boundary(
+                    s1, s2, scoring.sub_f64.view_of(), scoring.sub_f64_32,
+                    if scoring.is_dna { scoring.nalphabets } else { scoring.nscored },
+                    scoring.gap_open_f64, scoring.gap_extend_f64,
+                    hgp, tgp, bnd, threads, mut scratch, mut stats,
+                )
+            }
+            let _ = before_cells
+            tmp.push((sc, move ops, 0u64))
+        }
+        tmp
+    }
+
+    let total_score: f64 = 0.0
+    let all_ops = Vec.with_capacity<u8>(prof1.length + prof2.length)
+    for r in seg_results {
+        total_score += r.0
+        stats.dp_cells += r.2
+        all_ops.append_copy(r.1)
+    }
+    (total_score, all_ops)
+}

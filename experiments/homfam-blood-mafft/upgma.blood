@@ -1,0 +1,1958 @@
+namespace mafft
+
+// Exact MAFFT v7.526 UPGMA guide tree (`fixed_musclesupg_double_realloc_nobk_halfmtx`)
+// v7e: Pure-stdlib event-driven Semaphore wake protocol + single-contiguous HalfMatrix +
+// L1-resident bit-packed alive bitmap + 8/16-wide DRAM-MLP pipelining + exact tie pre-guards.
+// - Two-sweep sequential area-balanced init (`run_init_band` + `run_init_rows`) with private
+//   L2-resident band buffers and single-branch `t < cthv` inner loops.
+// - Single contiguous `Atomic<u64>` upper-triangle matrix (2 MB THP huge pages, zero slab indirection).
+// - Bit-packed `alive_bits` (`1 bit/node`, fits in L1 cache even at 93k seqs) + separate read-only
+//   `off_of` + 8-wide (`i < im`, 16 DRAM reads) / 16-wide (`im < i < jm`, 16 DRAM reads) batching.
+// - Pure-stdlib epoch-tagged Dekker `Semaphore` wake protocol (`coord_wait`/`coord_sem` and
+//   `work_waiters`/`work_sem`): zero syscalls and zero atomic writes on the fast spin path,
+//   instant ~3 us futex wake on preemption/oversubscription without timer-slack sleeps.
+
+priv struct GuideTree {
+    nseq: u64
+    left_node: Vec<u32>
+    right_node: Vec<u32>
+    left_len: Vec<f64>
+    right_len: Vec<f64>
+    tour: Vec<u32>
+    tour_pos: Vec<u32>
+    tour_lo: Vec<u32>
+    tour_hi: Vec<u32>
+    parent_step: Vec<u32>
+    parent_side: Vec<u8>
+}
+
+priv const PAR_MIN_ALIVE: u64 = 1024
+priv const CHUNK_MIN: u64 = 256
+priv const RESCAN_BATCH: u64 = 64
+priv const COORD_SPIN_LIMIT: u64 = 20_000
+priv const WORKER_SPIN_LIMIT: u64 = 40_000
+priv const NODE_NONE: u32 = 0xffffffffu32
+
+priv const KIND_IDLE: u64 = 0
+priv const KIND_UPDATE: u64 = 1
+priv const KIND_RESCAN: u64 = 2
+priv const KIND_QUIT: u64 = 3
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_work(epoch: u64, kind: u64, nch: u64, idx: u64) -> u64 {
+    ((epoch & 0x0fffffffu64) << 36u64)
+        | ((kind & 0xfu64) << 32u64)
+        | ((nch & 0xffffu64) << 16u64)
+        | (idx & 0xffffu64)
+}
+
+@inline(always)
+priv fn work_epoch(w: u64) -> u64 { (w >> 36u64) & 0x0fffffffu64 }
+
+@inline(always)
+priv fn work_kind(w: u64) -> u64 { (w >> 32u64) & 0xfu64 }
+
+@inline(always)
+priv fn work_nch(w: u64) -> u64 { (w >> 16u64) & 0xffffu64 }
+
+@inline(always)
+priv fn work_idx(w: u64) -> u64 { w & 0xffffu64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn is_alive(alive_bits: [std.sync.Atomic<u64>], i: u64) -> bool {
+    ((alive_bits[i >> 6u64].load(.Relaxed) >> (i & 63u64)) & 1u64) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_alive(alive_bits: [std.sync.Atomic<u64>], i: u64) {
+    let w = i >> 6u64
+    let mask = 1u64 << (i & 63u64)
+    let old = alive_bits[w].load(.Relaxed)
+    alive_bits[w].store(old & (mask ^ std.u64.MAX), .Relaxed)
+}
+
+@inline(always)
+priv fn try_dec_nonzero(a: std.sync.Atomic<u64>) -> bool {
+    let cur = a.load(.Acquire)
+    while cur > 0 {
+        let (prev, won) = a.compare_exchange(cur, cur - 1, .AcqRel, .Acquire)
+        if won { return true }
+        cur = prev
+    }
+    false
+}
+
+// Exact MAFFT mltaln9.c cluster_mix_double with SUEFF = 0.1 (non-contracting binary64).
+@inline(always)
+priv fn cluster_mix_double(d1: f64, d2: f64) -> f64 {
+    let smaller = if d2 < d1 { d2 } else { d1 }
+    let p = (d1 + d2) * 0.05
+    let q = smaller * 0.9
+    q + p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn flat_hm_get(
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    i: u64,
+    j: u64,
+) -> f64 {
+    if i == j { return 0.0 }
+    let lo = if i < j { i } else { j }
+    let hi = if i < j { j } else { i }
+    std.f64.from_bits(data[off_of[lo] + (hi - lo - 1)].load(.Relaxed))
+}
+
+@overflow(wrap)
+priv fn find_act_pos(act: [std.sync.Atomic<u32>], nact: u64, target: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = nact
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if act[mid].load(.Relaxed) < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn set_shortlist_atomic(
+    lst: [std.sync.Atomic<u32>],
+    lcnt: [std.sync.Atomic<u32>],
+    thv: [std.sync.Atomic<u64>],
+    thr: [std.sync.Atomic<u32>],
+    i: u64,
+    tk: TopK,
+) {
+    let base = i * CAND_WIDTH
+    let cnt = tk.len
+    if cnt <= CAND_WIDTH {
+        for k in 0u64..cnt {
+            lst[base + k].store(tk.r[k], .Relaxed)
+        }
+        lcnt[i].store(cnt.to_u32(), .Relaxed)
+        thv[i].store(std.f64.MAX.to_bits(), .Relaxed)
+        thr[i].store(RANK_NONE, .Relaxed)
+        return
+    }
+    let w = tk.worst
+    thv[i].store(tk.v[w].to_bits(), .Relaxed)
+    thr[i].store(tk.r[w], .Relaxed)
+    let dst: u64 = 0
+    for k in 0u64..CAND_KP1 {
+        if k != w {
+            lst[base + dst].store(tk.r[k], .Relaxed)
+            dst += 1
+        }
+    }
+    lcnt[i].store(CAND_WIDTH.to_u32(), .Relaxed)
+}
+
+@cold
+@overflow(wrap)
+priv fn list_add_atomic(
+    lst: [std.sync.Atomic<u32>],
+    lcnt: [std.sync.Atomic<u32>],
+    thv: [std.sync.Atomic<u64>],
+    thr: [std.sync.Atomic<u32>],
+    alive_bits: [std.sync.Atomic<u64>],
+    n: u64,
+    i: u64,
+    im: u64,
+    jm: u64,
+    new_dist: f64,
+) {
+    let cnt = lcnt[i].load(.Relaxed).to_u64()
+    if cnt > CAND_WIDTH { return }
+    let tv = std.f64.from_bits(thv[i].load(.Relaxed))
+    let tr = thr[i].load(.Relaxed)
+    let r = rank_of(i, im, n)
+    if !rank_less(new_dist, r, tv, tr) { return }
+    let base = i * CAND_WIDTH
+    for k in 0u64..cnt {
+        if lst[base + k].load(.Relaxed) == r { return }
+    }
+    if cnt < CAND_WIDTH {
+        lst[base + cnt].store(r, .Relaxed)
+        lcnt[i].store((cnt + 1).to_u32(), .Relaxed)
+        return
+    }
+    let m: u64 = 0
+    for k in 0u64..CAND_WIDTH {
+        let rk = lst[base + k].load(.Relaxed)
+        let x = node_of_rank(rk, n)
+        if x != jm && is_alive(alive_bits, x) {
+            if m != k { lst[base + m].store(rk, .Relaxed) }
+            m += 1
+        }
+    }
+    if m < CAND_WIDTH {
+        lst[base + m].store(r, .Relaxed)
+        lcnt[i].store((m + 1).to_u32(), .Relaxed)
+    } else {
+        thv[i].store(new_dist.to_bits(), .Relaxed)
+        thr[i].store(r, .Relaxed)
+    }
+}
+
+@overflow(wrap)
+priv fn list_scan_atomic(
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    alive_bits: [std.sync.Atomic<u64>],
+    lst: [std.sync.Atomic<u32>],
+    lcnt: [std.sync.Atomic<u32>],
+    thv: [std.sync.Atomic<u64>],
+    thr: [std.sync.Atomic<u32>],
+    n: u64,
+    pos: u64,
+) -> (bool, f64, u64) {
+    let cnt = lcnt[pos].load(.Relaxed).to_u64()
+    if cnt == 0 || cnt > CAND_WIDTH { return (false, 0.0, 0) }
+    let base = pos * CAND_WIDTH
+    let best_d: f64 = std.f64.MAX
+    let best_r: u32 = RANK_NONE
+    for k in 0u64..cnt {
+        let r = lst[base + k].load(.Relaxed)
+        let j = node_of_rank(r, n)
+        if is_alive(alive_bits, j) {
+            let d = flat_hm_get(data, off_of, pos, j)
+            if rank_less(d, r, best_d, best_r) {
+                best_d = d
+                best_r = r
+            }
+        }
+    }
+    let tv = std.f64.from_bits(thv[pos].load(.Relaxed))
+    let tr = thr[pos].load(.Relaxed)
+    if best_r == RANK_NONE || !rank_less(best_d, best_r, tv, tr) {
+        return (false, 0.0, 0)
+    }
+    (true, best_d, node_of_rank(best_r, n))
+}
+
+@overflow(wrap)
+priv fn merge_atomic_topk(
+    tk_v: [std.sync.Atomic<u64>],
+    tk_r: [std.sync.Atomic<u32>],
+    tkn: [std.sync.Atomic<u32>],
+    slot_base: u64,
+    nch: u64,
+) -> TopK {
+    let out = topk_new()
+    let bound: f64 = std.f64.MAX
+    let bound_r: u32 = RANK_NONE
+    let max_f64 = std.f64.MAX
+    for c in 0u64..nch {
+        let slot = slot_base + c
+        let cnt = tkn[slot].load(.Relaxed).to_u64()
+        let base = slot * CAND_KP1
+        for k in 0u64..cnt {
+            let v = std.f64.from_bits(tk_v[base + k].load(.Relaxed))
+            if v < bound || (v == bound && v < max_f64 && tk_r[base + k].load(.Relaxed) < bound_r) {
+                let r = tk_r[base + k].load(.Relaxed)
+                topk_insert(mut out, v, r)
+                bound = topk_bound(out)
+                bound_r = topk_bound_rank(out)
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn store_atomic_topk(
+    tk_v: [std.sync.Atomic<u64>],
+    tk_r: [std.sync.Atomic<u32>],
+    tkn: [std.sync.Atomic<u32>],
+    slot: u64,
+    tk: TopK,
+) {
+    let base = slot * CAND_KP1
+    for k in 0u64..tk.len {
+        tk_v[base + k].store(tk.v[k].to_bits(), .Relaxed)
+        tk_r[base + k].store(tk.r[k], .Relaxed)
+    }
+    tkn[slot].store(tk.len.to_u32(), .Relaxed)
+}
+
+@cold
+@overflow(wrap)
+priv fn band_update_col(
+    col_off: u64,
+    t: f64,
+    r_i: u32,
+    i_u32: u32,
+    mut colv: Vec<f64>,
+    mut colj: Vec<u32>,
+    mut ctn: Vec<u8>,
+    mut ctw: Vec<u8>,
+    mut ctop_v: Vec<f64>,
+    mut ctop_r: Vec<u32>,
+) -> f64 {
+    if t < colv[col_off] {
+        colv[col_off] = t
+        colj[col_off] = i_u32
+    }
+    let base = col_off * CAND_KP1
+    let np = ctn[col_off].to_u64()
+    if np < CAND_KP1 {
+        ctop_v[base + np] = t
+        ctop_r[base + np] = r_i
+        let nn = np + 1
+        ctn[col_off] = nn.to_u8()
+        if nn == CAND_KP1 {
+            let w: u64 = 0
+            for k in 1u64..CAND_KP1 {
+                if rank_less(ctop_v[base + w], ctop_r[base + w], ctop_v[base + k], ctop_r[base + k]) {
+                    w = k
+                }
+            }
+            ctw[col_off] = w.to_u8()
+            return ctop_v[base + w]
+        }
+        return std.f64.MAX
+    }
+    let w = ctw[col_off].to_u64()
+    if rank_less(t, r_i, ctop_v[base + w], ctop_r[base + w]) {
+        ctop_v[base + w] = t
+        ctop_r[base + w] = r_i
+        let nw: u64 = 0
+        for k in 1u64..CAND_KP1 {
+            if rank_less(ctop_v[base + nw], ctop_r[base + nw], ctop_v[base + k], ctop_r[base + k]) {
+                nw = k
+            }
+        }
+        ctw[col_off] = nw.to_u8()
+        return ctop_v[base + nw]
+    }
+    ctop_v[base + w]
+}
+
+@overflow(wrap)
+priv fn run_init_band(
+    lo: u64,
+    hi: u64,
+    n: u64,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    out_colv: [std.sync.Atomic<u64>],
+    out_colj: [std.sync.Atomic<u32>],
+    out_ctn: [std.sync.Atomic<u32>],
+    out_ctop_v: [std.sync.Atomic<u64>],
+    out_ctop_r: [std.sync.Atomic<u32>],
+) {
+    if lo >= hi { return }
+    let len = hi - lo
+    let max_f64 = std.f64.MAX
+    let colv = Vec.filled<f64>(len, max_f64)
+    let colj = Vec.filled<u32>(len, 0u32)
+    let cthv = Vec.filled<f64>(len, max_f64)
+    let ctn = Vec.filled<u8>(len, 0u8)
+    let ctw = Vec.filled<u8>(len, 0u8)
+    let ctop_v = Vec.filled<f64>(len * CAND_KP1, max_f64)
+    let ctop_r = Vec.filled<u32>(len * CAND_KP1, RANK_NONE)
+
+    let i_end = if hi > 0 { hi - 1 } else { 0 }
+    for i in 0u64..i_end {
+        let j0 = if lo > i + 1 { lo } else { i + 1 }
+        let sub_len = hi - j0
+        let off_base = j0 - lo
+        let row_base = off_of[i] + (j0 - i - 1)
+        let row_sl = data[row_base..(row_base + sub_len)]
+        let cthv_sl = cthv.items.slice_mut(off_base, off_base + sub_len)
+        let r_i = (i + n).to_u32()
+        let i_u32 = i.to_u32()
+
+        let k: u64 = 0
+        while k + 4 <= sub_len {
+            let t0 = std.f64.from_bits(row_sl[k].load(.Relaxed))
+            let t1 = std.f64.from_bits(row_sl[k + 1].load(.Relaxed))
+            let t2 = std.f64.from_bits(row_sl[k + 2].load(.Relaxed))
+            let t3 = std.f64.from_bits(row_sl[k + 3].load(.Relaxed))
+            if t0 < cthv_sl[k] {
+                cthv_sl[k] = band_update_col(off_base + k, t0, r_i, i_u32, mut colv, mut colj, mut ctn, mut ctw, mut ctop_v, mut ctop_r)
+            }
+            if t1 < cthv_sl[k + 1] {
+                cthv_sl[k + 1] = band_update_col(off_base + k + 1, t1, r_i, i_u32, mut colv, mut colj, mut ctn, mut ctw, mut ctop_v, mut ctop_r)
+            }
+            if t2 < cthv_sl[k + 2] {
+                cthv_sl[k + 2] = band_update_col(off_base + k + 2, t2, r_i, i_u32, mut colv, mut colj, mut ctn, mut ctw, mut ctop_v, mut ctop_r)
+            }
+            if t3 < cthv_sl[k + 3] {
+                cthv_sl[k + 3] = band_update_col(off_base + k + 3, t3, r_i, i_u32, mut colv, mut colj, mut ctn, mut ctw, mut ctop_v, mut ctop_r)
+            }
+            k += 4
+        }
+        while k < sub_len {
+            let t = std.f64.from_bits(row_sl[k].load(.Relaxed))
+            if t < cthv_sl[k] {
+                cthv_sl[k] = band_update_col(off_base + k, t, r_i, i_u32, mut colv, mut colj, mut ctn, mut ctw, mut ctop_v, mut ctop_r)
+            }
+            k += 1
+        }
+    }
+
+    for off in 0u64..len {
+        let j = lo + off
+        out_colv[j].store(colv[off].to_bits(), .Relaxed)
+        out_colj[j].store(colj[off], .Relaxed)
+        let cnt = ctn[off].to_u64()
+        out_ctn[j].store(cnt.to_u32(), .Relaxed)
+        let sbase = off * CAND_KP1
+        let dbase = j * CAND_KP1
+        for k in 0u64..cnt {
+            out_ctop_v[dbase + k].store(ctop_v[sbase + k].to_bits(), .Relaxed)
+            out_ctop_r[dbase + k].store(ctop_r[sbase + k], .Relaxed)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn run_init_rows(
+    r_lo: u64,
+    r_hi: u64,
+    n: u64,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    in_colv: [std.sync.Atomic<u64>],
+    in_colj: [std.sync.Atomic<u32>],
+    in_ctn: [std.sync.Atomic<u32>],
+    in_ctop_v: [std.sync.Atomic<u64>],
+    in_ctop_r: [std.sync.Atomic<u32>],
+    mindis: [std.sync.Atomic<u64>],
+    nearest: [std.sync.Atomic<u32>],
+    lst: [std.sync.Atomic<u32>],
+    lcnt: [std.sync.Atomic<u32>],
+    thv: [std.sync.Atomic<u64>],
+    thr: [std.sync.Atomic<u32>],
+) {
+    let max_f64 = std.f64.MAX
+    for i in r_lo..r_hi {
+        let row_len = n - i - 1
+        let m: f64 = max_f64
+        let mj: u32 = 0u32
+        let tk = topk_new()
+        let tk_bound: f64 = max_f64
+
+        if row_len > 0 {
+            let row_base = off_of[i]
+            let row_sl = data[row_base..(row_base + row_len)]
+            let k: u64 = 0
+            while k + 4 <= row_len {
+                let t0 = std.f64.from_bits(row_sl[k].load(.Relaxed))
+                let t1 = std.f64.from_bits(row_sl[k + 1].load(.Relaxed))
+                let t2 = std.f64.from_bits(row_sl[k + 2].load(.Relaxed))
+                let t3 = std.f64.from_bits(row_sl[k + 3].load(.Relaxed))
+                if t0 < tk_bound {
+                    let j = (i + 1 + k).to_u32()
+                    if t0 < m { m = t0; mj = j }
+                    topk_insert(mut tk, t0, j)
+                    tk_bound = topk_bound(tk)
+                }
+                if t1 < tk_bound {
+                    let j = (i + 2 + k).to_u32()
+                    if t1 < m { m = t1; mj = j }
+                    topk_insert(mut tk, t1, j)
+                    tk_bound = topk_bound(tk)
+                }
+                if t2 < tk_bound {
+                    let j = (i + 3 + k).to_u32()
+                    if t2 < m { m = t2; mj = j }
+                    topk_insert(mut tk, t2, j)
+                    tk_bound = topk_bound(tk)
+                }
+                if t3 < tk_bound {
+                    let j = (i + 4 + k).to_u32()
+                    if t3 < m { m = t3; mj = j }
+                    topk_insert(mut tk, t3, j)
+                    tk_bound = topk_bound(tk)
+                }
+                k += 4
+            }
+            while k < row_len {
+                let t = std.f64.from_bits(row_sl[k].load(.Relaxed))
+                if t < tk_bound {
+                    let j = (i + 1 + k).to_u32()
+                    if t < m { m = t; mj = j }
+                    topk_insert(mut tk, t, j)
+                    tk_bound = topk_bound(tk)
+                }
+                k += 1
+            }
+        }
+
+        let cv = std.f64.from_bits(in_colv[i].load(.Relaxed))
+        if cv < m {
+            m = cv
+            mj = in_colj[i].load(.Relaxed)
+        }
+        mindis[i].store(m.to_bits(), .Relaxed)
+        nearest[i].store(mj, .Relaxed)
+
+        let cnt = in_ctn[i].load(.Relaxed).to_u64()
+        let cbase = i * CAND_KP1
+        for k in 0u64..cnt {
+            let v = std.f64.from_bits(in_ctop_v[cbase + k].load(.Relaxed))
+            let r = in_ctop_r[cbase + k].load(.Relaxed)
+            topk_insert(mut tk, v, r)
+        }
+        set_shortlist_atomic(lst, lcnt, thv, thr, i, tk)
+    }
+}
+
+priv struct UpgmaShared {
+    n: u64
+    nth: u64
+    maxchunks: u64
+    pad0: [u64; 13]
+    next: std.sync.Atomic<u64>
+    pad1: [u64; 15]
+    done: std.sync.Atomic<u64>
+    pad2: [u64; 15]
+    npart: std.sync.Atomic<u64>
+    pad3: [u64; 15]
+    coord_wait: std.sync.Atomic<u64>
+    pad4: [u64; 15]
+    work_waiters: std.sync.Atomic<u64>
+    pad5: [u64; 15]
+    coord_sem: std.sync.Semaphore
+    work_sem: std.sync.Semaphore
+    cmd_im: std.sync.Atomic<u64>
+    cmd_jm: std.sync.Atomic<u64>
+    cmd_last: std.sync.Atomic<u64>
+    cmd_nact: std.sync.Atomic<u64>
+    cmd_chunksize: std.sync.Atomic<u64>
+    cmd_nchunks: std.sync.Atomic<u64>
+    cmd_batch_lo: std.sync.Atomic<u64>
+    cmd_batch_len: std.sync.Atomic<u64>
+    pad6: [u64; 8]
+    act: Vec<std.sync.Atomic<u32>>
+    alive_bits: Vec<std.sync.Atomic<u64>>
+    mindis: Vec<std.sync.Atomic<u64>>
+    nearest: Vec<std.sync.Atomic<u32>>
+    lst: Vec<std.sync.Atomic<u32>>
+    lcnt: Vec<std.sync.Atomic<u32>>
+    thv: Vec<std.sync.Atomic<u64>>
+    thr: Vec<std.sync.Atomic<u32>>
+    cand: Vec<std.sync.Atomic<u32>>
+    ccnt: Vec<std.sync.Atomic<u32>>
+    cv: Vec<std.sync.Atomic<u64>>
+    cj: Vec<std.sync.Atomic<u32>>
+    mv: Vec<std.sync.Atomic<u64>>
+    mi: Vec<std.sync.Atomic<u32>>
+    tk_v: Vec<std.sync.Atomic<u64>>
+    tk_r: Vec<std.sync.Atomic<u32>>
+    tkn: Vec<std.sync.Atomic<u32>>
+    full: Vec<std.sync.Atomic<u32>>
+    fullpos: Vec<std.sync.Atomic<u32>>
+    p1v: Vec<std.sync.Atomic<u64>>
+    p1j: Vec<std.sync.Atomic<u32>>
+    p2v: Vec<std.sync.Atomic<u64>>
+    p2j: Vec<std.sync.Atomic<u32>>
+    ftk_v: Vec<std.sync.Atomic<u64>>
+    ftk_r: Vec<std.sync.Atomic<u32>>
+    ftkn: Vec<std.sync.Atomic<u32>>
+}
+
+@inline(always)
+priv fn publish_next_and_wake(sh: UpgmaShared, word: u64) {
+    sh.next.store(word, .SeqCst)
+    if sh.work_waiters.load(.SeqCst) != 0u64 {
+        let nw = sh.work_waiters.swap(0u64, .AcqRel)
+        if nw > 0 {
+            sh.work_sem.release(nw)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn run_update_chunk(
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    c: u64,
+) {
+    let n = sh.n
+    let nact = sh.cmd_nact.load(.Relaxed)
+    let csz = sh.cmd_chunksize.load(.Relaxed)
+    let a = c * csz
+    if a >= nact {
+        sh.ccnt[c].store(0u32, .Relaxed)
+        sh.cv[c].store(999.9f64.to_bits(), .Relaxed)
+        sh.cj[c].store(0u32, .Relaxed)
+        sh.mv[c].store(std.f64.MAX.to_bits(), .Relaxed)
+        sh.mi[c].store(NODE_NONE, .Relaxed)
+        sh.tkn[c].store(0u32, .Relaxed)
+        return
+    }
+    let b = if a + csz < nact { a + csz } else { nact }
+    let im = sh.cmd_im.load(.Relaxed)
+    let jm = sh.cmd_jm.load(.Relaxed)
+    let last = sh.cmd_last.load(.Relaxed)
+    let im_u32 = im.to_u32()
+    let jm_u32 = jm.to_u32()
+    let max_f64 = std.f64.MAX
+
+    let act = sh.act.view_of()
+    let alive_bits = sh.alive_bits.view_of()
+    let mindis = sh.mindis.view_of()
+    let nearest = sh.nearest.view_of()
+    let lst = sh.lst.view_of()
+    let lcnt = sh.lcnt.view_of()
+    let thv = sh.thv.view_of()
+    let thr = sh.thr.view_of()
+    let cand = sh.cand.view_of()
+
+    let base_im = off_of[im]
+    let base_jm = off_of[jm]
+
+    let ncand: u64 = 0
+    let lv: f64 = 999.9
+    let lj: u32 = 0u32
+    let mv: f64 = max_f64
+    let mi: u32 = NODE_NONE
+    let tk = topk_new()
+    let tk_bound: f64 = max_f64
+    let tk_bound_r: u32 = RANK_NONE
+
+    let first_i = act[a].load(.Relaxed).to_u64()
+    let last_i = act[b - 1].load(.Relaxed).to_u64()
+
+    if last_i < im {
+        let b_id: [u64; 8] = [0u64; 8]
+        let b_x: [u64; 8] = [0u64; 8]
+        let b_y: [u64; 8] = [0u64; 8]
+        let b_d1: [f64; 8] = [0.0; 8]
+        let b_d2: [f64; 8] = [0.0; 8]
+        let q = a
+        while q < b {
+            let cnt: u64 = 0
+            while cnt < 8 && q < b {
+                let i = act[q].load(.Relaxed).to_u64()
+                q += 1
+                if is_alive(alive_bits, i) {
+                    let base_i = off_of[i]
+                    b_id[cnt] = i
+                    b_x[cnt] = base_i + (im - i - 1)
+                    b_y[cnt] = base_i + (jm - i - 1)
+                    cnt += 1
+                }
+            }
+            if cnt == 0 { break }
+            if cnt == 8 {
+                b_d1[0] = std.f64.from_bits(data[b_x[0]].load(.Relaxed))
+                b_d2[0] = std.f64.from_bits(data[b_y[0]].load(.Relaxed))
+                b_d1[1] = std.f64.from_bits(data[b_x[1]].load(.Relaxed))
+                b_d2[1] = std.f64.from_bits(data[b_y[1]].load(.Relaxed))
+                b_d1[2] = std.f64.from_bits(data[b_x[2]].load(.Relaxed))
+                b_d2[2] = std.f64.from_bits(data[b_y[2]].load(.Relaxed))
+                b_d1[3] = std.f64.from_bits(data[b_x[3]].load(.Relaxed))
+                b_d2[3] = std.f64.from_bits(data[b_y[3]].load(.Relaxed))
+                b_d1[4] = std.f64.from_bits(data[b_x[4]].load(.Relaxed))
+                b_d2[4] = std.f64.from_bits(data[b_y[4]].load(.Relaxed))
+                b_d1[5] = std.f64.from_bits(data[b_x[5]].load(.Relaxed))
+                b_d2[5] = std.f64.from_bits(data[b_y[5]].load(.Relaxed))
+                b_d1[6] = std.f64.from_bits(data[b_x[6]].load(.Relaxed))
+                b_d2[6] = std.f64.from_bits(data[b_y[6]].load(.Relaxed))
+                b_d1[7] = std.f64.from_bits(data[b_x[7]].load(.Relaxed))
+                b_d2[7] = std.f64.from_bits(data[b_y[7]].load(.Relaxed))
+            } else {
+                for u in 0u64..cnt {
+                    b_d1[u] = std.f64.from_bits(data[b_x[u]].load(.Relaxed))
+                    b_d2[u] = std.f64.from_bits(data[b_y[u]].load(.Relaxed))
+                }
+            }
+            for u in 0u64..cnt {
+                let i = b_id[u]
+                let new_dist = cluster_mix_double(b_d1[u], b_d2[u])
+                data[b_x[u]].store(new_dist.to_bits(), .Relaxed)
+
+                let md_i = std.f64.from_bits(mindis[i].load(.Relaxed))
+                let nr_i = nearest[i].load(.Relaxed)
+                if new_dist < md_i {
+                    md_i = new_dist
+                    nr_i = im_u32
+                    mindis[i].store(md_i.to_bits(), .Relaxed)
+                    nearest[i].store(nr_i, .Relaxed)
+                }
+                if new_dist < lv {
+                    lv = new_dist
+                    lj = i.to_u32()
+                }
+                if nr_i == jm_u32 {
+                    nr_i = im_u32
+                    nearest[i].store(nr_i, .Relaxed)
+                }
+                if nr_i == im_u32 && new_dist > md_i {
+                    cand[a + ncand].store(i.to_u32(), .Relaxed)
+                    ncand += 1
+                } else if i != last && md_i < mv {
+                    mv = md_i
+                    mi = i.to_u32()
+                }
+                let tv = std.f64.from_bits(thv[i].load(.Relaxed))
+                if new_dist < tv || (new_dist == tv && new_dist < max_f64 && im_u32 < thr[i].load(.Relaxed)) {
+                    list_add_atomic(lst, lcnt, thv, thr, alive_bits, n, i, im, jm, new_dist)
+                }
+                let r_im = (i + n).to_u32()
+                if new_dist < tk_bound || (new_dist == tk_bound && new_dist < max_f64 && r_im < tk_bound_r) {
+                    topk_insert(mut tk, new_dist, r_im)
+                    tk_bound = topk_bound(tk)
+                    tk_bound_r = topk_bound_rank(tk)
+                }
+            }
+        }
+    } else if first_i > jm {
+        let im_rank_hi = (im + n).to_u32()
+        for q in a..b {
+            let i = act[q].load(.Relaxed).to_u64()
+            if !is_alive(alive_bits, i) { continue }
+            let x = base_im + (i - im - 1)
+            let y = base_jm + (i - jm - 1)
+            let new_dist = cluster_mix_double(
+                std.f64.from_bits(data[x].load(.Relaxed)),
+                std.f64.from_bits(data[y].load(.Relaxed)),
+            )
+            data[x].store(new_dist.to_bits(), .Relaxed)
+
+            let md_i = std.f64.from_bits(mindis[i].load(.Relaxed))
+            let nr_i = nearest[i].load(.Relaxed)
+            if new_dist < md_i {
+                md_i = new_dist
+                nr_i = im_u32
+                mindis[i].store(md_i.to_bits(), .Relaxed)
+                nearest[i].store(nr_i, .Relaxed)
+            }
+            if new_dist < lv {
+                lv = new_dist
+                lj = i.to_u32()
+            }
+            if nr_i == jm_u32 {
+                nr_i = im_u32
+                nearest[i].store(nr_i, .Relaxed)
+            }
+            if nr_i == im_u32 && new_dist > md_i {
+                cand[a + ncand].store(i.to_u32(), .Relaxed)
+                ncand += 1
+            } else if i != last && md_i < mv {
+                mv = md_i
+                mi = i.to_u32()
+            }
+            let tv = std.f64.from_bits(thv[i].load(.Relaxed))
+            if new_dist < tv || (new_dist == tv && new_dist < max_f64 && im_rank_hi < thr[i].load(.Relaxed)) {
+                list_add_atomic(lst, lcnt, thv, thr, alive_bits, n, i, im, jm, new_dist)
+            }
+            let r_im = i.to_u32()
+            if new_dist < tk_bound || (new_dist == tk_bound && new_dist < max_f64 && r_im < tk_bound_r) {
+                topk_insert(mut tk, new_dist, r_im)
+                tk_bound = topk_bound(tk)
+                tk_bound_r = topk_bound_rank(tk)
+            }
+        }
+    } else if first_i > im && last_i < jm {
+        let im_rank_hi = (im + n).to_u32()
+        let b_id: [u64; 16] = [0u64; 16]
+        let b_x: [u64; 16] = [0u64; 16]
+        let b_y: [u64; 16] = [0u64; 16]
+        let b_d1: [f64; 16] = [0.0; 16]
+        let b_d2: [f64; 16] = [0.0; 16]
+        let q = a
+        while q < b {
+            let cnt: u64 = 0
+            while cnt < 16 && q < b {
+                let i = act[q].load(.Relaxed).to_u64()
+                q += 1
+                if is_alive(alive_bits, i) {
+                    b_id[cnt] = i
+                    b_x[cnt] = base_im + (i - im - 1)
+                    b_y[cnt] = off_of[i] + (jm - i - 1)
+                    cnt += 1
+                }
+            }
+            if cnt == 0 { break }
+            if cnt == 16 {
+                b_d2[0] = std.f64.from_bits(data[b_y[0]].load(.Relaxed))
+                b_d2[1] = std.f64.from_bits(data[b_y[1]].load(.Relaxed))
+                b_d2[2] = std.f64.from_bits(data[b_y[2]].load(.Relaxed))
+                b_d2[3] = std.f64.from_bits(data[b_y[3]].load(.Relaxed))
+                b_d2[4] = std.f64.from_bits(data[b_y[4]].load(.Relaxed))
+                b_d2[5] = std.f64.from_bits(data[b_y[5]].load(.Relaxed))
+                b_d2[6] = std.f64.from_bits(data[b_y[6]].load(.Relaxed))
+                b_d2[7] = std.f64.from_bits(data[b_y[7]].load(.Relaxed))
+                b_d2[8] = std.f64.from_bits(data[b_y[8]].load(.Relaxed))
+                b_d2[9] = std.f64.from_bits(data[b_y[9]].load(.Relaxed))
+                b_d2[10] = std.f64.from_bits(data[b_y[10]].load(.Relaxed))
+                b_d2[11] = std.f64.from_bits(data[b_y[11]].load(.Relaxed))
+                b_d2[12] = std.f64.from_bits(data[b_y[12]].load(.Relaxed))
+                b_d2[13] = std.f64.from_bits(data[b_y[13]].load(.Relaxed))
+                b_d2[14] = std.f64.from_bits(data[b_y[14]].load(.Relaxed))
+                b_d2[15] = std.f64.from_bits(data[b_y[15]].load(.Relaxed))
+                for u in 0u64..16 {
+                    b_d1[u] = std.f64.from_bits(data[b_x[u]].load(.Relaxed))
+                }
+            } else {
+                for u in 0u64..cnt {
+                    b_d1[u] = std.f64.from_bits(data[b_x[u]].load(.Relaxed))
+                    b_d2[u] = std.f64.from_bits(data[b_y[u]].load(.Relaxed))
+                }
+            }
+            for u in 0u64..cnt {
+                let i = b_id[u]
+                let new_dist = cluster_mix_double(b_d1[u], b_d2[u])
+                data[b_x[u]].store(new_dist.to_bits(), .Relaxed)
+
+                let md_i = std.f64.from_bits(mindis[i].load(.Relaxed))
+                let nr_i = nearest[i].load(.Relaxed)
+                if new_dist < md_i {
+                    md_i = new_dist
+                    nr_i = im_u32
+                    mindis[i].store(md_i.to_bits(), .Relaxed)
+                    nearest[i].store(nr_i, .Relaxed)
+                }
+                if new_dist < lv {
+                    lv = new_dist
+                    lj = i.to_u32()
+                }
+                if nr_i == jm_u32 {
+                    nr_i = im_u32
+                    nearest[i].store(nr_i, .Relaxed)
+                }
+                if nr_i == im_u32 && new_dist > md_i {
+                    cand[a + ncand].store(i.to_u32(), .Relaxed)
+                    ncand += 1
+                } else if i != last && md_i < mv {
+                    mv = md_i
+                    mi = i.to_u32()
+                }
+                let tv = std.f64.from_bits(thv[i].load(.Relaxed))
+                if new_dist < tv || (new_dist == tv && new_dist < max_f64 && im_rank_hi < thr[i].load(.Relaxed)) {
+                    list_add_atomic(lst, lcnt, thv, thr, alive_bits, n, i, im, jm, new_dist)
+                }
+                let r_im = i.to_u32()
+                if new_dist < tk_bound || (new_dist == tk_bound && new_dist < max_f64 && r_im < tk_bound_r) {
+                    topk_insert(mut tk, new_dist, r_im)
+                    tk_bound = topk_bound(tk)
+                    tk_bound_r = topk_bound_rank(tk)
+                }
+            }
+        }
+    } else {
+        for q in a..b {
+            let i = act[q].load(.Relaxed).to_u64()
+            if i == im || i == jm || !is_alive(alive_bits, i) { continue }
+            let new_dist: f64 = if i < im {
+                let base_i = off_of[i]
+                let x = base_i + (im - i - 1)
+                let y = base_i + (jm - i - 1)
+                let nd = cluster_mix_double(
+                    std.f64.from_bits(data[x].load(.Relaxed)),
+                    std.f64.from_bits(data[y].load(.Relaxed)),
+                )
+                data[x].store(nd.to_bits(), .Relaxed)
+                nd
+            } else {
+                let x = base_im + (i - im - 1)
+                let d_im = std.f64.from_bits(data[x].load(.Relaxed))
+                let d_jm = if i < jm {
+                    std.f64.from_bits(data[off_of[i] + (jm - i - 1)].load(.Relaxed))
+                } else {
+                    std.f64.from_bits(data[base_jm + (i - jm - 1)].load(.Relaxed))
+                }
+                let nd = cluster_mix_double(d_im, d_jm)
+                data[x].store(nd.to_bits(), .Relaxed)
+                nd
+            }
+
+            let md_i = std.f64.from_bits(mindis[i].load(.Relaxed))
+            let nr_i = nearest[i].load(.Relaxed)
+            if new_dist < md_i {
+                md_i = new_dist
+                nr_i = im_u32
+                mindis[i].store(md_i.to_bits(), .Relaxed)
+                nearest[i].store(nr_i, .Relaxed)
+            }
+            if new_dist < lv {
+                lv = new_dist
+                lj = i.to_u32()
+            }
+            if nr_i == jm_u32 {
+                nr_i = im_u32
+                nearest[i].store(nr_i, .Relaxed)
+            }
+            if nr_i == im_u32 && new_dist > md_i {
+                cand[a + ncand].store(i.to_u32(), .Relaxed)
+                ncand += 1
+            } else if i != last && md_i < mv {
+                mv = md_i
+                mi = i.to_u32()
+            }
+            let tv = std.f64.from_bits(thv[i].load(.Relaxed))
+            if new_dist < tv || (new_dist == tv && new_dist < max_f64 && rank_of(i, im, n) < thr[i].load(.Relaxed)) {
+                list_add_atomic(lst, lcnt, thv, thr, alive_bits, n, i, im, jm, new_dist)
+            }
+            let r_im = rank_of(im, i, n)
+            if new_dist < tk_bound || (new_dist == tk_bound && new_dist < max_f64 && r_im < tk_bound_r) {
+                topk_insert(mut tk, new_dist, r_im)
+                tk_bound = topk_bound(tk)
+                tk_bound_r = topk_bound_rank(tk)
+            }
+        }
+    }
+
+    sh.ccnt[c].store(ncand.to_u32(), .Relaxed)
+    sh.cv[c].store(lv.to_bits(), .Relaxed)
+    sh.cj[c].store(lj, .Relaxed)
+    sh.mv[c].store(mv.to_bits(), .Relaxed)
+    sh.mi[c].store(mi, .Relaxed)
+    store_atomic_topk(sh.tk_v.view_of(), sh.tk_r.view_of(), sh.tkn.view_of(), c, tk)
+}
+
+@overflow(wrap)
+priv fn run_rescan_chunk(
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    c: u64,
+) {
+    let n = sh.n
+    let nact = sh.cmd_nact.load(.Relaxed)
+    let csz = sh.cmd_chunksize.load(.Relaxed)
+    let nch = sh.cmd_nchunks.load(.Relaxed)
+    let batch_lo = sh.cmd_batch_lo.load(.Relaxed)
+    let batch_len = sh.cmd_batch_len.load(.Relaxed)
+    let a = c * csz
+    let b = if a + csz < nact { a + csz } else { nact }
+    let max_f64 = std.f64.MAX
+
+    let act = sh.act.view_of()
+    let alive_bits = sh.alive_bits.view_of()
+    let full = sh.full.view_of()
+    let fullpos = sh.fullpos.view_of()
+    let p1v = sh.p1v.view_of()
+    let p1j = sh.p1j.view_of()
+    let p2v = sh.p2v.view_of()
+    let p2j = sh.p2j.view_of()
+    let ftk_v = sh.ftk_v.view_of()
+    let ftk_r = sh.ftk_r.view_of()
+    let ftkn = sh.ftkn.view_of()
+
+    let b_j: [u64; 16] = [0u64; 16]
+    let b_off: [u64; 16] = [0u64; 16]
+    let b_d: [f64; 16] = [0.0; 16]
+
+    for x in 0u64..batch_len {
+        let pos = full[batch_lo + x].load(.Relaxed).to_u64()
+        let p = fullpos[batch_lo + x].load(.Relaxed).to_u64()
+        let slot = x * nch + c
+        let tk = topk_new()
+        let tk_bound: f64 = max_f64
+
+        let m1: f64 = max_f64
+        let j1: u32 = 0u32
+        let fstart = if a > p + 1 { a } else { p + 1 }
+        if fstart < b {
+            let base_pos = off_of[pos]
+            for q in fstart..b {
+                let j = act[q].load(.Relaxed).to_u64()
+                if !is_alive(alive_bits, j) { continue }
+                let t = std.f64.from_bits(data[base_pos + (j - pos - 1)].load(.Relaxed))
+                if t < tk_bound {
+                    let ju = j.to_u32()
+                    if t < m1 { m1 = t; j1 = ju }
+                    topk_insert(mut tk, t, ju)
+                    tk_bound = topk_bound(tk)
+                }
+            }
+        }
+        p1v[slot].store(m1.to_bits(), .Relaxed)
+        p1j[slot].store(j1, .Relaxed)
+
+        let m2: f64 = max_f64
+        let j2: u32 = 0u32
+        let bend = if b < p { b } else { p }
+        let q = a
+        while q < bend {
+            let cnt: u64 = 0
+            while cnt < 16 && q < bend {
+                let j = act[q].load(.Relaxed).to_u64()
+                q += 1
+                if is_alive(alive_bits, j) {
+                    b_j[cnt] = j
+                    b_off[cnt] = off_of[j] + (pos - j - 1)
+                    cnt += 1
+                }
+            }
+            if cnt == 0 { break }
+            if cnt == 16 {
+                b_d[0] = std.f64.from_bits(data[b_off[0]].load(.Relaxed))
+                b_d[1] = std.f64.from_bits(data[b_off[1]].load(.Relaxed))
+                b_d[2] = std.f64.from_bits(data[b_off[2]].load(.Relaxed))
+                b_d[3] = std.f64.from_bits(data[b_off[3]].load(.Relaxed))
+                b_d[4] = std.f64.from_bits(data[b_off[4]].load(.Relaxed))
+                b_d[5] = std.f64.from_bits(data[b_off[5]].load(.Relaxed))
+                b_d[6] = std.f64.from_bits(data[b_off[6]].load(.Relaxed))
+                b_d[7] = std.f64.from_bits(data[b_off[7]].load(.Relaxed))
+                b_d[8] = std.f64.from_bits(data[b_off[8]].load(.Relaxed))
+                b_d[9] = std.f64.from_bits(data[b_off[9]].load(.Relaxed))
+                b_d[10] = std.f64.from_bits(data[b_off[10]].load(.Relaxed))
+                b_d[11] = std.f64.from_bits(data[b_off[11]].load(.Relaxed))
+                b_d[12] = std.f64.from_bits(data[b_off[12]].load(.Relaxed))
+                b_d[13] = std.f64.from_bits(data[b_off[13]].load(.Relaxed))
+                b_d[14] = std.f64.from_bits(data[b_off[14]].load(.Relaxed))
+                b_d[15] = std.f64.from_bits(data[b_off[15]].load(.Relaxed))
+            } else {
+                for u in 0u64..cnt {
+                    b_d[u] = std.f64.from_bits(data[b_off[u]].load(.Relaxed))
+                }
+            }
+            for u in 0u64..cnt {
+                let t = b_d[u]
+                if t < tk_bound {
+                    let j = b_j[u]
+                    let ju = j.to_u32()
+                    if t < m2 { m2 = t; j2 = ju }
+                    topk_insert(mut tk, t, (j + n).to_u32())
+                    tk_bound = topk_bound(tk)
+                }
+            }
+        }
+        p2v[slot].store(m2.to_bits(), .Relaxed)
+        p2j[slot].store(j2, .Relaxed)
+        store_atomic_topk(ftk_v, ftk_r, ftkn, slot, tk)
+    }
+}
+
+@overflow(wrap)
+priv fn claim_chunks(
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+) {
+    let ran: u64 = 0
+    let my_epoch: u64 = 0
+    let my_nch: u64 = 0
+    while true {
+        let w = sh.next.fetch_add(1u64, .AcqRel)
+        let kind = work_kind(w)
+        let c = work_idx(w)
+        let nch = work_nch(w)
+        if kind == KIND_QUIT || c >= nch { break }
+        my_epoch = work_epoch(w)
+        my_nch = nch
+        if kind == KIND_UPDATE {
+            run_update_chunk(sh, data, off_of, c)
+        } else if kind == KIND_RESCAN {
+            run_rescan_chunk(sh, data, off_of, c)
+        }
+        ran += 1
+    }
+    if ran > 0 {
+        let prev = sh.done.fetch_add(ran, .SeqCst)
+        if prev + ran >= my_nch {
+            let tag = my_epoch + 1
+            if sh.coord_wait.load(.SeqCst) == tag {
+                let (_, won) = sh.coord_wait.compare_exchange(tag, 0u64, .AcqRel, .Relaxed)
+                if won {
+                    sh.coord_sem.release(1u64)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn run_worker_loop(
+    wid: u64,
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+) -> u64 {
+    let spins: u64 = 0
+    let yields: u64 = 0
+    let last_w: u64 = 0
+    while true {
+        let w = sh.next.load(.Acquire)
+        if w != last_w {
+            last_w = w
+            if work_kind(w) == KIND_QUIT { break }
+            if wid >= sh.npart.load(.Acquire) { break }
+            if work_idx(w) < work_nch(w) {
+                claim_chunks(sh, data, off_of)
+                spins = 0
+                continue
+            }
+        }
+        let _ = std.u8.black_box(0u8)
+        spins += 1
+        if spins >= WORKER_SPIN_LIMIT {
+            let _ = sh.work_waiters.fetch_add(1u64, .SeqCst)
+            let w2 = sh.next.load(.SeqCst)
+            let np2 = sh.npart.load(.Acquire)
+            if w2 != last_w || wid >= np2 {
+                if !try_dec_nonzero(sh.work_waiters) {
+                    sh.work_sem.acquire(1u64)
+                }
+                spins = 0
+                continue
+            }
+            sh.work_sem.acquire(1u64)
+            yields += 1
+            spins = 0
+            if wid >= sh.npart.load(.Acquire) { break }
+        }
+    }
+    yields
+}
+
+@overflow(wrap)
+priv fn set_phase_chunks(sh: UpgmaShared, nact: u64, nalive: u64, par: bool, cur_npart: u64) -> (u64, u64, u64) {
+    if par && sh.nth > 1 {
+        let raw_p = std.u64.isqrt(nalive / 50u64)
+        let p_lo = if raw_p < 2 { 2 } else { raw_p }
+        let p = if p_lo > sh.nth { sh.nth } else { p_lo }
+        let next_p = if p < cur_npart {
+            sh.npart.store(p, .Release)
+            p
+        } else {
+            cur_npart
+        }
+        let by_min = (nact + CHUNK_MIN - 1) / CHUNK_MIN
+        let want_ch = 4 * next_p
+        let nch0 = if want_ch < by_min { want_ch } else { by_min }
+        let nch1 = if nch0 < 1 { 1 } else if nch0 > sh.maxchunks { sh.maxchunks } else { nch0 }
+        let csz = (nact + nch1 - 1) / nch1
+        let csz_safe = if csz < 1 { 1 } else { csz }
+        let nch = (nact + csz_safe - 1) / csz_safe
+        sh.cmd_nact.store(nact, .Relaxed)
+        sh.cmd_chunksize.store(csz_safe, .Relaxed)
+        sh.cmd_nchunks.store(nch, .Relaxed)
+        (nch, csz_safe, next_p)
+    } else {
+        let csz = if nact < 1 { 1 } else { nact }
+        sh.cmd_nact.store(nact, .Relaxed)
+        sh.cmd_chunksize.store(csz, .Relaxed)
+        sh.cmd_nchunks.store(1u64, .Relaxed)
+        (1u64, csz, cur_npart)
+    }
+}
+
+@overflow(wrap)
+priv fn dispatch_phase(
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    epoch: u64,
+    kind: u64,
+    nch: u64,
+    par: bool,
+    profile_stages: bool,
+) -> (u64, u64, u64) needs { std.sys.Clock } {
+    if par && sh.nth > 1 && nch > 1 {
+        let ne = epoch + 1
+        let tag = (ne & 0x0fffffffu64) + 1
+        sh.done.store(0u64, .Relaxed)
+        publish_next_and_wake(sh, pack_work(ne, kind, nch, 0u64))
+        claim_chunks(sh, data, off_of)
+        let tw0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        let spins: u64 = 0
+        let yields: u64 = 0
+        while sh.done.load(.Acquire) < nch {
+            let _ = std.u8.black_box(0u8)
+            spins += 1
+            if spins >= COORD_SPIN_LIMIT {
+                sh.coord_wait.store(tag, .SeqCst)
+                if sh.done.load(.SeqCst) >= nch {
+                    let (_, won) = sh.coord_wait.compare_exchange(tag, 0u64, .AcqRel, .Relaxed)
+                    if !won {
+                        sh.coord_sem.acquire(1u64)
+                    }
+                    break
+                }
+                sh.coord_sem.acquire(1u64)
+                yields += 1
+                break
+            }
+        }
+        let wns = if profile_stages { std.sys.Clock.now() - tw0 } else { 0u64 }
+        (ne, yields, wns)
+    } else {
+        for c in 0u64..nch {
+            if kind == KIND_UPDATE {
+                run_update_chunk(sh, data, off_of, c)
+            } else if kind == KIND_RESCAN {
+                run_rescan_chunk(sh, data, off_of, c)
+            }
+        }
+        (epoch, 0u64, 0u64)
+    }
+}
+
+priv struct UpgmaCoordOut {
+    is_coord: bool
+    left_node: Vec<u32>
+    right_node: Vec<u32>
+    left_len: Vec<f64>
+    right_len: Vec<f64>
+    stat_stale: u64
+    stat_misses: u64
+    stat_yields: u64
+    stat_rescan_par: u64
+    stat_rescan_ser: u64
+    ns_upd: u64
+    ns_wait: u64
+    ns_reval: u64
+    ns_rescan: u64
+    ns_merge: u64
+    stat_coord_yields: u64
+}
+
+priv fn empty_worker_out(yields: u64) -> UpgmaCoordOut {
+    UpgmaCoordOut {
+        is_coord: false,
+        left_node: Vec.new<u32>(),
+        right_node: Vec.new<u32>(),
+        left_len: Vec.new<f64>(),
+        right_len: Vec.new<f64>(),
+        stat_stale: 0,
+        stat_misses: 0,
+        stat_yields: yields,
+        stat_rescan_par: 0,
+        stat_rescan_ser: 0,
+        ns_upd: 0,
+        ns_wait: 0,
+        ns_reval: 0,
+        ns_rescan: 0,
+        ns_merge: 0,
+        stat_coord_yields: 0,
+    }
+}
+
+@overflow(wrap)
+priv fn run_coordinator(
+    sh: UpgmaShared,
+    data: [std.sync.Atomic<u64>],
+    off_of: [u64],
+    profile_stages: bool,
+) -> UpgmaCoordOut needs { std.sys.Clock } {
+    let n = sh.n
+    let max_f64 = std.f64.MAX
+    let act = sh.act.view_of()
+    let alive_bits = sh.alive_bits.view_of()
+    let mindis = sh.mindis.view_of()
+    let nearest = sh.nearest.view_of()
+    let lst = sh.lst.view_of()
+    let lcnt = sh.lcnt.view_of()
+    let thv = sh.thv.view_of()
+    let thr = sh.thr.view_of()
+    let cand = sh.cand.view_of()
+    let ccnt = sh.ccnt.view_of()
+    let cv = sh.cv.view_of()
+    let cj = sh.cj.view_of()
+    let mv = sh.mv.view_of()
+    let mi = sh.mi.view_of()
+    let tk_v = sh.tk_v.view_of()
+    let tk_r = sh.tk_r.view_of()
+    let tkn = sh.tkn.view_of()
+    let full = sh.full.view_of()
+    let fullpos = sh.fullpos.view_of()
+    let p1v = sh.p1v.view_of()
+    let p1j = sh.p1j.view_of()
+    let p2v = sh.p2v.view_of()
+    let p2j = sh.p2j.view_of()
+    let ftk_v = sh.ftk_v.view_of()
+    let ftk_r = sh.ftk_r.view_of()
+    let ftkn = sh.ftkn.view_of()
+
+    let node_of = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { node_of.push(i.to_u32()) }
+    let tmplen = Vec.filled<f64>(n, 0.0)
+    let left_node = Vec.with_capacity<u32>(n - 1)
+    let right_node = Vec.with_capacity<u32>(n - 1)
+    let left_len = Vec.with_capacity<f64>(n - 1)
+    let right_len = Vec.with_capacity<f64>(n - 1)
+    let candlist = Vec.with_capacity<u32>(256)
+
+    let nact: u64 = n
+    let nalive: u64 = n
+    let ndead: u64 = 0
+    let lastq: u64 = n - 1
+    let parallel = sh.nth > 1 && n >= PAR_MIN_ALIVE
+    let workers_live = sh.nth > 1
+    let cur_npart = sh.nth
+    let epoch: u64 = 0
+
+    let stat_stale: u64 = 0
+    let stat_misses: u64 = 0
+    let stat_yields: u64 = 0
+    let stat_rescan_par: u64 = 0
+    let stat_rescan_ser: u64 = 0
+    let ns_upd: u64 = 0
+    let ns_wait: u64 = 0
+    let ns_reval: u64 = 0
+    let ns_rescan: u64 = 0
+    let ns_merge: u64 = 0
+
+    let min_score: f64 = max_f64
+    let im: u64 = 0
+    for q in 0u64..lastq {
+        let i = act[q].load(.Relaxed).to_u64()
+        let d = std.f64.from_bits(mindis[i].load(.Relaxed))
+        if d < min_score {
+            min_score = d
+            im = i
+        }
+    }
+
+    let steps_done: u64 = 0
+    while steps_done < n - 1 {
+        if min_score == max_f64 { break }
+
+        if parallel && nalive < PAR_MIN_ALIVE {
+            epoch += 1
+            sh.npart.store(0u64, .Release)
+            publish_next_and_wake(sh, pack_work(epoch, KIND_QUIT, 0u64, 0u64))
+            parallel = false
+            workers_live = false
+        }
+
+        let jm_raw = nearest[im].load(.Relaxed).to_u64()
+        if !is_alive(alive_bits, jm_raw) {
+            let (ok, bd, bi) = list_scan_atomic(data, off_of, alive_bits, lst, lcnt, thv, thr, n, im)
+            if ok {
+                mindis[im].store(bd.to_bits(), .Relaxed)
+                nearest[im].store(bi.to_u32(), .Relaxed)
+            } else {
+                stat_misses += 1
+                full[0].store(im.to_u32(), .Relaxed)
+                fullpos[0].store(find_act_pos(act, nact, im.to_u32()).to_u32(), .Relaxed)
+                sh.cmd_batch_lo.store(0u64, .Relaxed)
+                sh.cmd_batch_len.store(1u64, .Relaxed)
+                let _ = set_phase_chunks(sh, nact, nalive, false, cur_npart)
+                run_rescan_chunk(sh, data, off_of, 0u64)
+                let m = std.f64.from_bits(p1v[0].load(.Relaxed))
+                let j = p1j[0].load(.Relaxed)
+                let m2 = std.f64.from_bits(p2v[0].load(.Relaxed))
+                if m2 < m {
+                    m = m2
+                    j = p2j[0].load(.Relaxed)
+                }
+                mindis[im].store(m.to_bits(), .Relaxed)
+                nearest[im].store(j, .Relaxed)
+                let merged = merge_atomic_topk(ftk_v, ftk_r, ftkn, 0u64, 1u64)
+                set_shortlist_atomic(lst, lcnt, thv, thr, im, merged)
+            }
+            min_score = max_f64
+            for q in 0u64..lastq {
+                let i = act[q].load(.Relaxed).to_u64()
+                if is_alive(alive_bits, i) {
+                    let d = std.f64.from_bits(mindis[i].load(.Relaxed))
+                    if d < min_score {
+                        min_score = d
+                        im = i
+                    }
+                }
+            }
+            continue
+        }
+
+        let im_lo = if im < jm_raw { im } else { jm_raw }
+        let jm_hi = if im < jm_raw { jm_raw } else { im }
+
+        let node_height = min_score * 0.5
+        left_node.push(node_of[im_lo])
+        right_node.push(node_of[jm_hi])
+        left_len.push(node_height - tmplen[im_lo])
+        right_len.push(node_height - tmplen[jm_hi])
+        node_of[im_lo] = (n + steps_done).to_u32()
+        tmplen[im_lo] = node_height
+        steps_done += 1
+
+        if steps_done == n - 1 { break }
+
+        let lq = lastq
+        while !is_alive(alive_bits, act[lq].load(.Relaxed).to_u64())
+            || act[lq].load(.Relaxed).to_u64() == jm_hi
+        {
+            lq -= 1
+        }
+        let next_last = act[lq].load(.Relaxed).to_u64()
+
+        sh.cmd_im.store(im_lo, .Relaxed)
+        sh.cmd_jm.store(jm_hi, .Relaxed)
+        sh.cmd_last.store(next_last, .Relaxed)
+        let tu0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        let (nch, csz, np1) = set_phase_chunks(sh, nact, nalive, parallel, cur_npart)
+        cur_npart = np1
+        let (ne1, y1, w1) = dispatch_phase(sh, data, off_of, epoch, KIND_UPDATE, nch, parallel, profile_stages)
+        epoch = ne1
+        stat_yields += y1
+        ns_wait += w1
+        let tu1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        if profile_stages { ns_upd += tu1 - tu0 }
+
+        let cur_im_d: f64 = 999.9
+        let cur_im_j: u32 = nearest[im_lo].load(.Relaxed)
+        candlist.clear()
+        let bv: f64 = max_f64
+        let bi: u32 = NODE_NONE
+        for c in 0u64..nch {
+            let cd = std.f64.from_bits(cv[c].load(.Relaxed))
+            if cd < cur_im_d {
+                cur_im_d = cd
+                cur_im_j = cj[c].load(.Relaxed)
+            }
+            let cnt = ccnt[c].load(.Relaxed).to_u64()
+            let a = c * csz
+            for k in 0u64..cnt {
+                candlist.push(cand[a + k].load(.Relaxed))
+            }
+            let cmv = std.f64.from_bits(mv[c].load(.Relaxed))
+            if cmv < bv {
+                bv = cmv
+                bi = mi[c].load(.Relaxed)
+            }
+        }
+        mindis[im_lo].store(cur_im_d.to_bits(), .Relaxed)
+        nearest[im_lo].store(cur_im_j, .Relaxed)
+        let im_tk = merge_atomic_topk(tk_v, tk_r, tkn, 0u64, nch)
+        set_shortlist_atomic(lst, lcnt, thv, thr, im_lo, im_tk)
+
+        clear_alive(alive_bits, jm_hi)
+        nalive -= 1
+        ndead += 1
+        while !is_alive(alive_bits, act[lastq].load(.Relaxed).to_u64()) {
+            lastq -= 1
+        }
+        if ndead > (nact >> 3) + 64 {
+            let wp: u64 = 0
+            for q in 0u64..nact {
+                let id = act[q].load(.Relaxed)
+                if is_alive(alive_bits, id.to_u64()) {
+                    act[wp].store(id, .Relaxed)
+                    wp += 1
+                }
+            }
+            nact = wp
+            ndead = 0
+            lastq = wp - 1
+        }
+
+        let tr0 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        if profile_stages { ns_merge += tr0 - tu1 }
+        let n_cand = candlist.len()
+        let nfull: u64 = 0
+        if n_cand > 0 {
+            stat_stale += n_cand
+            for idx in 0u64..n_cand {
+                let id = candlist[idx]
+                let row = id.to_u64()
+                let (hit, bd, bj) = list_scan_atomic(data, off_of, alive_bits, lst, lcnt, thv, thr, n, row)
+                if hit {
+                    mindis[row].store(bd.to_bits(), .Relaxed)
+                    nearest[row].store(bj.to_u32(), .Relaxed)
+                } else {
+                    full[nfull].store(id, .Relaxed)
+                    fullpos[nfull].store(find_act_pos(act, nact, id).to_u32(), .Relaxed)
+                    nfull += 1
+                }
+            }
+        }
+        let tr1 = if profile_stages { std.sys.Clock.now() } else { 0u64 }
+        if profile_stages { ns_reval += tr1 - tr0 }
+
+        if nfull > 0 {
+            stat_misses += nfull
+            let b_lo: u64 = 0
+            while b_lo < nfull {
+                let rem = nfull - b_lo
+                let b_len = if rem < RESCAN_BATCH { rem } else { RESCAN_BATCH }
+                let par_rescan = parallel && b_len * nact >= 4 * PAR_MIN_ALIVE
+                if par_rescan { stat_rescan_par += 1 } else { stat_rescan_ser += 1 }
+                sh.cmd_batch_lo.store(b_lo, .Relaxed)
+                sh.cmd_batch_len.store(b_len, .Relaxed)
+                let (rch, _, np2) = set_phase_chunks(sh, nact, nalive, par_rescan, cur_npart)
+                cur_npart = np2
+                let (ne2, y2, w2) = dispatch_phase(sh, data, off_of, epoch, KIND_RESCAN, rch, par_rescan, profile_stages)
+                epoch = ne2
+                stat_yields += y2
+                ns_wait += w2
+
+                for x in 0u64..b_len {
+                    let pos = full[b_lo + x].load(.Relaxed).to_u64()
+                    let base = x * rch
+                    let m: f64 = max_f64
+                    let j: u32 = 0u32
+                    for c in 0u64..rch {
+                        let v = std.f64.from_bits(p1v[base + c].load(.Relaxed))
+                        if v < m {
+                            m = v
+                            j = p1j[base + c].load(.Relaxed)
+                        }
+                    }
+                    for c in 0u64..rch {
+                        let v = std.f64.from_bits(p2v[base + c].load(.Relaxed))
+                        if v < m {
+                            m = v
+                            j = p2j[base + c].load(.Relaxed)
+                        }
+                    }
+                    mindis[pos].store(m.to_bits(), .Relaxed)
+                    nearest[pos].store(j, .Relaxed)
+                    let merged = merge_atomic_topk(ftk_v, ftk_r, ftkn, base, rch)
+                    set_shortlist_atomic(lst, lcnt, thv, thr, pos, merged)
+                }
+                b_lo += b_len
+            }
+            if profile_stages { ns_rescan += std.sys.Clock.now() - tr1 }
+        }
+
+        if im_lo != next_last {
+            let d = std.f64.from_bits(mindis[im_lo].load(.Relaxed))
+            let im_u32 = im_lo.to_u32()
+            if d < bv || (bi != NODE_NONE && d == bv && im_u32 < bi) {
+                bv = d
+                bi = im_u32
+            }
+        }
+        for idx in 0u64..n_cand {
+            let id = candlist[idx]
+            let row = id.to_u64()
+            if row == next_last { continue }
+            let d = std.f64.from_bits(mindis[row].load(.Relaxed))
+            if d < bv || (bi != NODE_NONE && d == bv && id < bi) {
+                bv = d
+                bi = id
+            }
+        }
+        min_score = bv
+        if bi != NODE_NONE {
+            im = bi.to_u64()
+        }
+    }
+
+    if workers_live {
+        epoch += 1
+        sh.npart.store(0u64, .Release)
+        publish_next_and_wake(sh, pack_work(epoch, KIND_QUIT, 0u64, 0u64))
+    }
+
+    UpgmaCoordOut {
+        is_coord: true,
+        left_node,
+        right_node,
+        left_len,
+        right_len,
+        stat_stale,
+        stat_misses,
+        stat_yields,
+        stat_rescan_par,
+        stat_rescan_ser,
+        ns_upd,
+        ns_wait,
+        ns_reval,
+        ns_rescan,
+        ns_merge,
+        stat_coord_yields: stat_yields,
+    }
+}
+
+@overflow(wrap)
+priv fn build_euler_tour(
+    n: u64,
+    left_node: [u32],
+    right_node: [u32],
+) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u8>) {
+    let total_nodes = if n == 0 { 0 } else { 2 * n - 1 }
+    let tour = Vec.with_capacity<u32>(n)
+    let tour_pos = Vec.filled<u32>(n, 0u32)
+    let tour_lo = Vec.filled<u32>(total_nodes, 0u32)
+    let tour_hi = Vec.filled<u32>(total_nodes, 0u32)
+    let parent_step = Vec.filled<u32>(total_nodes, NODE_NONE)
+    let parent_side = Vec.filled<u8>(total_nodes, 0u8)
+
+    if n == 0 {
+        return (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side)
+    }
+    if n == 1 {
+        tour.push(0u32)
+        tour_pos[0] = 0u32
+        tour_lo[0] = 0u32
+        tour_hi[0] = 1u32
+        return (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side)
+    }
+
+    let nsteps = left_node.len()
+    for s in 0u64..nsteps {
+        let su = s.to_u32()
+        let l = left_node[s].to_u64()
+        let r = right_node[s].to_u64()
+        parent_step[l] = su
+        parent_side[l] = 0u8
+        parent_step[r] = su
+        parent_side[r] = 1u8
+    }
+
+    let root = (n + nsteps - 1).to_u32()
+    let st_node = Vec.with_capacity<u32>(total_nodes)
+    let st_phase = Vec.with_capacity<u8>(total_nodes)
+    st_node.push(root)
+    st_phase.push(0u8)
+
+    while !st_node.is_empty() {
+        let last = st_node.len() - 1
+        let u = st_node[last].to_u64()
+        let ph = st_phase[last]
+        st_node.truncate(last)
+        st_phase.truncate(last)
+
+        if ph == 0u8 {
+            tour_lo[u] = tour.len().to_u32()
+            if u < n {
+                tour.push(u.to_u32())
+                tour_hi[u] = tour.len().to_u32()
+            } else {
+                let s = u - n
+                st_node.push(u.to_u32())
+                st_phase.push(1u8)
+                st_node.push(right_node[s])
+                st_phase.push(0u8)
+                st_node.push(left_node[s])
+                st_phase.push(0u8)
+            }
+        } else {
+            tour_hi[u] = tour.len().to_u32()
+        }
+    }
+
+    for p in 0u64..tour.len() {
+        tour_pos[tour[p].to_u64()] = p.to_u32()
+    }
+    (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side)
+}
+
+@overflow(wrap)
+priv fn build_guide_tree(
+    mut hm: HalfMatrix,
+    threads: u64,
+    profile_stages: bool,
+) -> GuideTree needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let n = hm.n
+    if n <= 1 {
+        let (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side) = build_euler_tour(n, [], [])
+        return GuideTree {
+            nseq: n,
+            left_node: Vec.new<u32>(),
+            right_node: Vec.new<u32>(),
+            left_len: Vec.new<f64>(),
+            right_len: Vec.new<f64>(),
+            tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side,
+        }
+    }
+    if n == 2 {
+        let d = hm_get(hm, 0, 1)
+        let ln = Vec.with_capacity<u32>(1); ln.push(0u32)
+        let rn = Vec.with_capacity<u32>(1); rn.push(1u32)
+        let ll = Vec.with_capacity<f64>(1); ll.push(d * 0.5)
+        let rl = Vec.with_capacity<f64>(1); rl.push(d * 0.5)
+        let (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side) = build_euler_tour(2, ln.view_of(), rn.view_of())
+        return GuideTree {
+            nseq: 2,
+            left_node: ln,
+            right_node: rn,
+            left_len: ll,
+            right_len: rl,
+            tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side,
+        }
+    }
+
+    let t_init0 = std.sys.Clock.now()
+    let pool_w = std.tasks.Tasks.width()
+    let carrier_lim = std.tasks.Tasks.carrier_limit()
+    let max_hw = if carrier_lim > 0 && carrier_lim < pool_w { carrier_lim } else { pool_w }
+    let conc_raw = if threads > 0 && threads < max_hw { threads } else if max_hw > 0 { max_hw } else { 1 }
+    let conc = if conc_raw > 64 { 64 } else { conc_raw }
+
+    let data_v = hm.data.view_of()
+    let off_of = hm.off_of.view_of()
+
+    let mindis = std.Vec.zeroed_atomic_u64(n)
+    let nearest = std.Vec.zeroed_atomic_u32(n)
+    let lst = std.Vec.zeroed_atomic_u32(n * CAND_WIDTH)
+    let lcnt = std.Vec.zeroed_atomic_u32(n)
+    let thv = std.Vec.zeroed_atomic_u64(n)
+    let thr = std.Vec.zeroed_atomic_u32(n)
+
+    {
+        let nband: u64 = if conc > 1 && n >= 256 {
+            let b0 = 4 * conc
+            let b_cap = n / 4
+            let b1 = if b0 < b_cap { b0 } else { b_cap }
+            if b1 < 1 { 1 } else { b1 }
+        } else {
+            1u64
+        }
+        let bandlo = Vec.with_capacity<u64>(nband + 1)
+        let rowlo = Vec.with_capacity<u64>(nband + 1)
+        let n_f64 = n.to_f64()
+        let nb_f64 = nband.to_f64()
+        for b in 0u64..(nband + 1) {
+            if b == 0 {
+                bandlo.push(0u64)
+                rowlo.push(0u64)
+            } else if b == nband {
+                bandlo.push(n)
+                rowlo.push(n)
+            } else {
+                let frac = b.to_f64() / nb_f64
+                bandlo.push((n_f64 * std.f64.sqrt(frac)).to_u64())
+                rowlo.push((n_f64 * (1.0 - std.f64.sqrt(1.0 - frac))).to_u64())
+            }
+        }
+
+        let colv = std.Vec.zeroed_atomic_u64(n)
+        let colj = std.Vec.zeroed_atomic_u32(n)
+        let ctn = std.Vec.zeroed_atomic_u32(n)
+        let ctop_v = std.Vec.zeroed_atomic_u64(n * CAND_KP1)
+        let ctop_r = std.Vec.zeroed_atomic_u32(n * CAND_KP1)
+
+        let bandlo_v = bandlo.view_of()
+        let rowlo_v = rowlo.view_of()
+        let colv_v = colv.view_of()
+        let colj_v = colj.view_of()
+        let ctn_v = ctn.view_of()
+        let ctop_vv = ctop_v.view_of()
+        let ctop_rv = ctop_r.view_of()
+
+        if nband > 1 && conc > 1 {
+            std.tasks.for_n_unordered(nband, conc, { b =>
+                run_init_band(
+                    bandlo_v[b], bandlo_v[b + 1], n, data_v, off_of,
+                    colv_v, colj_v, ctn_v, ctop_vv, ctop_rv,
+                )
+            })
+            let md_v = mindis.view_of()
+            let nr_v = nearest.view_of()
+            let ls_v = lst.view_of()
+            let lc_v = lcnt.view_of()
+            let tv_v = thv.view_of()
+            let tr_v = thr.view_of()
+            std.tasks.for_n_unordered(nband, conc, { c =>
+                run_init_rows(
+                    rowlo_v[c], rowlo_v[c + 1], n, data_v, off_of,
+                    colv_v, colj_v, ctn_v, ctop_vv, ctop_rv,
+                    md_v, nr_v, ls_v, lc_v, tv_v, tr_v,
+                )
+            })
+        } else {
+            run_init_band(
+                0u64, n, n, data_v, off_of,
+                colv_v, colj_v, ctn_v, ctop_vv, ctop_rv,
+            )
+            run_init_rows(
+                0u64, n, n, data_v, off_of,
+                colv_v, colj_v, ctn_v, ctop_vv, ctop_rv,
+                mindis.view_of(), nearest.view_of(), lst.view_of(), lcnt.view_of(), thv.view_of(), thr.view_of(),
+            )
+        }
+    }
+
+    let t_init1 = std.sys.Clock.now()
+
+    let nth: u64 = if conc <= 1 || n < PAR_MIN_ALIVE {
+        1u64
+    } else {
+        let p_est = std.u64.isqrt(n / 50u64)
+        let p0 = if p_est < 2 { 2 } else { p_est }
+        if p0 > conc { conc } else { p0 }
+    }
+    let maxchunks = 4 * nth + 2
+    let fcap = RESCAN_BATCH * maxchunks
+
+    let act = std.Vec.zeroed_atomic_u32(n)
+    for i in 0u64..n {
+        act[i].store(i.to_u32(), .Relaxed)
+    }
+    let alive_words = (n + 63u64) >> 6u64
+    let alive_bits = std.Vec.zeroed_atomic_u64(alive_words)
+    for w in 0u64..alive_words {
+        alive_bits[w].store(std.u64.MAX, .Relaxed)
+    }
+
+    let sh = UpgmaShared {
+        n,
+        nth,
+        maxchunks,
+        pad0: [0u64; 13],
+        next: std.sync.Atomic.new(pack_work(0u64, KIND_IDLE, 0u64, 0u64)),
+        pad1: [0u64; 15],
+        done: std.sync.Atomic.new(0u64),
+        pad2: [0u64; 15],
+        npart: std.sync.Atomic.new(nth),
+        pad3: [0u64; 15],
+        coord_wait: std.sync.Atomic.new(0u64),
+        pad4: [0u64; 15],
+        work_waiters: std.sync.Atomic.new(0u64),
+        pad5: [0u64; 15],
+        coord_sem: std.sync.Semaphore.new(0u64),
+        work_sem: std.sync.Semaphore.new(0u64),
+        cmd_im: std.sync.Atomic.new(0u64),
+        cmd_jm: std.sync.Atomic.new(0u64),
+        cmd_last: std.sync.Atomic.new(n - 1),
+        cmd_nact: std.sync.Atomic.new(n),
+        cmd_chunksize: std.sync.Atomic.new(n),
+        cmd_nchunks: std.sync.Atomic.new(1u64),
+        cmd_batch_lo: std.sync.Atomic.new(0u64),
+        cmd_batch_len: std.sync.Atomic.new(0u64),
+        pad6: [0u64; 8],
+        act,
+        alive_bits,
+        mindis,
+        nearest,
+        lst,
+        lcnt,
+        thv,
+        thr,
+        cand: std.Vec.zeroed_atomic_u32(n),
+        ccnt: std.Vec.zeroed_atomic_u32(maxchunks),
+        cv: std.Vec.zeroed_atomic_u64(maxchunks),
+        cj: std.Vec.zeroed_atomic_u32(maxchunks),
+        mv: std.Vec.zeroed_atomic_u64(maxchunks),
+        mi: std.Vec.zeroed_atomic_u32(maxchunks),
+        tk_v: std.Vec.zeroed_atomic_u64(maxchunks * CAND_KP1),
+        tk_r: std.Vec.zeroed_atomic_u32(maxchunks * CAND_KP1),
+        tkn: std.Vec.zeroed_atomic_u32(maxchunks),
+        full: std.Vec.zeroed_atomic_u32(n),
+        fullpos: std.Vec.zeroed_atomic_u32(n),
+        p1v: std.Vec.zeroed_atomic_u64(fcap),
+        p1j: std.Vec.zeroed_atomic_u32(fcap),
+        p2v: std.Vec.zeroed_atomic_u64(fcap),
+        p2j: std.Vec.zeroed_atomic_u32(fcap),
+        ftk_v: std.Vec.zeroed_atomic_u64(fcap * CAND_KP1),
+        ftk_r: std.Vec.zeroed_atomic_u32(fcap * CAND_KP1),
+        ftkn: std.Vec.zeroed_atomic_u32(fcap),
+    }
+
+    let left_node = Vec.new<u32>()
+    let right_node = Vec.new<u32>()
+    let left_len = Vec.new<f64>()
+    let right_len = Vec.new<f64>()
+    let total_stale: u64 = 0
+    let total_misses: u64 = 0
+    let total_yields: u64 = 0
+    let rescan_par: u64 = 0
+    let rescan_ser: u64 = 0
+    let ns_upd: u64 = 0
+    let ns_wait: u64 = 0
+    let ns_reval: u64 = 0
+    let ns_rescan: u64 = 0
+    let ns_merge: u64 = 0
+    let coord_yields: u64 = 0
+
+    if nth <= 1 {
+        let out = run_coordinator(sh, data_v, off_of, profile_stages)
+        left_node = out.left_node
+        right_node = out.right_node
+        left_len = out.left_len
+        right_len = out.right_len
+        total_stale = out.stat_stale
+        total_misses = out.stat_misses
+        total_yields = out.stat_yields
+        rescan_par = out.stat_rescan_par
+        rescan_ser = out.stat_rescan_ser
+        ns_upd = out.ns_upd
+        ns_wait = out.ns_wait
+        ns_reval = out.ns_reval
+        ns_rescan = out.ns_rescan
+        ns_merge = out.ns_merge
+        coord_yields = out.stat_coord_yields
+    } else {
+        let results = std.tasks.run_workers(nth, { wid =>
+            if wid == 0 {
+                run_coordinator(sh, data_v, off_of, profile_stages)
+            } else {
+                let wy = run_worker_loop(wid, sh, data_v, off_of)
+                empty_worker_out(wy)
+            }
+        })
+        for r in move results {
+            total_yields += r.stat_yields
+            if r.is_coord {
+                left_node = r.left_node
+                right_node = r.right_node
+                left_len = r.left_len
+                right_len = r.right_len
+                total_stale = r.stat_stale
+                total_misses = r.stat_misses
+                rescan_par = r.stat_rescan_par
+                rescan_ser = r.stat_rescan_ser
+                ns_upd = r.ns_upd
+                ns_wait = r.ns_wait
+                ns_reval = r.ns_reval
+                ns_rescan = r.ns_rescan
+                ns_merge = r.ns_merge
+                coord_yields = r.stat_coord_yields
+            }
+        }
+    }
+
+    let t_end = std.sys.Clock.now()
+    if profile_stages {
+        std.sys.Stdio.eprintln("[mafft-blood] upgma_detail init_ms=${(t_init1 - t_init0) / 1_000_000} loop_ms=${(t_end - t_init1) / 1_000_000} upd_ms=${ns_upd / 1_000_000} wait_ms=${ns_wait / 1_000_000} merge_ms=${ns_merge / 1_000_000} reval_ms=${ns_reval / 1_000_000} rescan_ms=${ns_rescan / 1_000_000} stale=${total_stale} misses=${total_misses} yields=${total_yields} cyields=${coord_yields} workers=${nth} rescan_par=${rescan_par} rescan_ser=${rescan_ser}")
+    }
+
+    let (tour, tour_pos, tour_lo, tour_hi, parent_step, parent_side) = build_euler_tour(n, left_node.view_of(), right_node.view_of())
+    GuideTree {
+        nseq: n,
+        left_node,
+        right_node,
+        left_len,
+        right_len,
+        tour,
+        tour_pos,
+        tour_lo,
+        tour_hi,
+        parent_step,
+        parent_side,
+    }
+}
+
+// Exact MAFFT counteff_simple_double via parent-pointer walk per leaf.
+@overflow(wrap)
+priv fn compute_sequence_weights(tree: GuideTree) -> Vec<f64> {
+    let n = tree.nseq
+    if n == 0 { return Vec.new<f64>() }
+    if n == 1 { return Vec.filled<f64>(1, 1.0) }
+
+    let rootnode = Vec.filled<f64>(n, 0.0)
+    for s in 0u64..n {
+        let cur = s
+        let eff: f64 = 1.0
+        let acc: f64 = 0.0
+        while true {
+            let pstep = tree.parent_step[cur]
+            if pstep == NODE_NONE { break }
+            let ps = pstep.to_u64()
+            let blen = if tree.parent_side[cur] == 0u8 { tree.left_len[ps] } else { tree.right_len[ps] }
+            acc += blen * eff
+            eff *= 0.5
+            cur = n + ps
+        }
+        rootnode[s] = acc + 0.001
+    }
+
+    let total: f64 = 0.0
+    for s in 0u64..n { total += rootnode[s] }
+    if total > 0.0 || std.f64.is_nan(total) {
+        for s in 0u64..n { rootnode[s] = rootnode[s] / total }
+    }
+    rootnode
+}

@@ -1,0 +1,594 @@
+namespace mafft
+
+// Exact bit-for-bit port of MAFFT v7.526 FFT (fft.c), cross-correlation
+// (Falign.c / fftFunctions.c: 1-channel complex seq_vec_5 for protein and
+// seq_vec_3 'a'-channel for DNA), candidate lag selection (getKouho, -9999.9),
+// sliding-window segment detection (alignableReagion), and anchor chaining DP (blockAlign2).
+
+priv struct FftTables {
+    n: u64
+    sintbl: Vec<f64>
+    bitrev: Vec<u32>
+}
+
+priv struct FftCache {
+    // Indexed by log2(n) for 0..24 (sizes 1..8388608); empty entry has n == 0.
+    tables: Vec<FftTables>
+}
+
+priv struct FftWork {
+    a_re: Vec<f64>
+    a_im: Vec<f64>
+    b_re: Vec<f64>
+    b_im: Vec<f64>
+    sum_re: Vec<f64>
+    sum_im: Vec<f64>
+    hat1_off: Vec<u32>
+    hat1_idx: Vec<u8>
+    hat1_val: Vec<f64>
+    hat2_off: Vec<u32>
+    hat2_idx: Vec<u8>
+    hat2_val: Vec<f64>
+    scores: Vec<f64>
+}
+
+priv fn fft_cache_new() -> FftCache {
+    let tables = Vec.with_capacity<FftTables>(24)
+    for _ in 0u64..24 {
+        tables.push(FftTables { n: 0, sintbl: Vec.new<f64>(), bitrev: Vec.new<u32>() })
+    }
+    FftCache { tables }
+}
+
+priv fn fft_work_new() -> FftWork {
+    FftWork {
+        a_re: Vec.new<f64>(), a_im: Vec.new<f64>(),
+        b_re: Vec.new<f64>(), b_im: Vec.new<f64>(),
+        sum_re: Vec.new<f64>(), sum_im: Vec.new<f64>(),
+        hat1_off: Vec.new<u32>(), hat1_idx: Vec.new<u8>(), hat1_val: Vec.new<f64>(),
+        hat2_off: Vec.new<u32>(), hat2_idx: Vec.new<u8>(), hat2_val: Vec.new<f64>(),
+        scores: Vec.new<f64>(),
+    }
+}
+
+priv fn zero_resize_f64(mut v: Vec<f64>, len: u64) {
+    let cur = v.len()
+    if cur >= len {
+        v.truncate(len)
+        for i in 0u64..len { v[i] = 0.0 }
+    } else {
+        for i in 0u64..cur { v[i] = 0.0 }
+        v.reserve(len - cur)
+        for _ in cur..len { v.push(0.0) }
+    }
+}
+
+priv fn fft_cache_ensure(mut cache: FftCache, n: u64) -> u64 {
+    let k = std.u64.trailing_zeros(n)
+    if k < 24 && cache.tables[k].n != n {
+        cache.tables[k] = make_fft_tables(n)
+    }
+    k
+}
+
+@overflow(wrap)
+priv fn make_fft_tables(n: u64) -> FftTables {
+    let n2 = n / 2
+    let n4 = n / 4
+    let n8 = n / 8
+    let sintbl = Vec.filled<f64>(n + n4, 0.0)
+    let t = std.f64.sin(std.f64.PI / n.to_f64())
+    let dc = 2.0 * t * t
+    let ds = std.f64.sqrt(dc * (2.0 - dc))
+    t = 2.0 * dc
+    let c: f64 = 1.0
+    sintbl[n4] = 1.0
+    let s: f64 = 0.0
+    sintbl[0] = 0.0
+    for i in 1u64..n8 {
+        c -= dc
+        dc = t * c + dc
+        s += ds
+        ds = (-t) * s + ds
+        sintbl[i] = s
+        sintbl[n4 - i] = c
+    }
+    if n8 != 0 {
+        sintbl[n8] = std.f64.sqrt(0.5)
+    }
+    for i in 0u64..n4 {
+        sintbl[n2 - i] = sintbl[i]
+    }
+    for i in 0u64..(n2 + n4) {
+        sintbl[i + n2] = -sintbl[i]
+    }
+
+    let bitrev = Vec.filled<u32>(n, 0u32)
+    let bi: u64 = 0
+    let bj: u64 = 0
+    while true {
+        bitrev[bi] = bj.to_u32()
+        bi += 1
+        if bi >= n { break }
+        let k = n2
+        while k <= bj {
+            bj -= k
+            k /= 2
+        }
+        bj += k
+    }
+    FftTables { n, sintbl, bitrev }
+}
+
+// Exact MAFFT fft.c in-place radix-2 Cooley-Tukey FFT on split re/im buffers.
+// Forward (inverse=false) applies 1/n post-scale; inverse leaves unscaled.
+@overflow(wrap)
+priv fn fft_inplace(mut re: Vec<f64>, mut im: Vec<f64>, tbl: FftTables, inverse: bool) {
+    let n = tbl.n
+    if n == 0 { return }
+    let n4 = n / 4
+    let bitrev = tbl.bitrev.view_of()
+    let sintbl = tbl.sintbl.view_of()
+
+    for i in 0u64..n {
+        let j = bitrev[i].to_u64()
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+
+    let k: u64 = 1
+    while k < n {
+        let k2 = k + k
+        let d = n / k2
+        let h: u64 = 0
+        for j in 0u64..k {
+            let c = sintbl[h + n4]
+            let s = if inverse { -sintbl[h] } else { sintbl[h] }
+            let i = j
+            while i < n {
+                let ik = i + k
+                let xr = re[i]
+                let xi = im[i]
+                let xikr = re[ik]
+                let xiki = im[ik]
+                // Exact MAFFT butterfly arithmetic (no FMA contraction):
+                let dr = s * xiki + c * xikr
+                let di = c * xiki - s * xikr
+                re[ik] = xr - dr
+                re[i] = xr + dr
+                im[ik] = xi - di
+                im[i] = xi + di
+                i += k2
+            }
+            h += d
+        }
+        k = k2
+    }
+
+    if !inverse {
+        let inv_n = 1.0 / n.to_f64()
+        let inv_v = std.simd.f64x4.splat(inv_n)
+        let re_sl = re.items.slice_mut(0, n)
+        let im_sl = im.items.slice_mut(0, n)
+        let i: u64 = 0
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(re_sl, i), inv_v), mut re_sl, i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(im_sl, i), inv_v), mut im_sl, i)
+            i += 4
+        }
+        while i < n {
+            re_sl[i] *= inv_n
+            im_sl[i] *= inv_n
+            i += 1
+        }
+    }
+}
+
+priv fn fft_length(len1: u64, len2: u64) -> u64 {
+    let nlentmp = if len1 > len2 { len1 } else { len2 }
+    let nlen: u64 = 1
+    while nlentmp >= nlen {
+        nlen = nlen << 1
+    }
+    nlen
+}
+
+// Exact MAFFT Falign.c seq_vec_5 + calcNaiseki + soukan reorder:
+// Packs polarity -> re and volume -> im into ONE complex vector (3 FFTs instead of 5!).
+@overflow(wrap)
+priv fn correlate_protein_fft(
+    freqs1: [f64],
+    len1: u64,
+    freqs2: [f64],
+    len2: u64,
+    nalpha: u64,
+    polarity: [f64],
+    volume: [f64],
+    nscored: u64,
+    mut cache: FftCache,
+    mut work: FftWork,
+) -> Vec<f64> {
+    let n = fft_length(len1, len2)
+    let k = fft_cache_ensure(mut cache, n)
+    let tbl = cache.tables[k]
+
+    zero_resize_f64(mut work.a_re, n)
+    zero_resize_f64(mut work.a_im, n)
+    let lim1 = if len1 < n { len1 } else { n }
+    for pos in 0u64..lim1 {
+        let base = pos * nalpha
+        let pv: f64 = 0.0
+        let vv: f64 = 0.0
+        for a in 0u64..nscored {
+            let f = freqs1[base + a]
+            if f != 0.0 {
+                pv = f * polarity[a] + pv
+                vv = f * volume[a] + vv
+            }
+        }
+        work.a_re[pos] = pv
+        work.a_im[pos] = vv
+    }
+
+    zero_resize_f64(mut work.b_re, n)
+    zero_resize_f64(mut work.b_im, n)
+    let lim2 = if len2 < n { len2 } else { n }
+    for pos in 0u64..lim2 {
+        let base = pos * nalpha
+        let pv: f64 = 0.0
+        let vv: f64 = 0.0
+        for a in 0u64..nscored {
+            let f = freqs2[base + a]
+            if f != 0.0 {
+                pv = f * polarity[a] + pv
+                vv = f * volume[a] + vv
+            }
+        }
+        work.b_re[pos] = pv
+        work.b_im[pos] = vv
+    }
+
+    fft_inplace(mut work.b_re, mut work.b_im, tbl, false)
+    fft_inplace(mut work.a_re, mut work.a_im, tbl, false)
+
+    // Exact MAFFT calcNaiseki(naiseki, fa, fb) = fa * conj(fb)
+    zero_resize_f64(mut work.sum_re, n)
+    zero_resize_f64(mut work.sum_im, n)
+    for l in 0u64..n {
+        let xr = work.a_re[l]; let xi = work.a_im[l]
+        let yr = work.b_re[l]; let yi = work.b_im[l]
+        work.sum_re[l] = xr * yr + xi * yi
+        work.sum_im[l] = (-xr) * yi + xi * yr
+    }
+    fft_inplace(mut work.sum_re, mut work.sum_im, tbl, true)
+
+    let n2 = n / 2
+    let soukan = Vec.filled<f64>(n, 0.0)
+    for m in 0u64..(n2 + 1) {
+        if m < n { soukan[m] = work.sum_re[n2 - m] }
+    }
+    for m in (n2 + 1)..n {
+        soukan[m] = work.sum_re[n + n2 - m]
+    }
+    soukan
+}
+
+// DNA 1-channel ('a') correlation matching C Falign soukan_c_compat (Falign.c:1200-1248).
+@overflow(wrap)
+priv fn correlate_dna_fft(
+    freqs1: [f64],
+    len1: u64,
+    freqs2: [f64],
+    len2: u64,
+    nalpha: u64,
+    mut cache: FftCache,
+    mut work: FftWork,
+) -> Vec<f64> {
+    let n = fft_length(len1, len2)
+    let k = fft_cache_ensure(mut cache, n)
+    let tbl = cache.tables[k]
+
+    zero_resize_f64(mut work.a_re, n)
+    zero_resize_f64(mut work.a_im, n)
+    zero_resize_f64(mut work.b_re, n)
+    zero_resize_f64(mut work.b_im, n)
+    let lim1 = if len1 < n { len1 } else { n }
+    let lim2 = if len2 < n { len2 } else { n }
+    for pos in 0u64..lim1 { work.a_re[pos] = freqs1[pos * nalpha] }
+    for pos in 0u64..lim2 { work.b_re[pos] = freqs2[pos * nalpha] }
+
+    fft_inplace(mut work.b_re, mut work.b_im, tbl, false)
+    fft_inplace(mut work.a_re, mut work.a_im, tbl, false)
+
+    // calcNaiseki(fa, fb) = fa * conj(fb)
+    zero_resize_f64(mut work.sum_re, n)
+    zero_resize_f64(mut work.sum_im, n)
+    for l in 0u64..n {
+        let xr = work.a_re[l]; let xi = work.a_im[l]
+        let yr = work.b_re[l]; let yi = work.b_im[l]
+        work.sum_re[l] = xr * yr + xi * yi
+        work.sum_im[l] = (-xr) * yi + xi * yr
+    }
+    fft_inplace(mut work.sum_re, mut work.sum_im, tbl, true)
+
+    let n2 = n / 2
+    let soukan = Vec.filled<f64>(n, 0.0)
+    for m in 0u64..(n2 + 1) {
+        if m < n { soukan[m] = work.sum_re[n2 - m] }
+    }
+    for m in (n2 + 1)..n {
+        soukan[m] = work.sum_re[n + n2 - m]
+    }
+    soukan
+}
+
+// Build sparse descending (NALPHA-1 down to 0) profile hats ONCE per Falign call,
+// matching C MAFFT alignableReagion exact summation order!
+@overflow(wrap)
+priv fn build_hats_desc(
+    freqs: [f64],
+    len: u64,
+    nalpha: u64,
+    mut off: Vec<u32>,
+    mut idx: Vec<u8>,
+    mut val: Vec<f64>,
+) {
+    off.clear()
+    idx.clear()
+    val.clear()
+    for pos in 0u64..len {
+        off.push(idx.len().to_u32())
+        let base = pos * nalpha
+        let a = nalpha
+        while a > 0 {
+            a -= 1
+            let v = freqs[base + a]
+            if v != 0.0 {
+                idx.push(a.to_u8())
+                val.push(v)
+            }
+        }
+    }
+    off.push(idx.len().to_u32())
+}
+
+// Exact MAFFT getKouho: strict `>` so smallest index wins ties, sentinel -9999.9.
+@overflow(wrap)
+priv fn get_top_candidates(corr: [f64], n_cand: u64) -> Vec<i32> {
+    let nlen2 = corr.len()
+    let nlen4 = (nlen2 / 2).to_i32()
+    let scores = Vec.with_capacity<f64>(nlen2)
+    for v in corr { scores.push(v) }
+    let lags = Vec.with_capacity<i32>(n_cand)
+    let best_idx: u64 = 0
+    for _ in 0u64..n_cand {
+        let best_score: f64 = -9999.9
+        for i in 0u64..nlen2 {
+            let s = scores[i]
+            if s > best_score {
+                best_score = s
+                best_idx = i
+            }
+        }
+        scores[best_idx] = -9999.9
+        lags.push(best_idx.to_i32() - nlen4)
+    }
+    lags
+}
+
+@derive(Copy)
+priv struct PairSeg {
+    center1: u64
+    center2: u64
+    score: f64
+}
+
+// Sliding-window segment detector matching C alignableReagion (fftFunctions.c).
+@overflow(wrap)
+priv fn detect_segments_at_lag(
+    site_scores: [f64],
+    win_size: u64,
+    threshold: f64,
+    max_seg: u64,
+    lag: i32,
+    n1: u64,
+    n2: u64,
+    mut out: Vec<PairSeg>,
+) -> u64 {
+    let slen = site_scores.len()
+    if slen <= win_size { return 0 }
+
+    let score: f64 = 0.0
+    for k in 0u64..win_size { score += site_scores[k] }
+
+    let status = false
+    let start_tmp: u64 = 0
+    let length: u64 = 0
+    let cumscore: f64 = 0.0
+    let found: u64 = 0
+    let end_i = slen - win_size
+
+    for i in 1u64..end_i {
+        score = score - site_scores[i - 1] + site_scores[i + win_size - 1]
+        if score > threshold {
+            if !status {
+                status = true
+                start_tmp = i
+                length = 0
+                cumscore = 0.0
+            }
+            length += 1
+            cumscore += score
+        }
+        if score <= threshold || length > max_seg {
+            if status {
+                if length > win_size {
+                    let center = (start_tmp + i + win_size) / 2
+                    let c1: i64 = if lag >= 0 { center.to_i64() } else { center.to_i64() - lag.to_i64() }
+                    let c2: i64 = if lag >= 0 { center.to_i64() + lag.to_i64() } else { center.to_i64() }
+                    if c1 >= 0 && c1.to_u64() < n1 && c2 >= 0 && c2.to_u64() < n2 {
+                        out.push(PairSeg { center1: c1.to_u64(), center2: c2.to_u64(), score: cumscore })
+                    }
+                    found += 1
+                }
+                length = 0
+                cumscore = 0.0
+                status = false
+                start_tmp = i
+            }
+        }
+    }
+
+    if status && length > win_size {
+        let center = (start_tmp + end_i + win_size) / 2
+        let c1: i64 = if lag >= 0 { center.to_i64() } else { center.to_i64() - lag.to_i64() }
+        let c2: i64 = if lag >= 0 { center.to_i64() + lag.to_i64() } else { center.to_i64() }
+        if c1 >= 0 && c1.to_u64() < n1 && c2 >= 0 && c2.to_u64() < n2 {
+            out.push(PairSeg { center1: c1.to_u64(), center2: c2.to_u64(), score: cumscore })
+        }
+        found += 1
+    }
+    found
+}
+
+// Exact bug-for-bug port of MAFFT blockAlign2 (fftFunctions.c:455-560) with fast-mafft's
+// O(ncut^2) k==0 skip when permit()==0 AND exact `maxj += penalty` static TLS mutation!
+@overflow(wrap)
+priv fn block_align2(cross: [f64], ncut: u64, gap_penalty: f64) -> (Vec<u64>, Vec<u64>) {
+    if ncut == 0 { return (Vec.new<u64>(), Vec.new<u64>()) }
+    if ncut == 1 {
+        let a = Vec.with_capacity<u64>(1); a.push(0)
+        let b = Vec.with_capacity<u64>(1); b.push(0)
+        return (a, b)
+    }
+
+    let dp = Vec.with_capacity<f64>(ncut * ncut)
+    for v in cross { dp.push(v) }
+    let track = Vec.filled<i32>(ncut * ncut, 0)
+
+    let maxj_state: f64 = 0.0
+    let last_cut = ncut - 1
+
+    for i in 1u64..ncut {
+        let i_row = i * ncut
+        let im1_row = (i - 1) * ncut
+        for j in 1u64..ncut {
+            // First loop: skip in j (compares against stale maxj_state = prev maxj + penalty!).
+            let pointi: u64 = 0
+            let maxi: f64 = 0.0
+            if j > 2 {
+                let klim_j = j - 2
+                if j < last_cut {
+                    let v0 = dp[im1_row]
+                    if v0 > maxj_state {
+                        pointi = 0
+                        maxi = v0
+                    }
+                } else {
+                    for k in 0u64..klim_j {
+                        let vk = dp[im1_row + k]
+                        if vk > maxj_state {
+                            pointi = k
+                            maxi = vk
+                        }
+                    }
+                }
+            }
+
+            // Second loop: skip in i.
+            let pointj: u64 = 0
+            let maxj: f64 = 0.0
+            if i > 2 {
+                let klim_i = i - 2
+                if i < last_cut {
+                    let v0 = dp[j - 1]
+                    if v0 > maxj {
+                        pointj = 0
+                        maxj = v0
+                    }
+                } else {
+                    for k in 0u64..klim_i {
+                        let vk = dp[k * ncut + (j - 1)]
+                        if vk > maxj {
+                            pointj = k
+                            maxj = vk
+                        }
+                    }
+                }
+            }
+
+            let maxi_pen = maxi + gap_penalty
+            let maxj_pen = maxj + gap_penalty
+            // Exact C fftFunctions.c:490: `maxj += penalty` mutates maxj before next iteration!
+            maxj_state = maxj_pen
+            let maximum = dp[im1_row + (j - 1)]
+            let tr: i32 = 0
+            if maximum < maxi_pen {
+                maximum = maxi_pen
+                tr = (j - pointi).to_i32()
+            }
+            if maximum < maxj_pen {
+                maximum = maxj_pen
+                tr = -(i.to_i32() - pointj.to_i32())
+            }
+            track[i_row + j] = tr
+            dp[i_row + j] = cross[i_row + j] + maximum
+        }
+    }
+
+    // Traceback from (ncut-1, ncut-1)
+    let path_i = Vec.new<u64>()
+    let path_j = Vec.new<u64>()
+    let ci = last_cut
+    let cj = last_cut
+    path_i.push(ci)
+    path_j.push(cj)
+
+    while ci > 0 && cj > 0 {
+        let sh = track[ci * ncut + cj]
+        if sh == 0 {
+            ci -= 1
+            cj -= 1
+        } else if sh > 0 {
+            let su = sh.to_u64()
+            ci -= 1
+            if su > cj { break }
+            cj -= su
+        } else {
+            let su = (-sh).to_u64()
+            cj -= 1
+            if su > ci { break }
+            ci -= su
+        }
+        path_i.push(ci)
+        path_j.push(cj)
+    }
+
+    path_i.reverse()
+    path_j.reverse()
+
+    let res_i = Vec.new<u64>()
+    let res_j = Vec.new<u64>()
+    for idx in 0u64..path_i.len() {
+        let pi = path_i[idx]
+        let pj = path_j[idx]
+        let sc = cross[pi * ncut + pj]
+        if sc == 0.0 { continue }
+        if idx > 0 {
+            let prev_pi = path_i[idx - 1]
+            let prev_pj = path_j[idx - 1]
+            if (pi == prev_pi || pj == prev_pj) && sc > cross[prev_pi * ncut + prev_pj] {
+                if !res_i.is_empty() {
+                    let last = res_i.len() - 1
+                    res_i.truncate(last)
+                    res_j.truncate(last)
+                }
+            }
+        }
+        res_i.push(pi)
+        res_j.push(pj)
+    }
+    (res_i, res_j)
+}

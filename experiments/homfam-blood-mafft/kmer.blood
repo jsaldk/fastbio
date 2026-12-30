@@ -1,0 +1,599 @@
+namespace mafft
+
+// Slabbed upper-triangle f64 distance matrix and exact parallel 6-mer distance
+// engine (direct flat LUT for occ==0, element bitmasks + pre-indexed CSR
+// inverted index with zero binary search, and exact lenfac LUT).
+
+priv struct SlabPlan {
+    n: u64
+    num_slabs: u64
+    total_pairs: u64
+    row_lo: Vec<u64>
+    row_hi: Vec<u64>
+    slab_off: Vec<u64>
+    off_of: Vec<u64>
+}
+
+priv struct HalfMatrix {
+    n: u64
+    data: Vec<std.sync.Atomic<u64>>
+    off_of: Vec<u64>
+}
+
+priv fn hm_empty() -> HalfMatrix {
+    HalfMatrix {
+        n: 0,
+        data: Vec.new<std.sync.Atomic<u64>>(),
+        off_of: Vec.new<u64>(),
+    }
+}
+
+priv fn hm_store_at(sl: [std.sync.Atomic<u64>], off: u64, val: f64) {
+    sl[off].store(val.to_bits(), .Relaxed)
+}
+
+@overflow(wrap)
+priv fn build_slab_plan(n: u64, threads: u64) -> SlabPlan {
+    let row_lo = Vec.new<u64>()
+    let row_hi = Vec.new<u64>()
+    let slab_off = Vec.new<u64>()
+    let off_of = Vec.filled<u64>(n, 0u64)
+
+    if n <= 1 {
+        return SlabPlan { n, num_slabs: 0, total_pairs: 0, row_lo, row_hi, slab_off, off_of }
+    }
+
+    let total_pairs = n * (n - 1) / 2
+    let want_slabs = if n <= 64 || threads <= 1 {
+        1u64
+    } else {
+        let target = threads * 4
+        if target > n { n } else { target }
+    }
+    let target_per = (total_pairs + want_slabs - 1) / want_slabs
+    let max_rows = (n + want_slabs - 1) / want_slabs
+
+    let cur_row: u64 = 0
+    let global_off: u64 = 0
+    while cur_row < n {
+        let lo = cur_row
+        let soff = global_off
+        let acc: u64 = 0
+        while cur_row < n {
+            let rlen = n - 1 - cur_row
+            off_of[cur_row] = global_off
+            global_off += rlen
+            acc += rlen
+            cur_row += 1
+            if (acc >= target_per || (cur_row - lo) >= max_rows) && cur_row + 1 < n { break }
+        }
+        row_lo.push(lo)
+        row_hi.push(cur_row)
+        slab_off.push(soff)
+    }
+
+    SlabPlan {
+        n,
+        num_slabs: row_lo.len(),
+        total_pairs,
+        row_lo,
+        row_hi,
+        slab_off,
+        off_of,
+    }
+}
+
+@overflow(wrap)
+priv fn hm_get(hm: HalfMatrix, i: u64, j: u64) -> f64 {
+    if i == j { return 0.0 }
+    let lo = if i < j { i } else { j }
+    let hi = if i < j { j } else { i }
+    let off = hm.off_of[lo] + (hi - lo - 1)
+    std.f64.from_bits(hm.data[off].load(.Relaxed))
+}
+
+priv fn build_aa_group_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [255u8; 256]
+    let g0: [u8; 5] = b"AGPST"
+    let g1: [u8; 5] = b"ILMVJ"
+    let g2: [u8; 6] = b"NDQEBZ"
+    let g3: [u8; 3] = b"RHK"
+    let g4: [u8; 3] = b"FWY"
+    let g5: [u8; 2] = b"Cc"
+    for ch in g0 { lut[ch.to_u64()] = 0u8; lut[(ch + 32u8).to_u64()] = 0u8 }
+    for ch in g1 { lut[ch.to_u64()] = 1u8; lut[(ch + 32u8).to_u64()] = 1u8 }
+    for ch in g2 { lut[ch.to_u64()] = 2u8; lut[(ch + 32u8).to_u64()] = 2u8 }
+    for ch in g3 { lut[ch.to_u64()] = 3u8; lut[(ch + 32u8).to_u64()] = 3u8 }
+    for ch in g4 { lut[ch.to_u64()] = 4u8; lut[(ch + 32u8).to_u64()] = 4u8 }
+    for ch in g5 { lut[ch.to_u64()] = 5u8 }
+    lut
+}
+
+priv fn build_nuc_group_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [255u8; 256]
+    let n0: [u8; 2] = b"Aa"
+    let n1: [u8; 2] = b"Cc"
+    let n2: [u8; 2] = b"Gg"
+    let n3: [u8; 4] = b"TtUu"
+    for ch in n0 { lut[ch.to_u64()] = 0u8 }
+    for ch in n1 { lut[ch.to_u64()] = 1u8 }
+    for ch in n2 { lut[ch.to_u64()] = 2u8 }
+    for ch in n3 { lut[ch.to_u64()] = 3u8 }
+    lut
+}
+
+// Exact MAFFT disttbfast.c:3856 lenfac (no FMA contraction, matching Linux gcc -std=c99).
+priv fn compute_lenfac(len1: f64, len2: f64, is_dna: bool) -> f64 {
+    let longer = if len1 > len2 { len1 } else { len2 }
+    let shorter = if len1 < len2 { len1 } else { len2 }
+    if longer == 0.0 { return 1.0 }
+    let b = if is_dna { 2500.0 } else { 10000.0 }
+    let ratio = shorter / longer
+    let mid = b / (longer + b)
+    1.0 / ((ratio * 0.1 + mid) + 0.01)
+}
+
+priv const MAX_MASK_WORDS: u64 = 16
+
+priv struct KmerIndex {
+    n: u64
+    is_dna: bool
+    nogap: Vec<u32>
+    ss: Vec<u32>
+    mask_words: u64
+    masks: Vec<u64>
+    // Per-sequence non-masked CSR ranges pointing directly to j > i (zero binary search!)
+    seq_elem_off: Vec<u64>
+    seq_elem_next: Vec<u64>
+    seq_elem_end: Vec<u64>
+    post_seq: Vec<u32>
+    use_lenfac_lut: bool
+    min_len: u32
+    len_span: u64
+    lenfac_lut: Vec<f64>
+}
+
+@overflow(wrap)
+priv fn encode_seq_elements(seq: [u8], lut: [u8; 256], alpha: u32) -> (u32, Vec<u32>) {
+    if seq.len() < 6 { return (0u32, Vec.new<u32>()) }
+    let groups = Vec.with_capacity<u32>(seq.len())
+    for ch in seq {
+        let g = lut[ch.to_u64()]
+        if g < 255u8 { groups.push(g.to_u32()) }
+    }
+    let glen = groups.len()
+    if glen < 6 { return (0u32, Vec.new<u32>()) }
+    let npts = glen - 5
+    let top_pow: u32 = if alpha == 6u32 { 7776u32 } else { 1024u32 }
+    let pts = Vec.with_capacity<u32>(npts)
+    let code: u32 = 0u32
+    for i in 0u64..6 { code = code * alpha + groups[i] }
+    pts.push(code)
+    for i in 6u64..glen {
+        code = (code - groups[i - 6] * top_pow) * alpha + groups[i]
+        pts.push(code)
+    }
+    std.slice.sort_u32(mut pts.items.slice_mut(0, npts))
+    let elems = Vec.with_capacity<u32>(npts)
+    let occ: u32 = 0u32
+    let prev: u32 = 0xffffffffu32
+    for i in 0u64..npts {
+        let p = pts[i]
+        if p == prev {
+            occ += 1u32
+        } else {
+            occ = 0u32
+            prev = p
+        }
+        elems.push((occ << 16u32) | p)
+    }
+    (npts.to_u32(), elems)
+}
+
+@overflow(wrap)
+priv fn build_kmer_index(seqs: [Vec<u8>], is_dna: bool, threads: u64) -> KmerIndex needs { std.tasks.Tasks } {
+    let n = seqs.len()
+    let lut = if is_dna { build_nuc_group_lut() } else { build_aa_group_lut() }
+    let alpha: u32 = if is_dna { 4u32 } else { 6u32 }
+    let base_space: u64 = if is_dna { 4096 } else { 46656 }
+
+    let nogap = Vec.with_capacity<u32>(n)
+    let min_l: u32 = 0xffffffffu32
+    let max_l: u32 = 0u32
+    for i in 0u64..n {
+        let l = seqs[i].len().to_u32()
+        nogap.push(l)
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+    }
+
+    let conc = if threads > 0 { threads } else { 1 }
+    let encoded = if n >= 256 && conc > 1 {
+        std.tasks.for_n_bounded(n, conc, { i => encode_seq_elements(seqs[i].view_of(), lut, alpha) })
+    } else {
+        let tmp = Vec.with_capacity<(u32, Vec<u32>)>(n)
+        for i in 0u64..n { tmp.push(encode_seq_elements(seqs[i].view_of(), lut, alpha)) }
+        tmp
+    }
+
+    let ss = Vec.with_capacity<u32>(n)
+    let total_elems: u64 = 0
+    for i in 0u64..n {
+        ss.push(encoded[i].0)
+        total_elems += encoded[i].1.len()
+    }
+
+    // Fast flat direct table for occ == 0 (first occurrence of each 6-mer: >98% of entries),
+    // falling back to Map only for duplicate occurrences occ >= 1.
+    let occ0_id = Vec.filled<u32>(base_space, 0xffffffffu32)
+    let dup_to_id = Map.new<u32, u32>()
+    let df = Vec.with_capacity<u32>(base_space)
+    let seq_raw_off = Vec.with_capacity<u64>(n + 1)
+    let seq_raw_id = Vec.with_capacity<u32>(total_elems)
+    seq_raw_off.push(0)
+
+    for i in 0u64..n {
+        let elems = encoded[i].1.view_of()
+        for e in elems {
+            let uid: u32 = if e < 65536u32 {
+                let slot = e.to_u64()
+                let cur = occ0_id[slot]
+                if cur != 0xffffffffu32 {
+                    df[cur.to_u64()] += 1u32
+                    cur
+                } else {
+                    let id = df.len().to_u32()
+                    occ0_id[slot] = id
+                    df.push(1u32)
+                    id
+                }
+            } else {
+                match dup_to_id.lookup(e) {
+                    .Some(id) => {
+                        df[id.to_u64()] += 1u32
+                        id
+                    },
+                    .None => {
+                        let id = df.len().to_u32()
+                        dup_to_id.insert(e, id)
+                        df.push(1u32)
+                        id
+                    },
+                }
+            }
+            seq_raw_id.push(uid)
+        }
+        seq_raw_off.push(seq_raw_id.len())
+    }
+
+    let num_unique = df.len()
+    let max_bits = MAX_MASK_WORDS * 64
+    let mask_thresh: u32 = if n >= 512 {
+        let t = (n / 32).to_u32()
+        if t < 16u32 { 16u32 } else { t }
+    } else {
+        0xffffffffu32
+    }
+
+    let freq_cands = Vec.new<u64>()
+    for uid in 0u64..num_unique {
+        let c = df[uid]
+        if c >= mask_thresh {
+            freq_cands.push((c.to_u64() << 32) | uid)
+        }
+    }
+    if freq_cands.len() > 1 {
+        std.slice.sort_u64(mut freq_cands.items.slice_mut(0, freq_cands.len()))
+    }
+    let n_masked = if freq_cands.len() > max_bits { max_bits } else { freq_cands.len() }
+    let mask_words = (n_masked + 63) / 64
+
+    let kind_map = Vec.filled<u32>(num_unique, 0x7fffffffu32)
+    for b in 0u64..n_masked {
+        let packed = freq_cands[freq_cands.len() - 1 - b]
+        let uid = packed & 0xffffffffu64
+        kind_map[uid] = 0x80000000u32 | b.to_u32()
+    }
+    let num_posts: u64 = 0
+    let post_counts = Vec.new<u32>()
+    for uid in 0u64..num_unique {
+        if kind_map[uid] == 0x7fffffffu32 && df[uid] >= 2u32 {
+            kind_map[uid] = num_posts.to_u32()
+            post_counts.push(df[uid])
+            num_posts += 1
+        }
+    }
+
+    let post_off = Vec.with_capacity<u64>(num_posts + 1)
+    let cur_p: u64 = 0
+    for pid in 0u64..num_posts {
+        post_off.push(cur_p)
+        cur_p += post_counts[pid].to_u64()
+    }
+    post_off.push(cur_p)
+    let post_seq = Vec.filled<u32>(cur_p, 0u32)
+    let post_write = Vec.with_capacity<u64>(num_posts)
+    for pid in 0u64..num_posts { post_write.push(post_off[pid]) }
+
+    let masks = Vec.filled<u64>(n * mask_words, 0u64)
+    let seq_elem_off = Vec.with_capacity<u64>(n + 1)
+    let seq_elem_next = Vec.with_capacity<u64>(cur_p)
+    let seq_elem_end = Vec.with_capacity<u64>(cur_p)
+    seq_elem_off.push(0)
+
+    for i in 0u64..n {
+        let lo = seq_raw_off[i]
+        let hi = seq_raw_off[i + 1]
+        let mbase = i * mask_words
+        let i_u32 = i.to_u32()
+        for k in lo..hi {
+            let uid = seq_raw_id[k].to_u64()
+            let tag = kind_map[uid]
+            if tag == 0x7fffffffu32 {
+                // singleton
+            } else if (tag & 0x80000000u32) != 0u32 {
+                let bit = (tag & 0x7fffffffu32).to_u64()
+                masks[mbase + (bit >> 6)] |= 1u64 << (bit & 63)
+            } else {
+                let pid = tag.to_u64()
+                let wp = post_write[pid]
+                post_seq[wp] = i_u32
+                post_write[pid] = wp + 1
+                let pend = post_off[pid + 1]
+                if wp + 1 < pend {
+                    seq_elem_next.push(wp + 1)
+                    seq_elem_end.push(pend)
+                }
+            }
+        }
+        seq_elem_off.push(seq_elem_next.len())
+    }
+
+    let use_lenfac_lut = n > 0 && (max_l - min_l) < 512u32
+    let len_span = if use_lenfac_lut { (max_l - min_l + 1u32).to_u64() } else { 0 }
+    let lenfac_lut = if use_lenfac_lut {
+        let tbl = Vec.filled<f64>(len_span * len_span, 1.0)
+        for a in 0u64..len_span {
+            let la = (min_l.to_u64() + a).to_f64()
+            for b in a..len_span {
+                let lb = (min_l.to_u64() + b).to_f64()
+                let lf = compute_lenfac(la, lb, is_dna)
+                tbl[a * len_span + b] = lf
+                tbl[b * len_span + a] = lf
+            }
+        }
+        tbl
+    } else {
+        Vec.new<f64>()
+    }
+
+    KmerIndex {
+        n,
+        is_dna,
+        nogap,
+        ss,
+        mask_words,
+        masks,
+        seq_elem_off,
+        seq_elem_next,
+        seq_elem_end,
+        post_seq,
+        use_lenfac_lut,
+        min_len: min_l,
+        len_span,
+        lenfac_lut,
+    }
+}
+
+@overflow(wrap)
+priv fn compute_kmer_slab_into(
+    idx: KmerIndex,
+    r_lo: u64,
+    r_hi: u64,
+    out_v: [std.sync.Atomic<u64>],
+    start_off: u64,
+) {
+    let n = idx.n
+    let max_row_len = if r_lo < n { n - 1 - r_lo } else { 0 }
+    let acc = Vec.filled<u32>(max_row_len, 0u32)
+    let mw = idx.mask_words
+    let post_seq = idx.post_seq.view_of()
+    let masks = idx.masks.view_of()
+    let ss_v = idx.ss.view_of()
+    let nogap_v = idx.nogap.view_of()
+    let lut_v = idx.lenfac_lut.view_of()
+    let two_bits = 2.0f64.to_bits()
+    let pos: u64 = start_off
+
+    for i in r_lo..r_hi {
+        let rlen = n - 1 - i
+        if rlen == 0 { continue }
+        let ss1 = ss_v[i]
+        if ss1 == 0u32 {
+            for k in 0u64..rlen { out_v[pos + k].store(two_bits, .Relaxed) }
+            pos += rlen
+            continue
+        }
+
+        for k in 0u64..rlen { acc[k] = 0u32 }
+
+        // 1. Pre-indexed CSR inverted index accumulation (zero binary search!)
+        let elo = idx.seq_elem_off[i]
+        let ehi = idx.seq_elem_off[i + 1]
+        for epos in elo..ehi {
+            let p_lo = idx.seq_elem_next[epos]
+            let p_hi = idx.seq_elem_end[epos]
+            for p in p_lo..p_hi {
+                let j = post_seq[p].to_u64()
+                acc[j - i - 1] += 1u32
+            }
+        }
+
+        // 2. Bitmask intersection + exact MAFFT f64 distance conversion (4-wide AVX2, 0 FMA)
+        let mbase_i = i * mw
+        let l1_u32 = nogap_v[i]
+        let l1_f64 = l1_u32.to_f64()
+        let lut_row = if idx.use_lenfac_lut { (l1_u32 - idx.min_len).to_u64() * idx.len_span } else { 0 }
+        let use_lut = idx.use_lenfac_lut
+        let min_len = idx.min_len
+        let one_v = std.simd.f64x4.splat(1.0)
+        let two_v = std.simd.f64x4.splat(2.0)
+
+        let k: u64 = 0
+        if mw == 0 && use_lut {
+            while k + 4 <= rlen {
+                let j0 = i + 1 + k
+                let s0 = ss_v[j0]
+                let s1 = ss_v[j0 + 1]
+                let s2 = ss_v[j0 + 2]
+                let s3 = ss_v[j0 + 3]
+                if s0 != 0u32 && s1 != 0u32 && s2 != 0u32 && s3 != 0u32 {
+                    let m0 = if ss1 < s0 { ss1 } else { s0 }
+                    let m1 = if ss1 < s1 { ss1 } else { s1 }
+                    let m2 = if ss1 < s2 { ss1 } else { s2 }
+                    let m3 = if ss1 < s3 { ss1 } else { s3 }
+                    let cv = std.simd.f64x4.from_array([acc[k].to_f64(), acc[k + 1].to_f64(), acc[k + 2].to_f64(), acc[k + 3].to_f64()])
+                    let mv = std.simd.f64x4.from_array([m0.to_f64(), m1.to_f64(), m2.to_f64(), m3.to_f64()])
+                    let lfv = std.simd.f64x4.from_array([
+                        lut_v[lut_row + (nogap_v[j0] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 1] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 2] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 3] - min_len).to_u64()],
+                    ])
+                    let qv = std.simd.f64x4.div(cv, mv)
+                    let dv = std.simd.f64x4.mul(std.simd.f64x4.mul(std.simd.f64x4.sub(one_v, qv), lfv), two_v)
+                    out_v[pos + k].store(std.simd.f64x4.lane(dv, 0).to_bits(), .Relaxed)
+                    out_v[pos + k + 1].store(std.simd.f64x4.lane(dv, 1).to_bits(), .Relaxed)
+                    out_v[pos + k + 2].store(std.simd.f64x4.lane(dv, 2).to_bits(), .Relaxed)
+                    out_v[pos + k + 3].store(std.simd.f64x4.lane(dv, 3).to_bits(), .Relaxed)
+                    k += 4
+                    continue
+                }
+                for u in 0u64..4 {
+                    let ku = k + u
+                    let ju = i + 1 + ku
+                    let ss2 = ss_v[ju]
+                    if ss2 == 0u32 {
+                        out_v[pos + ku].store(two_bits, .Relaxed)
+                    } else {
+                        let min_ss = if ss1 < ss2 { ss1 } else { ss2 }
+                        let lenfac = lut_v[lut_row + (nogap_v[ju] - min_len).to_u64()]
+                        hm_store_at(out_v, pos + ku, (1.0 - acc[ku].to_f64() / min_ss.to_f64()) * lenfac * 2.0)
+                    }
+                }
+                k += 4
+            }
+        } else if mw > 0 && use_lut {
+            while k + 4 <= rlen {
+                let j0 = i + 1 + k
+                let s0 = ss_v[j0]
+                let s1 = ss_v[j0 + 1]
+                let s2 = ss_v[j0 + 2]
+                let s3 = ss_v[j0 + 3]
+                if s0 != 0u32 && s1 != 0u32 && s2 != 0u32 && s3 != 0u32 {
+                    let c0: u64 = acc[k].to_u64()
+                    let c1: u64 = acc[k + 1].to_u64()
+                    let c2: u64 = acc[k + 2].to_u64()
+                    let c3: u64 = acc[k + 3].to_u64()
+                    let mb0 = j0 * mw
+                    let mb1 = (j0 + 1) * mw
+                    let mb2 = (j0 + 2) * mw
+                    let mb3 = (j0 + 3) * mw
+                    for w in 0u64..mw {
+                        let mi_w = masks[mbase_i + w]
+                        c0 += std.u64.popcount(mi_w & masks[mb0 + w])
+                        c1 += std.u64.popcount(mi_w & masks[mb1 + w])
+                        c2 += std.u64.popcount(mi_w & masks[mb2 + w])
+                        c3 += std.u64.popcount(mi_w & masks[mb3 + w])
+                    }
+                    let m0 = if ss1 < s0 { ss1 } else { s0 }
+                    let m1 = if ss1 < s1 { ss1 } else { s1 }
+                    let m2 = if ss1 < s2 { ss1 } else { s2 }
+                    let m3 = if ss1 < s3 { ss1 } else { s3 }
+                    let cv = std.simd.f64x4.from_array([c0.to_f64(), c1.to_f64(), c2.to_f64(), c3.to_f64()])
+                    let mv = std.simd.f64x4.from_array([m0.to_f64(), m1.to_f64(), m2.to_f64(), m3.to_f64()])
+                    let lfv = std.simd.f64x4.from_array([
+                        lut_v[lut_row + (nogap_v[j0] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 1] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 2] - min_len).to_u64()],
+                        lut_v[lut_row + (nogap_v[j0 + 3] - min_len).to_u64()],
+                    ])
+                    let qv = std.simd.f64x4.div(cv, mv)
+                    let dv = std.simd.f64x4.mul(std.simd.f64x4.mul(std.simd.f64x4.sub(one_v, qv), lfv), two_v)
+                    out_v[pos + k].store(std.simd.f64x4.lane(dv, 0).to_bits(), .Relaxed)
+                    out_v[pos + k + 1].store(std.simd.f64x4.lane(dv, 1).to_bits(), .Relaxed)
+                    out_v[pos + k + 2].store(std.simd.f64x4.lane(dv, 2).to_bits(), .Relaxed)
+                    out_v[pos + k + 3].store(std.simd.f64x4.lane(dv, 3).to_bits(), .Relaxed)
+                    k += 4
+                    continue
+                }
+                for u in 0u64..4 {
+                    let ku = k + u
+                    let ju = i + 1 + ku
+                    let ss2 = ss_v[ju]
+                    if ss2 == 0u32 {
+                        out_v[pos + ku].store(two_bits, .Relaxed)
+                    } else {
+                        let common: u64 = acc[ku].to_u64()
+                        let mbase_j = ju * mw
+                        for w in 0u64..mw { common += std.u64.popcount(masks[mbase_i + w] & masks[mbase_j + w]) }
+                        let min_ss = if ss1 < ss2 { ss1 } else { ss2 }
+                        let lenfac = lut_v[lut_row + (nogap_v[ju] - min_len).to_u64()]
+                        hm_store_at(out_v, pos + ku, (1.0 - common.to_f64() / min_ss.to_f64()) * lenfac * 2.0)
+                    }
+                }
+                k += 4
+            }
+        }
+        while k < rlen {
+            let j = i + 1 + k
+            let ss2 = ss_v[j]
+            if ss2 == 0u32 {
+                out_v[pos + k].store(two_bits, .Relaxed)
+                k += 1
+                continue
+            }
+            let common: u64 = acc[k].to_u64()
+            if mw > 0 {
+                let mbase_j = j * mw
+                for w in 0u64..mw {
+                    common += std.u64.popcount(masks[mbase_i + w] & masks[mbase_j + w])
+                }
+            }
+            let min_ss = if ss1 < ss2 { ss1 } else { ss2 }
+            let lenfac = if use_lut {
+                lut_v[lut_row + (nogap_v[j] - min_len).to_u64()]
+            } else {
+                compute_lenfac(l1_f64, nogap_v[j].to_f64(), idx.is_dna)
+            }
+            hm_store_at(out_v, pos + k, (1.0 - common.to_f64() / min_ss.to_f64()) * lenfac * 2.0)
+            k += 1
+        }
+        pos += rlen
+    }
+}
+
+priv fn compute_kmer_distances(seqs: [Vec<u8>], is_dna: bool, threads: u64) -> HalfMatrix needs { std.tasks.Tasks } {
+    let n = seqs.len()
+    let plan = build_slab_plan(n, threads)
+    if plan.num_slabs == 0 {
+        return HalfMatrix { n, data: Vec.new<std.sync.Atomic<u64>>(), off_of: plan.off_of }
+    }
+    let idx = build_kmer_index(seqs, is_dna, threads)
+    let data = std.Vec.zeroed_atomic_u64(plan.total_pairs)
+    let data_v = data.view_of()
+    let row_lo_v = plan.row_lo.view_of()
+    let row_hi_v = plan.row_hi.view_of()
+    let slab_off_v = plan.slab_off.view_of()
+    let conc = if threads > 0 { threads } else { 1 }
+    if plan.num_slabs > 1 && conc > 1 {
+        std.tasks.for_n_unordered(plan.num_slabs, conc, { s =>
+            compute_kmer_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
+        })
+    } else {
+        for s in 0u64..plan.num_slabs {
+            compute_kmer_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
+        }
+    }
+    HalfMatrix { n, data, off_of: plan.off_of }
+}

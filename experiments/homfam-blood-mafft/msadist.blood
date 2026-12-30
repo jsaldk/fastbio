@@ -1,0 +1,767 @@
+namespace mafft
+
+// Exact parallel MSA distance matrix v6 (pass 1 alignment -> guide tree 2).
+// - Single-pass parallel Phase 1: scans aligned[i] ONCE to emit self_score, gap_words,
+//   and compact scored residue lists.
+// - Dense protein columns (occupancy >= N/8): encoded in pshufb-ready format
+//   (0..15 -> 0x00..0x0f, 16..19 -> 0x80..0x83, gap/other -> 0x8f) and scored 4 i-rows x
+//   16 j-rows (= 64 pairs/iter) in AVX2 via `std.simd.u8x16.swizzle` (`pshufb`) +
+//   `std.simd.i16x16.widen_u8` (`vpmovzxbw`) with 64-column batching (zero overflow,
+//   zero bounds checks, 8x fewer memory writes to L1 accumulators!).
+// - 100% branchless 4-row-fused bit-parallel gap-run counter using hardware `adc`
+//   (`std.u64.carrying_add`) + `popcnt`, eliminating mispredicting all-gap branches.
+
+priv struct MsaIndex {
+    n: u64
+    width: u64
+    words: u64
+    nalpha: u64
+    nscored: u64
+    penalty: i64
+    sub_i32: Vec<i32>
+    self_scores: Vec<f64>
+    gap_words: Vec<u64>
+    // Dense columns (count >= N/8, protein only): pshufb-encoded u8 per (d * n + j)
+    num_dense: u64
+    dense_enc: Vec<u8>
+    // Sparse columns (count < N/8): pre-filtered CSR lists of (seq_idx, code < nscored)
+    col_seq: Vec<u32>
+    col_code: Vec<u8>
+    seq_res_off: Vec<u64>
+    seq_res_next: Vec<u64>
+    seq_res_end: Vec<u64>
+    seq_res_code: Vec<u8>
+}
+
+priv struct RowScanOut {
+    self_score: f64
+    gap_words: Vec<u64>
+    res_cols: Vec<u32>
+    res_codes: Vec<u8>
+}
+
+// 100% branchless 1-row bit-parallel gap-run counter using native hardware `adc`.
+@overflow(wrap)
+priv fn count_gap_runs_adc(
+    gap_words: [u64],
+    base_i: u64,
+    base_j: u64,
+    words: u64,
+) -> u64 {
+    let c1 = false
+    let c2 = false
+    let runs: u64 = 0
+    let all1: u64 = 0xffffffffffffffffu64
+    for w in 0u64..words {
+        let gi = gap_words[base_i + w]
+        let gj = gap_words[base_j + w]
+        let ngi = gi ^ all1
+        let ngj = gj ^ all1
+        let (s1, nc1) = std.u64.carrying_add(gi, gi & ngj, c1); c1 = nc1
+        let (s2, nc2) = std.u64.carrying_add(gj, gj & ngi, c2); c2 = nc2
+        runs += std.u64.popcount((s1 & ngi) | (s2 & ngj))
+    }
+    runs
+}
+
+// 100% branchless, bounds-check-free 4-row-fused bit-parallel gap-run counter:
+// pre-sliced equal-length [u64] slices eliminate all 5 inner-loop bounds checks!
+@overflow(wrap)
+priv fn count_gap_runs_adc4_slices(
+    g0_sl: [u64],
+    g1_sl: [u64],
+    g2_sl: [u64],
+    g3_sl: [u64],
+    gj_sl: [u64],
+) -> (u64, u64, u64, u64) {
+    let words = gj_sl.len()
+    if g0_sl.len() < words || g1_sl.len() < words || g2_sl.len() < words || g3_sl.len() < words {
+        return (0, 0, 0, 0)
+    }
+    let c10 = false; let c20 = false; let r0: u64 = 0
+    let c11 = false; let c21 = false; let r1: u64 = 0
+    let c12 = false; let c22 = false; let r2: u64 = 0
+    let c13 = false; let c23 = false; let r3: u64 = 0
+    let all1: u64 = 0xffffffffffffffffu64
+
+    for w in 0u64..words {
+        let gj = gj_sl[w]
+        let g0 = g0_sl[w]
+        let g1 = g1_sl[w]
+        let g2 = g2_sl[w]
+        let g3 = g3_sl[w]
+        let ngj = gj ^ all1
+
+        let ng0 = g0 ^ all1
+        let (s10, nc10) = std.u64.carrying_add(g0, g0 & ngj, c10); c10 = nc10
+        let (s20, nc20) = std.u64.carrying_add(gj, gj & ng0, c20); c20 = nc20
+        r0 += std.u64.popcount((s10 & ng0) | (s20 & ngj))
+
+        let ng1 = g1 ^ all1
+        let (s11, nc11) = std.u64.carrying_add(g1, g1 & ngj, c11); c11 = nc11
+        let (s21, nc21) = std.u64.carrying_add(gj, gj & ng1, c21); c21 = nc21
+        r1 += std.u64.popcount((s11 & ng1) | (s21 & ngj))
+
+        let ng2 = g2 ^ all1
+        let (s12, nc12) = std.u64.carrying_add(g2, g2 & ngj, c12); c12 = nc12
+        let (s22, nc22) = std.u64.carrying_add(gj, gj & ng2, c22); c22 = nc22
+        r2 += std.u64.popcount((s12 & ng2) | (s22 & ngj))
+
+        let ng3 = g3 ^ all1
+        let (s13, nc13) = std.u64.carrying_add(g3, g3 & ngj, c13); c13 = nc13
+        let (s23, nc23) = std.u64.carrying_add(gj, gj & ng3, c23); c23 = nc23
+        r3 += std.u64.popcount((s13 & ng3) | (s23 & ngj))
+    }
+    (r0, r1, r2, r3)
+}
+
+@overflow(wrap)
+priv fn scan_one_aligned_row(
+    seq: [u8],
+    width: u64,
+    words: u64,
+    nalpha: u64,
+    nscored: u64,
+    amap: [u8; 256],
+    sub: [i32],
+) -> RowScanOut {
+    let gw = Vec.filled<u64>(words, 0u64)
+    let res_cols = Vec.with_capacity<u32>(256)
+    let res_codes = Vec.with_capacity<u8>(256)
+    let ss: i64 = 0
+
+    for col in 0u64..width {
+        let ch = seq[col]
+        if ch == '-' {
+            gw[col >> 6] |= 1u64 << (col & 63)
+        } else {
+            let code_u8 = amap[ch.to_u64()]
+            let code = code_u8.to_u64()
+            if code < nalpha {
+                ss += sub[code * nalpha + code].to_i64()
+            }
+            if code < nscored {
+                res_cols.push(col.to_u32())
+                res_codes.push(code_u8)
+            }
+        }
+    }
+
+    RowScanOut {
+        self_score: ss.to_f64(),
+        gap_words: gw,
+        res_cols,
+        res_codes,
+    }
+}
+
+priv fn encode_dense_aa(code: u8) -> u8 {
+    if code < 16u8 {
+        code
+    } else if code < 20u8 {
+        0x80u8 | (code - 16u8)
+    } else {
+        0x8fu8
+    }
+}
+
+priv fn decode_dense_aa(enc: u8) -> u64 {
+    if enc == 0x8fu8 {
+        20u64
+    } else if enc < 16u8 {
+        enc.to_u64()
+    } else {
+        (enc & 15u8).to_u64() + 16u64
+    }
+}
+
+@overflow(wrap)
+priv fn build_msa_index(aligned: [Vec<u8>], scoring: Scoring, threads: u64) -> MsaIndex needs { std.tasks.Tasks } {
+    let n = aligned.len()
+    let width = if n > 0 { aligned[0].len() } else { 0 }
+    let words = width / 64 + 1
+    let nalpha = scoring.nalphabets
+    let nscored = if scoring.is_dna { nalpha } else { scoring.nscored }
+    let amap = scoring.amino_map
+    let sub = scoring.sub_i32.view_of()
+    let conc = if threads > 0 { threads } else { 1 }
+
+    // Phase 1: Single-pass parallel row scan
+    let row_scans = if n >= 256 && conc > 1 {
+        std.tasks.for_n_bounded(n, conc, { i =>
+            scan_one_aligned_row(aligned[i].view_of(), width, words, nalpha, nscored, amap, sub)
+        })
+    } else {
+        let tmp = Vec.with_capacity<RowScanOut>(n)
+        for i in 0u64..n {
+            tmp.push(scan_one_aligned_row(aligned[i].view_of(), width, words, nalpha, nscored, amap, sub))
+        }
+        tmp
+    }
+
+    let self_scores = Vec.with_capacity<f64>(n)
+    let gap_words = Vec.with_capacity<u64>(n * words)
+    let col_counts = Vec.filled<u32>(width, 0u32)
+
+    for i in 0u64..n {
+        self_scores.push(row_scans[i].self_score)
+        gap_words.append_copy(row_scans[i].gap_words)
+        let rcols = row_scans[i].res_cols.view_of()
+        for c in rcols {
+            col_counts[c.to_u64()] += 1u32
+        }
+    }
+
+    // Phase 2: Classify dense vs sparse columns (protein only; sentinel 0x8f = gap/zero)
+    let dense_thresh: u32 = if n >= 256 && !scoring.is_dna { (n / 8).to_u32() } else { 0xffffffffu32 }
+    let col_to_dense = Vec.filled<u32>(width, 0xffffffffu32)
+    let sparse_off = Vec.filled<u64>(width + 1, 0u64)
+    let total_sparse: u64 = 0
+    let num_dense: u64 = 0
+
+    for col in 0u64..width {
+        let c = col_counts[col]
+        sparse_off[col] = total_sparse
+        if c >= dense_thresh {
+            col_to_dense[col] = num_dense.to_u32()
+            num_dense += 1
+        } else {
+            total_sparse += c.to_u64()
+        }
+    }
+    sparse_off[width] = total_sparse
+
+    // Phase 3: Populate flat pshufb-encoded dense_enc + sparse CSR
+    let dense_enc = if num_dense > 0 { Vec.filled<u8>(num_dense * n, 0x8fu8) } else { Vec.new<u8>() }
+    let col_seq = Vec.filled<u32>(total_sparse, 0u32)
+    let col_code = Vec.filled<u8>(total_sparse, 0u8)
+    let col_write = Vec.with_capacity<u64>(width)
+    for col in 0u64..width { col_write.push(sparse_off[col]) }
+
+    let seq_res_off = Vec.with_capacity<u64>(n + 1)
+    let seq_res_next = Vec.with_capacity<u64>(total_sparse)
+    let seq_res_end = Vec.with_capacity<u64>(total_sparse)
+    let seq_res_code = Vec.with_capacity<u8>(total_sparse)
+    seq_res_off.push(0)
+
+    for i in 0u64..n {
+        let rcols = row_scans[i].res_cols.view_of()
+        let rcodes = row_scans[i].res_codes.view_of()
+        let nr = rcols.len()
+        let i_u32 = i.to_u32()
+        for r in 0u64..nr {
+            let col = rcols[r].to_u64()
+            let code = rcodes[r]
+            let did = col_to_dense[col]
+            if did != 0xffffffffu32 {
+                dense_enc[did.to_u64() * n + i] = encode_dense_aa(code)
+            } else {
+                let wp = col_write[col]
+                col_seq[wp] = i_u32
+                col_code[wp] = code
+                col_write[col] = wp + 1
+                let pend = sparse_off[col + 1]
+                if wp + 1 < pend {
+                    seq_res_next.push(wp + 1)
+                    seq_res_end.push(pend)
+                    seq_res_code.push(code)
+                }
+            }
+        }
+        seq_res_off.push(seq_res_next.len())
+    }
+
+    let sub_copy = Vec.with_capacity<i32>(sub.len())
+    for v in sub { sub_copy.push(v) }
+
+    MsaIndex {
+        n,
+        width,
+        words,
+        nalpha,
+        nscored,
+        penalty: scoring.gap_open.to_i64(),
+        sub_i32: sub_copy,
+        self_scores,
+        gap_words,
+        num_dense,
+        dense_enc,
+        col_seq,
+        col_code,
+        seq_res_off,
+        seq_res_next,
+        seq_res_end,
+        seq_res_code,
+    }
+}
+
+@overflow(wrap)
+priv fn build_sub32(sub: [i32], nalpha: u64) -> [i32; 1024] {
+    let tbl: [i32; 1024] = [0; 1024]
+    let lim = if nalpha < 32 { nalpha } else { 32 }
+    for a in 0u64..lim {
+        let sbase = a * nalpha
+        let dbase = a << 5
+        for b in 0u64..lim {
+            tbl[dbase | b] = sub[sbase + b]
+        }
+    }
+    tbl
+}
+
+// Dual-byte pshufb tables for protein BLOSUM62 scores `v = hi * 256 + lo`:
+// - lo in 0..255 (u8), hi in -2..+4 stored as two's-complement u8 (hi & 0xff).
+// - Slot 20 is all-zero (for gap/non-scored rows).
+priv struct SwizzleTables {
+    lo0: [simd<u8, 16>; 21]
+    lo1: [simd<u8, 16>; 21]
+    hi0: [simd<u8, 16>; 21]
+    hi1: [simd<u8, 16>; 21]
+}
+
+@overflow(wrap)
+priv fn build_swizzle_tables(sub: [i32], nalpha: u64) -> SwizzleTables {
+    let z = std.simd.u8x16.splat(0u8)
+    let lo0: [simd<u8, 16>; 21] = [z; 21]
+    let lo1: [simd<u8, 16>; 21] = [z; 21]
+    let hi0: [simd<u8, 16>; 21] = [z; 21]
+    let hi1: [simd<u8, 16>; 21] = [z; 21]
+    let lim = if nalpha < 20 { nalpha } else { 20 }
+    for a in 0u64..lim {
+        let a_lo0: [u8; 16] = [0u8; 16]
+        let a_lo1: [u8; 16] = [0u8; 16]
+        let a_hi0: [u8; 16] = [0u8; 16]
+        let a_hi1: [u8; 16] = [0u8; 16]
+        let sbase = a * nalpha
+        for b in 0u64..16 {
+            let v = sub[sbase + b]
+            let lo = v & 255
+            let hi = (v - lo) / 256
+            a_lo0[b] = lo.to_u8()
+            a_hi0[b] = (hi & 255).to_u8()
+        }
+        for b in 16u64..lim {
+            let v = sub[sbase + b]
+            let lo = v & 255
+            let hi = (v - lo) / 256
+            a_lo1[b - 16] = lo.to_u8()
+            a_hi1[b - 16] = (hi & 255).to_u8()
+        }
+        lo0[a] = std.simd.u8x16.from_array(a_lo0)
+        lo1[a] = std.simd.u8x16.from_array(a_lo1)
+        hi0[a] = std.simd.u8x16.from_array(a_hi0)
+        hi1[a] = std.simd.u8x16.from_array(a_hi1)
+    }
+    SwizzleTables { lo0, lo1, hi0, hi1 }
+}
+
+// Flush 16 lanes of batched (sum_lo, sum_hi) into i32 accumulator slice `acc[k..k+16]`.
+@overflow(wrap)
+priv fn flush_swizzle_16(mut acc: [i32], k: u64, sl: simd<i16, 16>, sh: simd<i16, 16>, bias: i32) {
+    let al = std.simd.i16x16.to_array(sl)
+    let ah = std.simd.i16x16.to_array(sh)
+    for u in 0u64..16 {
+        acc[k + u] += ((ah[u].to_i32() - bias) << 8) + al[u].to_i32()
+    }
+}
+
+// 4 i-rows x 16 j-rows AVX2 pshufb dense scoring over a j-tile [jb..jb+blen):
+// Batches up to 64 active dense columns per YMM flush (64*255 = 16,320 < 32,767, zero overflow!)
+// keeping sum_lo/sum_hi in 8 YMM registers for 64 columns -> ~8x faster than scalar sub32!
+@overflow(wrap)
+priv fn accum_dense_tile_simd4(
+    mut a0: [i32],
+    mut a1: [i32],
+    mut a2: [i32],
+    mut a3: [i32],
+    dcodes: [u8],
+    jb: u64,
+    blen: u64,
+    act_dbase: [u64],
+    act_c0: [u8],
+    act_c1: [u8],
+    act_c2: [u8],
+    act_c3: [u8],
+    swz: SwizzleTables,
+    sub32: [i32; 1024],
+) {
+    let n_act = act_dbase.len()
+    if n_act == 0 || a0.len() < blen || a1.len() < blen || a2.len() < blen || a3.len() < blen {
+        return
+    }
+    let flip80 = std.simd.u8x16.splat(0x80u8)
+    let zero16 = std.simd.i16x16.splat(0i16)
+    let vec_end = blen & 0xfffffffffffffff0u64
+
+    let b_lo: u64 = 0
+    while b_lo < n_act {
+        let b_hi = if b_lo + 64 < n_act { b_lo + 64 } else { n_act }
+        let batch_len = b_hi - b_lo
+        let bias = (batch_len * 128).to_i32()
+
+        let k: u64 = 0
+        while k < vec_end {
+            let sl0 = zero16; let sh0 = zero16
+            let sl1 = zero16; let sh1 = zero16
+            let sl2 = zero16; let sh2 = zero16
+            let sl3 = zero16; let sh3 = zero16
+            let jpos = jb + k
+
+            for ad in b_lo..b_hi {
+                let idx = std.simd.u8x16.load_slice(dcodes, act_dbase[ad] + jpos)
+                let idx_hi = idx ^ flip80
+                let c0 = act_c0[ad].to_u64()
+                let c1 = act_c1[ad].to_u64()
+                let c2 = act_c2[ad].to_u64()
+                let c3 = act_c3[ad].to_u64()
+
+                let l0 = std.simd.u8x16.swizzle(swz.lo0[c0], idx) | std.simd.u8x16.swizzle(swz.lo1[c0], idx_hi)
+                let h0 = (std.simd.u8x16.swizzle(swz.hi0[c0], idx) | std.simd.u8x16.swizzle(swz.hi1[c0], idx_hi)) ^ flip80
+                sl0 = std.simd.i16x16.wrapping_add(sl0, std.simd.i16x16.widen_u8(l0))
+                sh0 = std.simd.i16x16.wrapping_add(sh0, std.simd.i16x16.widen_u8(h0))
+
+                let l1 = std.simd.u8x16.swizzle(swz.lo0[c1], idx) | std.simd.u8x16.swizzle(swz.lo1[c1], idx_hi)
+                let h1 = (std.simd.u8x16.swizzle(swz.hi0[c1], idx) | std.simd.u8x16.swizzle(swz.hi1[c1], idx_hi)) ^ flip80
+                sl1 = std.simd.i16x16.wrapping_add(sl1, std.simd.i16x16.widen_u8(l1))
+                sh1 = std.simd.i16x16.wrapping_add(sh1, std.simd.i16x16.widen_u8(h1))
+
+                let l2 = std.simd.u8x16.swizzle(swz.lo0[c2], idx) | std.simd.u8x16.swizzle(swz.lo1[c2], idx_hi)
+                let h2 = (std.simd.u8x16.swizzle(swz.hi0[c2], idx) | std.simd.u8x16.swizzle(swz.hi1[c2], idx_hi)) ^ flip80
+                sl2 = std.simd.i16x16.wrapping_add(sl2, std.simd.i16x16.widen_u8(l2))
+                sh2 = std.simd.i16x16.wrapping_add(sh2, std.simd.i16x16.widen_u8(h2))
+
+                let l3 = std.simd.u8x16.swizzle(swz.lo0[c3], idx) | std.simd.u8x16.swizzle(swz.lo1[c3], idx_hi)
+                let h3 = (std.simd.u8x16.swizzle(swz.hi0[c3], idx) | std.simd.u8x16.swizzle(swz.hi1[c3], idx_hi)) ^ flip80
+                sl3 = std.simd.i16x16.wrapping_add(sl3, std.simd.i16x16.widen_u8(l3))
+                sh3 = std.simd.i16x16.wrapping_add(sh3, std.simd.i16x16.widen_u8(h3))
+            }
+
+            flush_swizzle_16(mut a0, k, sl0, sh0, bias)
+            flush_swizzle_16(mut a1, k, sl1, sh1, bias)
+            flush_swizzle_16(mut a2, k, sl2, sh2, bias)
+            flush_swizzle_16(mut a3, k, sl3, sh3, bias)
+            k += 16
+        }
+        b_lo = b_hi
+    }
+
+    // Scalar tail (< 16 remaining columns in this tile)
+    if vec_end < blen {
+        for ad in 0u64..n_act {
+            let dbase = act_dbase[ad] + jb
+            let b0 = act_c0[ad].to_u64() << 5
+            let b1 = act_c1[ad].to_u64() << 5
+            let b2 = act_c2[ad].to_u64() << 5
+            let b3 = act_c3[ad].to_u64() << 5
+            for k in vec_end..blen {
+                let cj = decode_dense_aa(dcodes[dbase + k])
+                a0[k] += sub32[(b0 | cj) & 1023]
+                a1[k] += sub32[(b1 | cj) & 1023]
+                a2[k] += sub32[(b2 | cj) & 1023]
+                a3[k] += sub32[(b3 | cj) & 1023]
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn emit_dist_value(acc_score: i32, runs: u64, pen: i64, bunbo: f64) -> f64 {
+    if bunbo == 0.0 { return 2.0 }
+    let d = (1.0 - (acc_score.to_i64() + runs.to_i64() * pen).to_f64() / bunbo) * 2.0
+    if d > 10.0 { 10.0 } else if d < 0.0 { 0.0 } else { d }
+}
+
+@overflow(wrap)
+priv fn compute_msa_slab_into(
+    idx: MsaIndex,
+    r_lo: u64,
+    r_hi: u64,
+    out_v: [std.sync.Atomic<u64>],
+    start_off: u64,
+) {
+    let n = idx.n
+    let max_rlen = if r_lo < n { n - 1 - r_lo } else { 0 }
+    let acc0 = Vec.filled<i32>(max_rlen, 0)
+    let acc1 = Vec.filled<i32>(max_rlen, 0)
+    let acc2 = Vec.filled<i32>(max_rlen, 0)
+    let acc3 = Vec.filled<i32>(max_rlen, 0)
+
+    let nalpha = idx.nalpha
+    let sub = idx.sub_i32.view_of()
+    let sub32 = build_sub32(sub, nalpha)
+    let swz = build_swizzle_tables(sub, nalpha)
+    let col_seq = idx.col_seq.view_of()
+    let col_code = idx.col_code.view_of()
+    let gwords = idx.gap_words.view_of()
+    let dcodes = idx.dense_enc.view_of()
+    let num_dense = idx.num_dense
+    let words = idx.words
+    let pen = idx.penalty
+    let ss_v = idx.self_scores.view_of()
+
+    let act_dbase = Vec.with_capacity<u64>(num_dense)
+    let act_c0 = Vec.with_capacity<u8>(num_dense)
+    let act_c1 = Vec.with_capacity<u8>(num_dense)
+    let act_c2 = Vec.with_capacity<u8>(num_dense)
+    let act_c3 = Vec.with_capacity<u8>(num_dense)
+
+    let pos: u64 = start_off
+    let i = r_lo
+
+    // Process 4 rows at a time when dense columns exist (AVX2 pshufb dense + branchless adc4 gap runs).
+    while num_dense > 0 && i + 4 <= r_hi && i + 4 < n {
+        let i0 = i
+        let i1 = i + 1
+        let i2 = i + 2
+        let i3 = i + 3
+        let rl0 = n - 1 - i0
+        let rl1 = n - 1 - i1
+        let rl2 = n - 1 - i2
+        let rl3 = n - 1 - i3
+        let tail_start = i + 4
+
+        for k in 0u64..rl0 { acc0[k] = 0 }
+        for k in 0u64..rl1 { acc1[k] = 0 }
+        for k in 0u64..rl2 { acc2[k] = 0 }
+        for k in 0u64..rl3 { acc3[k] = 0 }
+
+        // 1. Collect active dense columns and accumulate the 6 intra-tile pairs.
+        act_dbase.clear()
+        act_c0.clear()
+        act_c1.clear()
+        act_c2.clear()
+        act_c3.clear()
+        for d in 0u64..num_dense {
+            let dbase = d * n
+            let c0 = decode_dense_aa(dcodes[dbase + i0])
+            let c1 = decode_dense_aa(dcodes[dbase + i1])
+            let c2 = decode_dense_aa(dcodes[dbase + i2])
+            let c3 = decode_dense_aa(dcodes[dbase + i3])
+            if c0 == 20 && c1 == 20 && c2 == 20 && c3 == 20 { continue }
+            let b0 = c0 << 5
+            let b1 = c1 << 5
+            let b2 = c2 << 5
+            acc0[0] += sub32[(b0 | c1) & 1023]
+            acc0[1] += sub32[(b0 | c2) & 1023]
+            acc0[2] += sub32[(b0 | c3) & 1023]
+            acc1[0] += sub32[(b1 | c2) & 1023]
+            acc1[1] += sub32[(b1 | c3) & 1023]
+            acc2[0] += sub32[(b2 | c3) & 1023]
+            act_dbase.push(dbase)
+            act_c0.push(c0.to_u8())
+            act_c1.push(c1.to_u8())
+            act_c2.push(c2.to_u8())
+            act_c3.push(c3.to_u8())
+        }
+
+        // L1-blocked AVX2 pshufb streaming over j in [tail_start..n) in blocks of 1024.
+        let jb = tail_start
+        while jb < n {
+            let je = if jb + 1024 < n { jb + 1024 } else { n }
+            let blen = je - jb
+            let k3 = jb - tail_start
+            accum_dense_tile_simd4(
+                mut acc0.items.slice_mut(k3 + 3, k3 + 3 + blen),
+                mut acc1.items.slice_mut(k3 + 2, k3 + 2 + blen),
+                mut acc2.items.slice_mut(k3 + 1, k3 + 1 + blen),
+                mut acc3.items.slice_mut(k3, k3 + blen),
+                dcodes, jb, blen,
+                act_dbase.view_of(),
+                act_c0.view_of(), act_c1.view_of(), act_c2.view_of(), act_c3.view_of(),
+                swz, sub32,
+            )
+            jb = je
+        }
+
+        // 2. Sparse columns for each of the 4 rows
+        let rlo0 = idx.seq_res_off[i0]; let rhi0 = idx.seq_res_off[i0 + 1]
+        for r in rlo0..rhi0 {
+            let plo = idx.seq_res_next[r]; let phi = idx.seq_res_end[r]
+            let rbase = (idx.seq_res_code[r] & 31u8).to_u64() << 5
+            for p in plo..phi { acc0[col_seq[p].to_u64() - i0 - 1] += sub32[(rbase | (col_code[p] & 31u8).to_u64()) & 1023] }
+        }
+        let rlo1 = idx.seq_res_off[i1]; let rhi1 = idx.seq_res_off[i1 + 1]
+        for r in rlo1..rhi1 {
+            let plo = idx.seq_res_next[r]; let phi = idx.seq_res_end[r]
+            let rbase = (idx.seq_res_code[r] & 31u8).to_u64() << 5
+            for p in plo..phi { acc1[col_seq[p].to_u64() - i1 - 1] += sub32[(rbase | (col_code[p] & 31u8).to_u64()) & 1023] }
+        }
+        let rlo2 = idx.seq_res_off[i2]; let rhi2 = idx.seq_res_off[i2 + 1]
+        for r in rlo2..rhi2 {
+            let plo = idx.seq_res_next[r]; let phi = idx.seq_res_end[r]
+            let rbase = (idx.seq_res_code[r] & 31u8).to_u64() << 5
+            for p in plo..phi { acc2[col_seq[p].to_u64() - i2 - 1] += sub32[(rbase | (col_code[p] & 31u8).to_u64()) & 1023] }
+        }
+        let rlo3 = idx.seq_res_off[i3]; let rhi3 = idx.seq_res_off[i3 + 1]
+        for r in rlo3..rhi3 {
+            let plo = idx.seq_res_next[r]; let phi = idx.seq_res_end[r]
+            let rbase = (idx.seq_res_code[r] & 31u8).to_u64() << 5
+            for p in plo..phi { acc3[col_seq[p].to_u64() - i3 - 1] += sub32[(rbase | (col_code[p] & 31u8).to_u64()) & 1023] }
+        }
+
+        // 3. Emit exact distances with branchless bounds-check-free fused 4-row j loop
+        let p0 = pos; let p1 = p0 + rl0; let p2 = p1 + rl1; let p3 = p2 + rl2
+        let ss0 = ss_v[i0]; let ss1 = ss_v[i1]; let ss2 = ss_v[i2]; let ss3 = ss_v[i3]
+        let gb0 = i0 * words; let gb1 = i1 * words; let gb2 = i2 * words; let gb3 = i3 * words
+        let g0_sl = gwords[gb0..(gb0 + words)]
+        let g1_sl = gwords[gb1..(gb1 + words)]
+        let g2_sl = gwords[gb2..(gb2 + words)]
+        let g3_sl = gwords[gb3..(gb3 + words)]
+
+        hm_store_at(out_v, p0 + 0, emit_dist_value(acc0[0], count_gap_runs_adc(gwords, gb0, gb1, words), pen, if ss0 < ss1 { ss0 } else { ss1 }))
+        hm_store_at(out_v, p0 + 1, emit_dist_value(acc0[1], count_gap_runs_adc(gwords, gb0, gb2, words), pen, if ss0 < ss2 { ss0 } else { ss2 }))
+        hm_store_at(out_v, p0 + 2, emit_dist_value(acc0[2], count_gap_runs_adc(gwords, gb0, gb3, words), pen, if ss0 < ss3 { ss0 } else { ss3 }))
+        hm_store_at(out_v, p1 + 0, emit_dist_value(acc1[0], count_gap_runs_adc(gwords, gb1, gb2, words), pen, if ss1 < ss2 { ss1 } else { ss2 }))
+        hm_store_at(out_v, p1 + 1, emit_dist_value(acc1[1], count_gap_runs_adc(gwords, gb1, gb3, words), pen, if ss1 < ss3 { ss1 } else { ss3 }))
+        hm_store_at(out_v, p2 + 0, emit_dist_value(acc2[0], count_gap_runs_adc(gwords, gb2, gb3, words), pen, if ss2 < ss3 { ss2 } else { ss3 }))
+
+        let k3: u64 = 0
+        for j in tail_start..n {
+            let ssj = ss_v[j]
+            let gbj = j * words
+            let (r0, r1, r2, r3) = count_gap_runs_adc4_slices(g0_sl, g1_sl, g2_sl, g3_sl, gwords[gbj..(gbj + words)])
+            hm_store_at(out_v, p0 + k3 + 3, emit_dist_value(acc0[k3 + 3], r0, pen, if ss0 < ssj { ss0 } else { ssj }))
+            hm_store_at(out_v, p1 + k3 + 2, emit_dist_value(acc1[k3 + 2], r1, pen, if ss1 < ssj { ss1 } else { ssj }))
+            hm_store_at(out_v, p2 + k3 + 1, emit_dist_value(acc2[k3 + 1], r2, pen, if ss2 < ssj { ss2 } else { ssj }))
+            hm_store_at(out_v, p3 + k3, emit_dist_value(acc3[k3], r3, pen, if ss3 < ssj { ss3 } else { ssj }))
+            k3 += 1
+        }
+
+        pos = p3 + rl3
+        i += 4
+    }
+
+    // Remainder rows (or when no dense columns exist)
+    while i < r_hi {
+        let rlen = n - 1 - i
+        if rlen == 0 { i += 1; continue }
+        for k in 0u64..rlen { acc0[k] = 0 }
+
+        for d in 0u64..num_dense {
+            let dbase = d * n
+            let ci = decode_dense_aa(dcodes[dbase + i])
+            if ci == 20 { continue }
+            let bi = ci << 5
+            for k in 0u64..rlen {
+                let cj = decode_dense_aa(dcodes[dbase + i + 1 + k])
+                acc0[k] += sub32[(bi | cj) & 1023]
+            }
+        }
+
+        let rlo = idx.seq_res_off[i]
+        let rhi = idx.seq_res_off[i + 1]
+        for r in rlo..rhi {
+            let p_lo = idx.seq_res_next[r]
+            let p_hi = idx.seq_res_end[r]
+            let row_base = (idx.seq_res_code[r] & 31u8).to_u64() << 5
+            for p in p_lo..p_hi {
+                let j = col_seq[p].to_u64()
+                acc0[j - i - 1] += sub32[(row_base | (col_code[p] & 31u8).to_u64()) & 1023]
+            }
+        }
+
+        let ss1 = ss_v[i]
+        let gbase_i = i * words
+        for k in 0u64..rlen {
+            let j = i + 1 + k
+            let ss2 = ss_v[j]
+            let bunbo = if ss1 < ss2 { ss1 } else { ss2 }
+            let runs = count_gap_runs_adc(gwords, gbase_i, j * words, words)
+            hm_store_at(out_v, pos + k, emit_dist_value(acc0[k], runs, pen, bunbo))
+        }
+        pos += rlen
+        i += 1
+    }
+}
+
+priv fn compute_msa_distances(
+    aligned: [Vec<u8>],
+    scoring: Scoring,
+    threads: u64,
+    profile_stages: bool,
+) -> HalfMatrix needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let n = aligned.len()
+    let plan = build_slab_plan(n, threads)
+    if plan.num_slabs == 0 {
+        return HalfMatrix { n, data: Vec.new<std.sync.Atomic<u64>>(), off_of: plan.off_of }
+    }
+    let t0 = std.sys.Clock.now()
+    let idx = build_msa_index(aligned, scoring, threads)
+    let t1 = std.sys.Clock.now()
+    let data = std.Vec.zeroed_atomic_u64(plan.total_pairs)
+    let data_v = data.view_of()
+    let row_lo_v = plan.row_lo.view_of()
+    let row_hi_v = plan.row_hi.view_of()
+    let slab_off_v = plan.slab_off.view_of()
+    let conc = if threads > 0 { threads } else { 1 }
+    if plan.num_slabs > 1 && conc > 1 {
+        std.tasks.for_n_unordered(plan.num_slabs, conc, { s =>
+            compute_msa_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
+        })
+    } else {
+        for s in 0u64..plan.num_slabs {
+            compute_msa_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
+        }
+    }
+    let t2 = std.sys.Clock.now()
+    if profile_stages {
+        std.sys.Stdio.eprintln("[mafft-blood] msadist_detail index_ms=${(t1 - t0) / 1_000_000} slab_ms=${(t2 - t1) / 1_000_000} width=${idx.width} words=${idx.words} dense=${idx.num_dense}")
+    }
+    HalfMatrix { n, data, off_of: plan.off_of }
+}
+
+@overflow(wrap)
+priv fn naive_msa_distance_ref(seq1: [u8], seq2: [u8], scoring: Scoring) -> f64 {
+    let nalpha = scoring.nalphabets
+    let amap = scoring.amino_map
+    let sub = scoring.sub_i32.view_of()
+    let ss1: f64 = 0.0
+    for ch in seq1 {
+        if ch != '-' {
+            let c = amap[ch.to_u64()].to_u64()
+            if c < nalpha { ss1 += sub[c * nalpha + c].to_f64() }
+        }
+    }
+    let ss2: f64 = 0.0
+    for ch in seq2 {
+        if ch != '-' {
+            let c = amap[ch.to_u64()].to_u64()
+            if c < nalpha { ss2 += sub[c * nalpha + c].to_f64() }
+        }
+    }
+    let bunbo = if ss1 < ss2 { ss1 } else { ss2 }
+    if bunbo == 0.0 { return 2.0 }
+
+    let s1 = Vec.new<u8>()
+    let s2 = Vec.new<u8>()
+    let len = if seq1.len() < seq2.len() { seq1.len() } else { seq2.len() }
+    for k in 0u64..len {
+        if seq1[k] != '-' || seq2[k] != '-' {
+            s1.push(seq1[k])
+            s2.push(seq2[k])
+        }
+    }
+    let score: f64 = 0.0
+    let pen = scoring.gap_open_f64
+    let k: u64 = 0
+    while k < s1.len() {
+        if s1[k] == '-' {
+            score += pen
+            while k < s1.len() && s1[k] == '-' { k += 1 }
+            continue
+        }
+        if s2[k] == '-' {
+            score += pen
+            while k < s1.len() && s2[k] == '-' { k += 1 }
+            continue
+        }
+        let a = amap[s1[k].to_u64()].to_u64()
+        let b = amap[s2[k].to_u64()].to_u64()
+        if a < nalpha && b < nalpha { score += sub[a * nalpha + b].to_f64() }
+        k += 1
+    }
+    let d = (1.0 - score / bunbo) * 2.0
+    if d > 10.0 { d = 10.0 }
+    if d < 0.0 { d = 0.0 }
+    d
+}
