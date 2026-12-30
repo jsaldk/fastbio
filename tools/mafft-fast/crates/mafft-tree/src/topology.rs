@@ -110,9 +110,160 @@ impl Topology {
     }
 }
 
+/// Compact child reference in a guide tree: either a leaf sequence or an
+/// earlier internal merge step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeChild {
+    Leaf(u32),
+    Node(u32),
+}
+
+/// One merge step stored in O(1) space without duplicating member lists.
+#[derive(Debug, Clone, Copy)]
+pub struct CompactStep {
+    pub left_child: TreeChild,
+    pub right_child: TreeChild,
+    /// First leaf in the left subtree (`left[0]` in [`JoinStep`]).
+    pub left_rep: u32,
+    /// First leaf in the right subtree (`right[0]` in [`JoinStep`]).
+    pub right_rep: u32,
+    pub left_size: u32,
+    pub right_size: u32,
+    pub left_length: f64,
+    pub right_length: f64,
+}
+
+/// O(N) guide-tree representation replacing per-step member list copies.
+#[derive(Debug, Clone)]
+pub struct CompactTree {
+    pub steps: Vec<CompactStep>,
+    pub nseq: usize,
+}
+
+impl CompactTree {
+    pub fn new(nseq: usize) -> Self {
+        Self {
+            steps: Vec::with_capacity(nseq.saturating_sub(1)),
+            nseq,
+        }
+    }
+
+    pub fn num_steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.steps.len() + 1 == self.nseq
+    }
+
+    /// Compute the DFS leaf order and contiguous leaf slice ranges `(lo, hi)`
+    /// for each step's left and right subtrees in O(N) time and space.
+    ///
+    /// For every step `s`, `&dfs_leaves[left_ranges[s].0..left_ranges[s].1]`
+    /// is element-for-element identical to `JoinStep::left`, and likewise for
+    /// `right_ranges[s]`.
+    pub fn dfs_leaves_and_ranges(&self) -> (Vec<usize>, Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        let nsteps = self.steps.len();
+        if self.nseq <= 1 || nsteps == 0 {
+            return ((0..self.nseq).collect(), Vec::new(), Vec::new());
+        }
+        let mut leaves = vec![0usize; self.nseq];
+        let mut left_ranges = vec![(0usize, 0usize); nsteps];
+        let mut right_ranges = vec![(0usize, 0usize); nsteps];
+        let mut stack: Vec<(TreeChild, usize)> = Vec::with_capacity(64);
+        stack.push((TreeChild::Node((nsteps - 1) as u32), 0));
+        while let Some((child, start)) = stack.pop() {
+            match child {
+                TreeChild::Leaf(id) => {
+                    leaves[start] = id as usize;
+                }
+                TreeChild::Node(idx) => {
+                    let s = idx as usize;
+                    let step = &self.steps[s];
+                    let lsize = step.left_size as usize;
+                    let rsize = step.right_size as usize;
+                    left_ranges[s] = (start, start + lsize);
+                    right_ranges[s] = (start + lsize, start + lsize + rsize);
+                    stack.push((step.right_child, start + lsize));
+                    stack.push((step.left_child, start));
+                }
+            }
+        }
+        (leaves, left_ranges, right_ranges)
+    }
+
+    /// Sequence indices in tree-DFS order, matching [`Topology::dfs_order`].
+    pub fn dfs_order(&self) -> Vec<usize> {
+        self.dfs_leaves_and_ranges().0
+    }
+
+    /// Materialize the legacy [`Topology`] with explicit member vectors.
+    pub fn to_topology(&self) -> Topology {
+        if self.nseq <= 1 || self.steps.is_empty() {
+            return Topology::new(self.nseq);
+        }
+        let (leaves, left_ranges, right_ranges) = self.dfs_leaves_and_ranges();
+        let mut topo = Topology::new(self.nseq);
+        for (s, step) in self.steps.iter().enumerate() {
+            let (l0, l1) = left_ranges[s];
+            let (r0, r1) = right_ranges[s];
+            topo.steps.push(JoinStep {
+                left: leaves[l0..l1].to_vec(),
+                right: leaves[r0..r1].to_vec(),
+                left_length: step.left_length,
+                right_length: step.right_length,
+            });
+        }
+        topo
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_tree_matches_topology_dfs_and_members() {
+        let mut ct = CompactTree::new(4);
+        ct.steps.push(CompactStep {
+            left_child: TreeChild::Leaf(0),
+            right_child: TreeChild::Leaf(2),
+            left_rep: 0,
+            right_rep: 2,
+            left_size: 1,
+            right_size: 1,
+            left_length: 0.1,
+            right_length: 0.2,
+        });
+        ct.steps.push(CompactStep {
+            left_child: TreeChild::Leaf(1),
+            right_child: TreeChild::Leaf(3),
+            left_rep: 1,
+            right_rep: 3,
+            left_size: 1,
+            right_size: 1,
+            left_length: 0.3,
+            right_length: 0.4,
+        });
+        ct.steps.push(CompactStep {
+            left_child: TreeChild::Node(0),
+            right_child: TreeChild::Node(1),
+            left_rep: 0,
+            right_rep: 1,
+            left_size: 2,
+            right_size: 2,
+            left_length: 0.5,
+            right_length: 0.6,
+        });
+        assert!(ct.is_complete());
+        assert_eq!(ct.dfs_order(), vec![0, 2, 1, 3]);
+        let topo = ct.to_topology();
+        assert_eq!(topo.dfs_order(), vec![0, 2, 1, 3]);
+        assert_eq!(topo.steps[2].left, vec![0, 2]);
+        assert_eq!(topo.steps[2].right, vec![1, 3]);
+        assert_eq!(topo.steps[2].left_length, 0.5);
+        assert_eq!(topo.steps[2].right_length, 0.6);
+    }
 
     #[test]
     fn empty_topology() {

@@ -25,36 +25,54 @@ pub struct Candidate {
 pub fn get_top_candidates(correlation: &[f64], n: usize) -> Vec<Candidate> {
     let nlen2 = correlation.len();
     let nlen4 = nlen2 / 2;
-
-    let mut scores = correlation.to_vec();
-    let mut candidates = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        // C's `getKouho` (fftFunctions.c:104-114) uses a strict `>` comparison
-        // when scanning the correlation array — so among tied peaks, the
-        // FIRST (smallest-index) wins. `Iterator::max_by` returns the LAST
-        // among equals, which inverts the tie-break and shifts FFT anchors
-        // by one column on inputs whose normalized matrix lands two
-        // correlation peaks within FP rounding distance (e.g. `--bl 50` step
-        // 33, `--jtt 100` FFT, `--tm * (FFT)`).
-        let mut best_idx = 0usize;
-        let mut best_score = f64::NEG_INFINITY;
-        for (i, &s) in scores.iter().enumerate() {
-            if s > best_score {
-                best_idx = i;
-                best_score = s;
-            }
-        }
-
-        // Suppress this peak
-        scores[best_idx] = f64::NEG_INFINITY;
-
-        candidates.push(Candidate {
-            lag: best_idx as i32 - nlen4 as i32,
-            score: best_score,
-        });
+    if n == 0 {
+        return Vec::new();
     }
 
+    // Single-pass bounded top-n selection (descending score, smallest index on
+    // ties, matching C's `getKouho` / `getKouho_fast` in fftFunctions.c:
+    // cutoff `> -9999.9`, and once eligible entries are exhausted repeat the
+    // last selected index, or 0 if none).
+    const KOUHO_FLOOR: f64 = -9999.9;
+    let mut top: Vec<(usize, f64)> = Vec::with_capacity(n + 1);
+    let mut min_score = KOUHO_FLOOR;
+    for (i, &s) in correlation.iter().enumerate() {
+        if !(s > KOUHO_FLOOR) {
+            continue;
+        }
+        if top.len() == n && !(s > min_score) {
+            continue;
+        }
+        // Insert keeping descending score, ascending index on equal score.
+        let pos = top
+            .iter()
+            .position(|&(idx, sc)| s > sc || (s == sc && i < idx))
+            .unwrap_or(top.len());
+        if pos < n {
+            if top.len() == n {
+                top.pop();
+            }
+            top.insert(pos, (i, s));
+            if top.len() == n {
+                min_score = top[n - 1].1;
+            }
+        }
+    }
+
+    let last_idx = top.last().map(|&(idx, _)| idx).unwrap_or(0);
+    let mut candidates = Vec::with_capacity(n);
+    for (idx, score) in top {
+        candidates.push(Candidate {
+            lag: idx as i32 - nlen4 as i32,
+            score,
+        });
+    }
+    while candidates.len() < n {
+        candidates.push(Candidate {
+            lag: last_idx as i32 - nlen4 as i32,
+            score: KOUHO_FLOOR,
+        });
+    }
     candidates
 }
 
@@ -83,5 +101,16 @@ mod tests {
         corr[64] = 1.0; // exactly at midpoint → lag 0
         let cands = get_top_candidates(&corr, 1);
         assert_eq!(cands[0].lag, 0);
+    }
+
+    #[test]
+    fn respects_c_floor_and_repeats_last_when_exhausted() {
+        // C `getKouho` ignores entries <= -9999.9 and repeats the last chosen
+        // index once all eligible entries have been emitted.
+        let corr = vec![-20000.0, 5.0, -10000.0, 2.0];
+        let cands = get_top_candidates(&corr, 4);
+        let lags: Vec<i32> = cands.iter().map(|c| c.lag).collect();
+        // nlen2 = 4, nlen4 = 2: idx 1 -> -1, idx 3 -> +1, then repeat idx 3 -> +1
+        assert_eq!(lags, vec![-1, 1, 1, 1]);
     }
 }

@@ -4,7 +4,8 @@
 /// and `weightFromABranch()` from treeOperation.c (per-branch weights).
 
 use mafft_types::fp::fmadd;
-use crate::topology::Topology;
+use rayon::prelude::*;
+use crate::topology::{CompactTree, Topology, TreeChild};
 
 /// Small constant added to all weights to prevent zero weights.
 const GETA: f64 = 0.001;
@@ -53,6 +54,80 @@ pub fn sequence_weights(topo: &Topology) -> Vec<f64> {
     // length of `nan` or `inf` makes every weight NaN. `total > 0` is
     // false for NaN, which used to skip the division and leave infinities
     // in the vector.
+    if total > 0.0 || total.is_nan() {
+        for w in &mut rootnode {
+            *w /= total;
+        }
+    }
+    if let Ok(f) = std::env::var("RS_WEIGHTS") {
+        use std::io::Write;
+        if let Ok(mut fp) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+            for (i, w) in rootnode.iter().enumerate() {
+                let _ = writeln!(fp, "weight[{}]={:.18e}", i, w);
+            }
+            let _ = writeln!(fp, "---");
+        }
+    }
+    rootnode
+}
+
+/// Compute sequence weights from a [`CompactTree`] in O(N * min(depth, 1075))
+/// time and O(N) memory, bit-for-bit identical to [`sequence_weights`].
+pub fn sequence_weights_compact(tree: &CompactTree) -> Vec<f64> {
+    let n = tree.nseq;
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+
+    let nsteps = tree.steps.len();
+    let mut leaf_parent: Vec<Option<(u32, u8)>> = vec![None; n];
+    let mut node_parent: Vec<Option<(u32, u8)>> = vec![None; nsteps];
+    let mut all_nonneg_finite = true;
+    for (idx, step) in tree.steps.iter().enumerate() {
+        let s = idx as u32;
+        if !(step.left_length >= 0.0 && step.left_length.is_finite()
+            && step.right_length >= 0.0 && step.right_length.is_finite())
+        {
+            all_nonneg_finite = false;
+        }
+        match step.left_child {
+            TreeChild::Leaf(l) => leaf_parent[l as usize] = Some((s, 0)),
+            TreeChild::Node(c) => node_parent[c as usize] = Some((s, 0)),
+        }
+        match step.right_child {
+            TreeChild::Leaf(l) => leaf_parent[l as usize] = Some((s, 1)),
+            TreeChild::Node(c) => node_parent[c as usize] = Some((s, 1)),
+        }
+    }
+
+    let leaf_weight = |s: usize| -> f64 {
+        let mut w = 0.0f64;
+        let mut e = 1.0f64;
+        let mut cur = leaf_parent[s];
+        while let Some((step_idx, side)) = cur {
+            let step = &tree.steps[step_idx as usize];
+            let len = if side == 0 { step.left_length } else { step.right_length };
+            w += len * e;
+            e *= 0.5;
+            if all_nonneg_finite && e == 0.0 && w.is_sign_positive() {
+                break;
+            }
+            cur = node_parent[step_idx as usize];
+        }
+        w + GETA
+    };
+
+    let mut rootnode: Vec<f64> = if n > 4096 && rayon::current_num_threads() > 1 {
+        (0..n).into_par_iter().map(leaf_weight).collect()
+    } else {
+        (0..n).map(leaf_weight).collect()
+    };
+
+    // Sum sequentially in 0..n order to match `sequence_weights` bit-for-bit.
+    let total: f64 = rootnode.iter().sum();
     if total > 0.0 || total.is_nan() {
         for w in &mut rootnode {
             *w /= total;
@@ -562,6 +637,31 @@ mod tests {
     fn single_sequence() {
         let w = sequence_weights(&Topology::new(1));
         assert_eq!(w, vec![1.0]);
+        assert_eq!(sequence_weights_compact(&CompactTree::new(1)), vec![1.0]);
+    }
+
+    #[test]
+    fn compact_weights_bit_identical_to_topology_weights() {
+        use crate::distance::DistanceMatrix;
+        use crate::musclesupg::{musclesupg_compact, ClusterMethod};
+        let mut state = 0x517cc1b727220a95u64;
+        for n in [2usize, 5, 17, 64] {
+            let mut dm = DistanceMatrix::new(n);
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    dm.set(i, j, ((state >> 33) as f64) / ((1u64 << 31) as f64));
+                }
+            }
+            let ct = musclesupg_compact(&dm, ClusterMethod::default());
+            let topo = ct.to_topology();
+            let w1 = sequence_weights(&topo);
+            let w2 = sequence_weights_compact(&ct);
+            assert_eq!(w1.len(), w2.len());
+            for (a, b) in w1.iter().zip(&w2) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
     }
 
     #[test]

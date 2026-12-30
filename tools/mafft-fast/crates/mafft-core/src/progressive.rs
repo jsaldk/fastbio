@@ -14,10 +14,45 @@
 // `Vec<usize>`).
 use mafft_types::fp::fmadd;
 use mafft_types::SeqName;
+use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
-use mafft_align::{profile_align, pairwise_align11_ex, fft_profile_align, Profile, GapModel, AlignOp, FftAlignParams};
-use mafft_tree::{Topology, sequence_weights, compute_distfromtip};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use mafft_align::{
+    fft_pairwise_align11, fft_profile_align, fft_profile_align_ref, pairwise_align11_ex,
+    profile_align, AlignOp, FftAlignParams, GapModel, Profile,
+};
+use mafft_tree::{CompactTree, Topology, TreeChild, sequence_weights, sequence_weights_compact, compute_distfromtip};
 use mafft_types::ScoringContext;
+
+/// Shared container of alignment rows allowing parallel progressive merges of
+/// disjoint subtrees to read and overwrite their own leaf indices in-place
+/// without copying or allocating O(N) row vectors per task.
+struct SyncRows(Vec<UnsafeCell<Vec<u8>>>);
+
+// SAFETY: Callers guarantee that concurrently executing merges access strictly
+// disjoint leaf subsets and that within each merge all reads of a leaf row
+// finish before that leaf row is overwritten.
+unsafe impl Sync for SyncRows {}
+
+impl SyncRows {
+    fn new(seqs: Vec<Vec<u8>>) -> Self {
+        Self(seqs.into_iter().map(UnsafeCell::new).collect())
+    }
+
+    #[inline]
+    unsafe fn row(&self, idx: usize) -> &[u8] {
+        unsafe { &*self.0[idx].get() }
+    }
+
+    #[inline]
+    unsafe fn set_row(&self, idx: usize, val: Vec<u8>) {
+        unsafe { *self.0[idx].get() = val; }
+    }
+
+    fn into_inner(self) -> Vec<Vec<u8>> {
+        self.0.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
 
 /// C `mltaln9.c::dist2offset`: offset = min(0, dist*0.5 - specificityconsideration).
 /// `dist` is `2 * distfromtip` so the result is `min(0, distfromtip - sc)`.
@@ -78,6 +113,9 @@ pub struct MultipleAlignment {
     /// when alignment completes; `None` for paths that don't track it
     /// (e.g. tests building an `MultipleAlignment` directly).
     pub guide_tree: Option<mafft_tree::Topology>,
+    /// Compact O(N) guide tree populated by the fast FFT-NS-2 path so
+    /// `--treeout` and `--reorder` do not need to materialize O(N²) member lists.
+    pub compact_guide_tree: Option<mafft_tree::CompactTree>,
     /// Aligned MSA after the FIRST retree pass, BEFORE the final pass
     /// rebuilds the guide tree and re-aligns. C MAFFT's `--parttree`
     /// runs `splittbfast` twice and feeds CALL 1's output (`pre_1`) to
@@ -245,12 +283,12 @@ pub(crate) fn progressive_align_mergeoralign(
     let nseq = sequences.len();
     if nseq == 0 {
         return MultipleAlignment {
-            sequences: Vec::new(), names: Vec::new(), score: 0.0, step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            sequences: Vec::new(), names: Vec::new(), score: 0.0, step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
     }
     if nseq == 1 {
         return MultipleAlignment {
-            sequences: sequences.to_vec(), names: names.to_vec(), score: 0.0, step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            sequences: sequences.to_vec(), names: names.to_vec(), score: 0.0, step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
     }
 
@@ -609,7 +647,7 @@ pub(crate) fn progressive_align_mergeoralign(
 
     MultipleAlignment {
         sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
-        guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+        guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
     }
 }
 
@@ -1429,12 +1467,12 @@ pub fn progressive_align_full_c_compat_ex(
     let nseq = sequences.len();
     if nseq == 0 {
         return MultipleAlignment {
-            sequences: Vec::new(), names: Vec::new(), score: 0.0, step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            sequences: Vec::new(), names: Vec::new(), score: 0.0, step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
     }
     if nseq == 1 {
         return MultipleAlignment {
-            sequences: sequences.to_vec(), names: names.to_vec(), score: 0.0, step_trace: Vec::new(), guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            sequences: sequences.to_vec(), names: names.to_vec(), score: 0.0, step_trace: Vec::new(), guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
         };
     }
 
@@ -1596,28 +1634,20 @@ pub fn progressive_align_full_c_compat_ex(
             if wave.is_empty() {
                 break;
             }
-            // Each task owns its members' rows for the duration of the
-            // wave (moved out here, moved back below), so no row is
-            // copied on the way in or out.
-            let tasks: Vec<(usize, bool, BTreeMap<Vec<usize>, CachedProfile>, Vec<Vec<u8>>)> = wave
+            // Run wave steps in-place on `SyncRows` without cloning or allocating
+            // `vec![Vec::new(); nseq]` per task (disjoint subtrees touch disjoint indices).
+            let tasks: Vec<(usize, bool, Option<Profile>, Option<Profile>)> = wave
                 .iter()
                 .map(|&step_idx| {
                     let step = &topology.steps[step_idx];
-                    let mut local = BTreeMap::new();
-                    for key in [sorted_key(&step.left), sorted_key(&step.right)] {
-                        if let Some(entry) = profile_cache.remove(&key) {
-                            local.insert(key, entry);
-                        }
-                    }
-                    let mut rows: Vec<Vec<u8>> = vec![Vec::new(); nseq];
-                    for &i in step.left.iter().chain(&step.right) {
-                        rows[i] = std::mem::take(&mut aligned[i]);
-                    }
+                    let c1 = profile_cache.remove(&sorted_key(&step.left)).map(|c| c.profile);
+                    let c2 = profile_cache.remove(&sorted_key(&step.right)).map(|c| c.profile);
                     let switched = switch_at.is_some_and(|at| step_idx >= at);
-                    (step_idx, switched, local, rows)
+                    (step_idx, switched, c1, c2)
                 })
                 .collect();
-            let merge_one = |(step_idx, switched, mut local, mut rows): (usize, bool, BTreeMap<Vec<usize>, CachedProfile>, Vec<Vec<u8>>)| {
+            let sync_rows = SyncRows::new(std::mem::take(&mut aligned));
+            let merge_one = |(step_idx, switched, c1, c2): (usize, bool, Option<Profile>, Option<Profile>)| {
                 let step = &topology.steps[step_idx];
                 let step_scoring: &ScoringContext = if unalign_level > 0.0 {
                     &dyn_scoring[step_idx]
@@ -1626,12 +1656,16 @@ pub fn progressive_align_full_c_compat_ex(
                 };
                 // `force_fft || (use_fft && ffttry)` (`disttbfast.c:2859`).
                 let fft_step = use_fft && step_fft[step_idx];
-                let score = merge_step_cached(
-                    &step.left, &step.right, &mut rows, &weights, step_scoring, &gap, fft_step,
-                    &mut local, constraints, penalize_term_gaps, memsave_dp, false,
-                    use_cache, b'-', switched && !fft_step, switched && fft_step,
-                );
-                (step_idx, score, rows, local)
+                let step_fft_ctx = FftPassCtx::new(step_scoring);
+                // SAFETY: all steps in `wave` operate on disjoint leaf subsets.
+                let (score, merged_prof) = unsafe {
+                    merge_step_sync(
+                        &step.left, &step.right, &sync_rows, &weights, step_scoring, &step_fft_ctx, &gap, fft_step,
+                        c1, c2, constraints, penalize_term_gaps, memsave_dp,
+                        use_cache, b'-', switched && !fft_step, switched && fft_step,
+                    )
+                };
+                (step_idx, score, merged_prof)
             };
             use rayon::prelude::*;
             let results: Vec<_> = if tasks.len() > 1 {
@@ -1639,12 +1673,15 @@ pub fn progressive_align_full_c_compat_ex(
             } else {
                 tasks.into_iter().map(merge_one).collect()
             };
-            for (step_idx, score, mut rows, local) in results {
+            aligned = sync_rows.into_inner();
+            for (step_idx, score, merged_prof) in results {
                 let step = &topology.steps[step_idx];
-                for &i in step.left.iter().chain(&step.right) {
-                    aligned[i] = std::mem::take(&mut rows[i]);
+                if let Some(prof) = merged_prof {
+                    let mut merged_key = step.left.clone();
+                    merged_key.extend_from_slice(&step.right);
+                    merged_key.sort();
+                    profile_cache.insert(merged_key, CachedProfile { profile: prof });
                 }
-                profile_cache.extend(local);
                 let width = aligned[step.left[0]].len().max(aligned[step.right[0]].len());
                 slots[step_idx] = Some(StepTrace {
                     clus1: step.left.len(),
@@ -1669,7 +1706,7 @@ pub fn progressive_align_full_c_compat_ex(
             }
             return MultipleAlignment {
                 sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
-                guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+                guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
             };
         }
     }
@@ -1818,7 +1855,1384 @@ pub fn progressive_align_full_c_compat_ex(
     let step_trace: Vec<StepTrace> = slots.into_iter().map(|t| t.expect("every step merged")).collect();
     MultipleAlignment {
         sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
-        guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+        guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+    }
+}
+
+/// Deferred gap-insertion table attached to an internal guide-tree node (`lazygap.h`).
+struct LzOp {
+    gt: Vec<u8>,
+    lin: usize,
+    lout: usize,
+}
+
+/// Compose an outer gap table `comp` (length `lcomp`, expecting `op.lout` non-gap
+/// columns) with an inner deferred operation `op` (`op.lin -> op.lout`).
+fn lz_compose(comp: &[u8], op: &LzOp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(comp.len());
+    let mut q = 0usize;
+    for &g in comp {
+        if g == b'-' {
+            out.push(b'-');
+        } else {
+            out.push(op.gt[q]);
+            q += 1;
+        }
+    }
+    debug_assert_eq!(q, op.lout);
+    out
+}
+
+/// Lock-free per-step deferred gap state (`lazygap` from `yih0nk/fast-mafft` v10).
+///
+/// Safety invariant: every tree step `s` has exclusive ownership of its own slot
+/// `s` and the entire subtrees of its completed children `c0`, `c1` while `s` is
+/// executing, so no locks are needed for reads, deferrals, or materialization.
+struct SyncLzState {
+    op: Vec<UnsafeCell<Option<LzOp>>>,
+    stale: Vec<UnsafeCell<bool>>,
+    len: Vec<UnsafeCell<usize>>,
+    shadow: Option<SyncRows>,
+}
+
+unsafe impl Sync for SyncLzState {}
+
+impl SyncLzState {
+    fn new(nsteps: usize, initial_seqs: &[Vec<u8>], check: bool) -> Self {
+        Self {
+            op: (0..nsteps).map(|_| UnsafeCell::new(None)).collect(),
+            stale: (0..nsteps).map(|_| UnsafeCell::new(false)).collect(),
+            len: (0..nsteps).map(|_| UnsafeCell::new(0)).collect(),
+            shadow: check.then(|| SyncRows::new(initial_seqs.to_vec())),
+        }
+    }
+
+    #[inline]
+    unsafe fn is_stale(&self, step: usize) -> bool {
+        unsafe { *self.stale[step].get() }
+    }
+
+    #[inline]
+    unsafe fn set_stale(&self, step: usize, v: bool) {
+        unsafe { *self.stale[step].get() = v; }
+    }
+
+    #[inline]
+    unsafe fn len(&self, step: usize) -> usize {
+        unsafe { *self.len[step].get() }
+    }
+
+    #[inline]
+    unsafe fn set_len(&self, step: usize, v: usize) {
+        unsafe { *self.len[step].get() = v; }
+    }
+
+    #[inline]
+    unsafe fn set_op(&self, step: usize, op: LzOp) {
+        unsafe { *self.op[step].get() = Some(op); }
+    }
+
+    #[inline]
+    unsafe fn take_op(&self, step: usize) -> Option<LzOp> {
+        unsafe { (*self.op[step].get()).take() }
+    }
+
+    unsafe fn check_rows(&self, group: &[usize], rows: &SyncRows, ctx: &str, step_idx: usize) {
+        if let Some(ref sh) = self.shadow {
+            for &leaf in group {
+                let real = unsafe { rows.row(leaf) };
+                let exp = unsafe { sh.row(leaf) };
+                assert_eq!(
+                    real, exp,
+                    "FASTBIO_MAFFT_LAZYCHECK mismatch ({ctx}) at step {step_idx}, leaf {leaf} (real_len={}, exp_len={})",
+                    real.len(), exp.len()
+                );
+            }
+        }
+    }
+
+    unsafe fn update_shadow_side(
+        &self,
+        group: &[usize],
+        ops: &[AlignOp],
+        first: bool,
+        new_width: usize,
+        new_gap_char: u8,
+    ) {
+        if let Some(ref sh) = self.shadow {
+            let old_w = unsafe { sh.row(group[0]).len() };
+            if new_width == old_w {
+                return;
+            }
+            let runs = merge_copy_runs(ops, first);
+            for &leaf in group {
+                let nw = rebuild_row(unsafe { sh.row(leaf) }, &runs, new_width, new_gap_char);
+                unsafe { sh.set_row(leaf, nw); }
+            }
+        }
+    }
+
+    /// Materialize every deferred gap table inside `root_step`'s subtree,
+    /// composing per-row tables top-down and applying each leaf's composed
+    /// table once in parallel via `DpHelpPool` (`dphelp_for`) with two-phase
+    /// allocation to avoid glibc arena contention.
+    unsafe fn materialize(&self, root_step: usize, tree: &CompactTree, rows: &SyncRows) {
+        if !unsafe { self.is_stale(root_step) } {
+            return;
+        }
+        struct Frame {
+            node: usize,
+            table_idx: Option<usize>,
+            lin: usize,
+        }
+        struct App {
+            row: usize,
+            table_idx: usize,
+            lin: usize,
+            lout: usize,
+        }
+        let mut tables: Vec<Vec<u8>> = Vec::new();
+        let mut stk: Vec<Frame> = Vec::with_capacity(64);
+        let mut apps: Vec<App> = Vec::with_capacity(64);
+        stk.push(Frame { node: root_step, table_idx: None, lin: 0 });
+        while let Some(f) = stk.pop() {
+            unsafe { self.set_stale(f.node, false); }
+            let step = &tree.steps[f.node];
+            for child in [step.left_child, step.right_child] {
+                let mut tidx = f.table_idx;
+                let mut lin = f.lin;
+                match child {
+                    TreeChild::Node(c_u32) => {
+                        let c = c_u32 as usize;
+                        if let Some(op) = unsafe { self.take_op(c) } {
+                            lin = op.lin;
+                            tidx = match tidx {
+                                None => {
+                                    let id = tables.len();
+                                    tables.push(op.gt);
+                                    Some(id)
+                                }
+                                Some(parent_id) => {
+                                    let composed = lz_compose(&tables[parent_id], &op);
+                                    let id = tables.len();
+                                    tables.push(composed);
+                                    Some(id)
+                                }
+                            };
+                        }
+                        if tidx.is_some() || unsafe { self.is_stale(c) } {
+                            stk.push(Frame { node: c, table_idx: tidx, lin });
+                        }
+                    }
+                    TreeChild::Leaf(leaf_u32) => {
+                        if let Some(id) = tidx {
+                            let lout = tables[id].len();
+                            apps.push(App {
+                                row: leaf_u32 as usize,
+                                table_idx: id,
+                                lin,
+                                lout,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if apps.is_empty() {
+            return;
+        }
+        struct SyncBufs(Vec<UnsafeCell<Vec<u8>>>);
+        unsafe impl Sync for SyncBufs {}
+        impl SyncBufs {
+            #[inline]
+            unsafe fn get_mut(&self, idx: usize) -> &mut Vec<u8> {
+                unsafe { &mut *self.0[idx].get() }
+            }
+        }
+        let total_bytes: usize = apps.iter().map(|a| a.lout).sum();
+        let new_bufs = SyncBufs(
+            apps.iter()
+                .map(|a| UnsafeCell::new(Vec::with_capacity(a.lout)))
+                .collect(),
+        );
+        let apply_slice = |lo: usize, hi: usize| {
+            for k in lo..hi {
+                let a = &apps[k];
+                let gt = &tables[a.table_idx];
+                let old = unsafe { rows.row(a.row) };
+                debug_assert_eq!(
+                    old.len(),
+                    a.lin,
+                    "lazygap: row {} len {} != expected lin {}",
+                    a.row,
+                    old.len(),
+                    a.lin
+                );
+                let avail = old.len();
+                let dst = unsafe { new_bufs.get_mut(k) };
+                let dst_ptr = dst.as_mut_ptr();
+                let mut q = 0usize;
+                for (p, &g) in gt.iter().enumerate() {
+                    unsafe {
+                        *dst_ptr.add(p) = if g == b'-' {
+                            b'-'
+                        } else if q < avail {
+                            let ch = *old.get_unchecked(q);
+                            q += 1;
+                            ch
+                        } else {
+                            b'-'
+                        };
+                    }
+                }
+                unsafe { dst.set_len(a.lout); }
+            }
+        };
+        let chunk = (apps.len() / 64).max(16);
+        mafft_align::dphelp::dphelp_for(
+            apps.len(),
+            chunk,
+            total_bytes as f64,
+            4_000_000.0,
+            apply_slice,
+        );
+        for (a, cell) in apps.iter().zip(new_bufs.0) {
+            unsafe { rows.set_row(a.row, cell.into_inner()); }
+        }
+    }
+}
+
+/// Lock-free per-step profile cache and trace slots for disjoint-subtree
+/// progressive workers (each slot written by its step and consumed only by its
+/// unique parent after atomic child-count release/acquire synchronization).
+struct SyncSlots<T>(Vec<UnsafeCell<Option<T>>>);
+unsafe impl<T: Send> Sync for SyncSlots<T> {}
+
+impl<T> SyncSlots<T> {
+    fn new_none(n: usize) -> Self {
+        Self((0..n).map(|_| UnsafeCell::new(None)).collect())
+    }
+
+    #[inline]
+    unsafe fn take(&self, idx: usize) -> Option<T> {
+        unsafe { (*self.0[idx].get()).take() }
+    }
+
+    #[inline]
+    unsafe fn set(&self, idx: usize, val: Option<T>) {
+        unsafe { *self.0[idx].get() = val; }
+    }
+
+    fn into_inner(self) -> Vec<Option<T>> {
+        self.0.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
+fn lazygap_enabled() -> bool {
+    !matches!(
+        std::env::var("FASTBIO_MAFFT_LAZYGAP").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+fn lazygap_check() -> bool {
+    matches!(std::env::var("FASTBIO_MAFFT_LAZYCHECK").as_deref(), Ok("1"))
+}
+
+fn sched_wave_fallback() -> bool {
+    matches!(std::env::var("FASTBIO_MAFFT_SCHED").as_deref(), Ok("wave"))
+}
+
+fn fft11_enabled() -> bool {
+    !matches!(
+        std::env::var("FASTBIO_MAFFT_FFT11").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+/// Precomputed per-pass FFT scoring constants hoisted out of the per-merge
+/// loop (eliminating 29 `Vec` allocations per merge step across 90k+ merges).
+struct FftPassCtx {
+    site_matrix: Vec<Vec<f64>>,
+    property_channels: Option<(Vec<f64>, Vec<f64>)>,
+    segment_params: mafft_fft::SegmentParams,
+    fft11: bool,
+}
+
+impl FftPassCtx {
+    fn new(scoring: &ScoringContext) -> Self {
+        let property_channels = if scoring.seq_type.is_nucleotide() {
+            None
+        } else {
+            let nscored = scoring.nscoredalphabets;
+            let mut polarity_by_idx = vec![0.0f64; nscored];
+            let mut volume_by_idx = vec![0.0f64; nscored];
+            for ch in 0u16..256 {
+                let idx = scoring.amino_map[ch as usize] as usize;
+                if idx < nscored {
+                    polarity_by_idx[idx] = scoring.polarity[ch as usize];
+                    volume_by_idx[idx] = scoring.volume[ch as usize];
+                }
+            }
+            Some((polarity_by_idx, volume_by_idx))
+        };
+        Self {
+            site_matrix: mafft_align::matrix_i32_to_f64(&scoring.fft_matrix),
+            property_channels,
+            segment_params: if scoring.seq_type.is_nucleotide() {
+                mafft_fft::SegmentParams::dna()
+            } else {
+                mafft_fft::SegmentParams::protein()
+            },
+            fft11: fft11_enabled(),
+        }
+    }
+
+    #[inline]
+    fn prop_refs(&self) -> Option<(&[f64], &[f64])> {
+        self.property_channels
+            .as_ref()
+            .map(|(p, v)| (p.as_slice(), v.as_slice()))
+    }
+}
+
+/// Compute `fast-mafft` v10 critical-path priorities (`size * lmax + 3 * l0 * l1`,
+/// summed bottom-up to root) for every step of a [`CompactTree`].
+fn compute_step_priorities(
+    tree: &CompactTree,
+    sequences: &[Vec<u8>],
+    parent_of: &[Option<usize>],
+) -> Vec<f64> {
+    let nsteps = tree.steps.len();
+    let mut lmax = vec![0.0f64; nsteps];
+    let mut prio = vec![0.0f64; nsteps];
+    for (s, step) in tree.steps.iter().enumerate() {
+        let l0 = match step.left_child {
+            TreeChild::Leaf(leaf) => sequences[leaf as usize].len() as f64,
+            TreeChild::Node(c) => lmax[c as usize],
+        };
+        let l1 = match step.right_child {
+            TreeChild::Leaf(leaf) => sequences[leaf as usize].len() as f64,
+            TreeChild::Node(c) => lmax[c as usize],
+        };
+        lmax[s] = l0.max(l1);
+        let size = (step.left_size + step.right_size) as f64;
+        prio[s] = size * lmax[s] + 3.0 * l0 * l1;
+    }
+    for s in (0..nsteps).rev() {
+        if let Some(p) = parent_of[s] {
+            prio[s] += prio[p];
+        }
+    }
+    prio
+}
+
+/// O(N)-space progressive alignment driven directly by a [`CompactTree`].
+///
+/// Eliminates O(N²) member vectors, BTreeMap profile caches, per-task row
+/// arrays, and `horizon`-induced serialization on standard alignments (while
+/// aborting and falling back to exact step-order `alg='M'` switching whenever
+/// any alignment exceeds `DISTTBFAST_MEMSAVE_LEN` columns). Uses the unified
+/// critical-path [`mafft_align::dphelp::DpHelpPool`] scheduler + idle-worker
+/// tiled DP + deferred gap insertion (`lazygap`).
+#[allow(clippy::too_many_arguments)]
+pub fn progressive_align_compact(
+    sequences: &[Vec<u8>],
+    names: &[SeqName],
+    tree: &CompactTree,
+    scoring: &ScoringContext,
+    use_fft: bool,
+    shift_penalty: Option<f64>,
+    penalize_term_gaps: bool,
+    weights_override: Option<&[f64]>,
+    legacy_gap_cost: bool,
+    memsave_dp: bool,
+    use_cache: bool,
+    mut long_alg_m: Option<&mut bool>,
+    fft_rep_len: Option<&mut Vec<i32>>,
+) -> MultipleAlignment {
+    let nseq = sequences.len();
+    if nseq == 0 {
+        return MultipleAlignment {
+            sequences: Vec::new(), names: Vec::new(), score: 0.0, step_trace: Vec::new(),
+            guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+        };
+    }
+    if nseq == 1 {
+        return MultipleAlignment {
+            sequences: sequences.to_vec(), names: names.to_vec(), score: 0.0, step_trace: Vec::new(),
+            guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+        };
+    }
+
+    let weights = match weights_override {
+        Some(w) => w.to_vec(),
+        None => sequence_weights_compact(tree),
+    };
+    let nsteps = tree.steps.len();
+    let (dfs_leaves, left_ranges, right_ranges) = tree.dfs_leaves_and_ranges();
+
+    let mut gap = GapModel::new(scoring.gap.open as f64, scoring.gap.extend as f64)
+        .with_legacy_gap_cost(legacy_gap_cost);
+    if let Some(shift) = shift_penalty {
+        gap = gap.with_shift(shift);
+    }
+
+    let step_fft: Vec<bool> = match fft_rep_len {
+        Some(nlen) => fft_try_schedule_compact(tree, nlen),
+        None => vec![true; nsteps],
+    };
+
+    let long_enabled = long_alg_m.is_some();
+    let seeded = long_alg_m.as_deref().is_some_and(|&f| f);
+    let lz_on = lazygap_enabled();
+    let lz_chk = lz_on && lazygap_check();
+    let fft_ctx = FftPassCtx::new(scoring);
+
+    // Critical-path ready-queue scheduler + unified DpHelpPool + lazygap.
+    // Falls back to the exact serial loop below if any step triggers >30,000-col
+    // `alg='M'` switching. (`FASTBIO_MAFFT_SCHED=wave` restores wave scheduling for A/B.)
+    if mafft_align::parallel_enabled() && nsteps > 1 && !sched_wave_fallback() {
+        let mut parent_of: Vec<Option<usize>> = vec![None; nsteps];
+        let mut rem_init: Vec<u8> = vec![0u8; nsteps];
+        for (s, step) in tree.steps.iter().enumerate() {
+            let mut kids = 0u8;
+            if let TreeChild::Node(c) = step.left_child {
+                parent_of[c as usize] = Some(s);
+                kids += 1;
+            }
+            if let TreeChild::Node(c) = step.right_child {
+                parent_of[c as usize] = Some(s);
+                kids += 1;
+            }
+            rem_init[s] = kids;
+        }
+        let prios = compute_step_priorities(tree, sequences, &parent_of);
+        let rem_children: Vec<AtomicU8> = rem_init.iter().map(|&k| AtomicU8::new(k)).collect();
+        let nthreads = rayon::current_num_threads();
+        let pool = mafft_align::dphelp::DpHelpPool::new(nsteps, nthreads);
+        for (s, &kids) in rem_init.iter().enumerate() {
+            if kids == 0 {
+                pool.push_ready_initial(s, prios[s]);
+            }
+        }
+
+        let sync_rows = SyncRows::new(sequences.to_vec());
+        let profile_cache: SyncSlots<Profile> = SyncSlots::new_none(nsteps);
+        let slots: SyncSlots<StepTrace> = SyncSlots::new_none(nsteps);
+        let lz = SyncLzState::new(nsteps, sequences, lz_chk);
+        let hit_long = AtomicBool::new(false);
+        let check_long = long_enabled && !seeded;
+
+        let run_worker = || {
+            let _guard = mafft_align::dphelp::PoolGuard::install(&pool);
+            while let mafft_align::dphelp::WorkerAction::Step(step_idx) = pool.next_step() {
+                if check_long && hit_long.load(Ordering::Acquire) {
+                    pool.abort();
+                    break;
+                }
+                mafft_align::dphelp::set_current_step_prio(prios[step_idx]);
+                let step = &tree.steps[step_idx];
+                let (l0, l1) = left_ranges[step_idx];
+                let (r0, r1) = right_ranges[step_idx];
+                let g1 = &dfs_leaves[l0..l1];
+                let g2 = &dfs_leaves[r0..r1];
+
+                let c1 = match step.left_child {
+                    TreeChild::Node(k) => unsafe { profile_cache.take(k as usize) },
+                    TreeChild::Leaf(_) => None,
+                };
+                let c2 = match step.right_child {
+                    TreeChild::Node(k) => unsafe { profile_cache.take(k as usize) },
+                    TreeChild::Leaf(_) => None,
+                };
+
+                let len1 = match step.left_child {
+                    TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+                    TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
+                };
+                let len2 = match step.right_child {
+                    TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+                    TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
+                };
+                if check_long && (len1 > DISTTBFAST_MEMSAVE_LEN || len2 > DISTTBFAST_MEMSAVE_LEN) {
+                    hit_long.store(true, Ordering::Release);
+                    pool.abort();
+                    break;
+                }
+
+                let fft_step = use_fft && step_fft[step_idx];
+                let msalign_even_pairs = seeded && !fft_step;
+                let udpari_long = seeded && fft_step;
+
+                let (score, merged_prof, width) = unsafe {
+                    merge_step_sync_lazy(
+                        step_idx, step, g1, g2, len1, len2,
+                        tree, &sync_rows, &lz, lz_on,
+                        &weights, scoring, &fft_ctx, &gap, fft_step,
+                        c1, c2, None, penalize_term_gaps,
+                        memsave_dp || msalign_even_pairs,
+                        use_cache, b'-', msalign_even_pairs, udpari_long,
+                    )
+                };
+                unsafe {
+                    profile_cache.set(step_idx, merged_prof);
+                    slots.set(
+                        step_idx,
+                        Some(StepTrace {
+                            clus1: step.left_size as usize,
+                            clus2: step.right_size as usize,
+                            width,
+                            score,
+                        }),
+                    );
+                }
+
+                let newly_ready = if let Some(p) = parent_of[step_idx] {
+                    if rem_children[p].fetch_sub(1, Ordering::AcqRel) == 1 {
+                        Some((p, prios[p]))
+                    } else {
+                        None
+                    }
+                } else {
+                    // Root step finished: materialize all deferred gaps while
+                    // all sibling workers are still idle in `DpHelpPool`!
+                    if lz_on {
+                        unsafe { lz.materialize(step_idx, tree, &sync_rows); }
+                        if lz_chk {
+                            unsafe {
+                                lz.check_rows(g1, &sync_rows, "root_mat_g1", step_idx);
+                                lz.check_rows(g2, &sync_rows, "root_mat_g2", step_idx);
+                            }
+                        }
+                    }
+                    None
+                };
+                pool.complete_step(newly_ready);
+            }
+        };
+
+        std::thread::scope(|s| {
+            for _ in 1..nthreads {
+                s.spawn(run_worker);
+            }
+            run_worker();
+        });
+
+        if !(check_long && hit_long.load(Ordering::Acquire)) {
+            let mut aligned = sync_rows.into_inner();
+            let step_trace: Vec<StepTrace> = slots
+                .into_inner()
+                .into_iter()
+                .map(|t| t.expect("every step merged"))
+                .collect();
+            let last_score = step_trace.last().map_or(0.0, |t| t.score);
+            let max_width = aligned.iter().map(|s| s.len()).max().unwrap_or(0);
+            for seq in &mut aligned {
+                seq.resize(max_width, b'-');
+            }
+            return MultipleAlignment {
+                sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
+                guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            };
+        }
+    }
+
+    // Legacy wave-parallel path (only when FASTBIO_MAFFT_SCHED=wave for A/B).
+    if mafft_align::parallel_enabled() && nsteps > 1 && sched_wave_fallback() {
+        let mut parent_of: Vec<Option<usize>> = vec![None; nsteps];
+        let mut rem_children: Vec<u8> = vec![0u8; nsteps];
+        let mut ready: Vec<usize> = Vec::with_capacity(nseq / 2);
+        for (s, step) in tree.steps.iter().enumerate() {
+            let mut kids = 0u8;
+            if let TreeChild::Node(c) = step.left_child {
+                parent_of[c as usize] = Some(s);
+                kids += 1;
+            }
+            if let TreeChild::Node(c) = step.right_child {
+                parent_of[c as usize] = Some(s);
+                kids += 1;
+            }
+            rem_children[s] = kids;
+            if kids == 0 {
+                ready.push(s);
+            }
+        }
+
+        let sync_rows = SyncRows::new(sequences.to_vec());
+        let mut profile_cache: Vec<Option<Profile>> = vec![None; nsteps];
+        let mut slots: Vec<Option<StepTrace>> = vec![None; nsteps];
+        let hit_long = AtomicBool::new(false);
+        let check_long = long_enabled && !seeded;
+
+        let mut next_ready: Vec<usize> = Vec::new();
+        while !ready.is_empty() && !hit_long.load(Ordering::Relaxed) {
+            let tasks: Vec<(usize, Option<Profile>, Option<Profile>)> = ready
+                .iter()
+                .map(|&step_idx| {
+                    let step = &tree.steps[step_idx];
+                    let c1 = match step.left_child {
+                        TreeChild::Node(k) => profile_cache[k as usize].take(),
+                        TreeChild::Leaf(_) => None,
+                    };
+                    let c2 = match step.right_child {
+                        TreeChild::Node(k) => profile_cache[k as usize].take(),
+                        TreeChild::Leaf(_) => None,
+                    };
+                    (step_idx, c1, c2)
+                })
+                .collect();
+
+            let merge_one = |(step_idx, c1, c2): (usize, Option<Profile>, Option<Profile>)| {
+                if check_long && hit_long.load(Ordering::Relaxed) {
+                    return (step_idx, 0.0, None, 0usize);
+                }
+                let step = &tree.steps[step_idx];
+                let (l0, l1) = left_ranges[step_idx];
+                let (r0, r1) = right_ranges[step_idx];
+                let g1 = &dfs_leaves[l0..l1];
+                let g2 = &dfs_leaves[r0..r1];
+                if check_long {
+                    // SAFETY: g1 and g2 are exclusively owned by this step.
+                    let (len1, len2) = unsafe {
+                        (sync_rows.row(g1[0]).len(), sync_rows.row(g2[0]).len())
+                    };
+                    if len1 > DISTTBFAST_MEMSAVE_LEN || len2 > DISTTBFAST_MEMSAVE_LEN {
+                        hit_long.store(true, Ordering::Relaxed);
+                        return (step_idx, 0.0, None, 0usize);
+                    }
+                }
+                let fft_step = use_fft && step_fft[step_idx];
+                let msalign_even_pairs = seeded && !fft_step;
+                let udpari_long = seeded && fft_step;
+                // SAFETY: every ready step operates on a strictly disjoint leaf range.
+                let (score, merged_prof) = unsafe {
+                    merge_step_sync(
+                        g1, g2, &sync_rows, &weights, scoring, &fft_ctx, &gap, fft_step,
+                        c1, c2, None, penalize_term_gaps, memsave_dp || msalign_even_pairs,
+                        use_cache, b'-', msalign_even_pairs, udpari_long,
+                    )
+                };
+                let width = unsafe { sync_rows.row(step.left_rep as usize).len() };
+                (step_idx, score, merged_prof, width)
+            };
+
+            use rayon::prelude::*;
+            let results: Vec<_> = if tasks.len() > 1 {
+                tasks.into_par_iter().map(merge_one).collect()
+            } else {
+                tasks.into_iter().map(merge_one).collect()
+            };
+
+            if check_long && hit_long.load(Ordering::Relaxed) {
+                break;
+            }
+
+            next_ready.clear();
+            for (step_idx, score, merged_prof, width) in results {
+                let step = &tree.steps[step_idx];
+                profile_cache[step_idx] = merged_prof;
+                slots[step_idx] = Some(StepTrace {
+                    clus1: step.left_size as usize,
+                    clus2: step.right_size as usize,
+                    width,
+                    score,
+                });
+                if let Some(p) = parent_of[step_idx] {
+                    rem_children[p] -= 1;
+                    if rem_children[p] == 0 {
+                        next_ready.push(p);
+                    }
+                }
+            }
+            std::mem::swap(&mut ready, &mut next_ready);
+        }
+
+        if !(check_long && hit_long.load(Ordering::Relaxed)) {
+            let mut aligned = sync_rows.into_inner();
+            let step_trace: Vec<StepTrace> = slots.into_iter().map(|t| t.expect("every step merged")).collect();
+            let last_score = step_trace.last().map_or(0.0, |t| t.score);
+            let max_width = aligned.iter().map(|s| s.len()).max().unwrap_or(0);
+            for seq in &mut aligned {
+                seq.resize(max_width, b'-');
+            }
+            return MultipleAlignment {
+                sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
+                guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+            };
+        }
+    }
+
+    // Exact serial path (single-threaded, or after >30,000-col `alg='M'` trigger),
+    // also leveraging `lazygap` deferred gap insertion so 1-thread runs avoid O(N²) copies.
+    let sync_rows = SyncRows::new(sequences.to_vec());
+    let lz = SyncLzState::new(nsteps, sequences, lz_chk);
+    let mut profile_cache: Vec<Option<Profile>> = vec![None; nsteps];
+    let mut step_trace: Vec<StepTrace> = Vec::with_capacity(nsteps);
+    let mut last_score = 0.0;
+    for (step_idx, step) in tree.steps.iter().enumerate() {
+        let (l0, l1) = left_ranges[step_idx];
+        let (r0, r1) = right_ranges[step_idx];
+        let g1 = &dfs_leaves[l0..l1];
+        let g2 = &dfs_leaves[r0..r1];
+        let len1 = match step.left_child {
+            TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+            TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
+        };
+        let len2 = match step.right_child {
+            TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+            TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
+        };
+        if let Some(flag) = long_alg_m.as_deref_mut() {
+            if !*flag && (len1 > DISTTBFAST_MEMSAVE_LEN || len2 > DISTTBFAST_MEMSAVE_LEN) {
+                *flag = true;
+            }
+        }
+        let long_m = long_alg_m.as_deref().is_some_and(|&f| f);
+        let fft_step = use_fft && step_fft[step_idx];
+        let msalign_even_pairs = long_m && !fft_step;
+        let udpari_long = long_m && fft_step;
+        let c1 = match step.left_child {
+            TreeChild::Node(k) => profile_cache[k as usize].take(),
+            TreeChild::Leaf(_) => None,
+        };
+        let c2 = match step.right_child {
+            TreeChild::Node(k) => profile_cache[k as usize].take(),
+            TreeChild::Leaf(_) => None,
+        };
+        let (score, merged_prof, width) = unsafe {
+            merge_step_sync_lazy(
+                step_idx, step, g1, g2, len1, len2,
+                tree, &sync_rows, &lz, lz_on,
+                &weights, scoring, &fft_ctx, &gap, fft_step,
+                c1, c2, None, penalize_term_gaps,
+                memsave_dp || msalign_even_pairs,
+                use_cache, b'-', msalign_even_pairs, udpari_long,
+            )
+        };
+        profile_cache[step_idx] = merged_prof;
+        last_score = score;
+        step_trace.push(StepTrace {
+            clus1: step.left_size as usize,
+            clus2: step.right_size as usize,
+            width,
+            score,
+        });
+    }
+    if lz_on && nsteps > 0 {
+        unsafe { lz.materialize(nsteps - 1, tree, &sync_rows); }
+        if lz_chk {
+            let all_leaves: Vec<usize> = (0..nseq).collect();
+            unsafe { lz.check_rows(&all_leaves, &sync_rows, "serial_root_mat", nsteps - 1); }
+        }
+    }
+    let mut aligned = sync_rows.into_inner();
+    let max_width = aligned.iter().map(|s| s.len()).max().unwrap_or(0);
+    for seq in &mut aligned {
+        seq.resize(max_width, b'-');
+    }
+    MultipleAlignment {
+        sequences: aligned, names: names.to_vec(), score: last_score, step_trace,
+        guide_tree: None, compact_guide_tree: None, first_pass_sequences: None, distance_matrix: None,
+    }
+}
+
+/// Core merge step with deferred gap insertion (`lazygap`) and no-op copy skip.
+///
+/// # Safety
+/// The caller must guarantee exclusive access to `step_idx`, all nodes in the
+/// subtrees of `step.left_child` and `step.right_child`, and every leaf in
+/// `group1 ∪ group2`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge_step_sync_lazy(
+    step_idx: usize,
+    step: &mafft_tree::CompactStep,
+    group1: &[usize],
+    group2: &[usize],
+    len1: usize,
+    len2: usize,
+    tree: &CompactTree,
+    rows: &SyncRows,
+    lz: &SyncLzState,
+    lz_on: bool,
+    weights: &[f64],
+    scoring: &ScoringContext,
+    fft_ctx: &FftPassCtx,
+    gap: &GapModel,
+    use_fft: bool,
+    cached1: Option<Profile>,
+    cached2: Option<Profile>,
+    constraints: Option<&mafft_types::LocalHomologyTable>,
+    penalize_term_gaps: bool,
+    memsave_dp: bool,
+    use_cache: bool,
+    new_gap_char: u8,
+    msalign_even_pairs: bool,
+    udpari_long: bool,
+) -> (f64, Option<Profile>, usize) {
+    // Ultra-fast 1-vs-1 path: mirrors C `Falign.c:1690` (`clus1 == 1 && clus2 == 1`
+    // -> `G__align11`) and skips `Profile::from_aligned` / `DenseCpmx2` completely!
+    if group1.len() == 1
+        && group2.len() == 1
+        && !msalign_even_pairs
+        && !udpari_long
+        && constraints.is_none()
+        && (!use_fft || fft_ctx.fft11)
+    {
+        let i1 = group1[0];
+        let i2 = group2[0];
+        let s1 = unsafe { rows.row(i1) };
+        let s2 = unsafe { rows.row(i2) };
+        let aln = if use_fft && weights[i1].is_finite() && weights[i2].is_finite() {
+            fft_pairwise_align11(
+                s1, s2,
+                &scoring.consweight_matrix,
+                &fft_ctx.site_matrix,
+                &scoring.amino_map,
+                scoring.nalphabets,
+                fft_ctx.prop_refs(),
+                &fft_ctx.segment_params,
+                gap,
+                penalize_term_gaps,
+                penalize_term_gaps,
+            )
+        } else {
+            pairwise_align11_ex(
+                s1, s2,
+                &scoring.consweight_matrix, &scoring.amino_map,
+                scoring.gap.open as f64, scoring.gap.extend as f64,
+                penalize_term_gaps, penalize_term_gaps,
+            )
+        };
+        let new_width = aln.operations.len();
+        unsafe {
+            lz.update_shadow_side(group1, &aln.operations, true, new_width, new_gap_char);
+            lz.update_shadow_side(group2, &aln.operations, false, new_width, new_gap_char);
+            lz.set_len(step_idx, new_width);
+            lz.set_stale(step_idx, false);
+        }
+        if new_width != len1 {
+            let runs1 = merge_copy_runs(&aln.operations, true);
+            let r1 = rebuild_row(s1, &runs1, new_width, new_gap_char);
+            unsafe { rows.set_row(i1, r1); }
+        }
+        if new_width != len2 {
+            let runs2 = merge_copy_runs(&aln.operations, false);
+            let r2 = rebuild_row(s2, &runs2, new_width, new_gap_char);
+            unsafe { rows.set_row(i2, r2); }
+        }
+        return (aln.score, None, new_width);
+    }
+
+    let try_cache = use_cache && !use_fft;
+    let from_cache1 = try_cache && cached1.is_some();
+    let from_cache2 = try_cache && cached2.is_some();
+
+    let mut stale0 = match step.left_child {
+        TreeChild::Node(k) => lz_on && unsafe { lz.is_stale(k as usize) },
+        TreeChild::Leaf(_) => false,
+    };
+    let mut stale1 = match step.right_child {
+        TreeChild::Node(k) => lz_on && unsafe { lz.is_stale(k as usize) },
+        TreeChild::Leaf(_) => false,
+    };
+
+    // Any side whose rows will be read (i.e. not satisfied by a cached profile)
+    // must be materialized before profile construction / alignment.
+    if stale0 && !from_cache1 {
+        if let TreeChild::Node(k) = step.left_child {
+            unsafe { lz.materialize(k as usize, tree, rows); }
+            stale0 = false;
+            unsafe { lz.check_rows(group1, rows, "mat_side0", step_idx); }
+        }
+    }
+    if stale1 && !from_cache2 {
+        if let TreeChild::Node(k) = step.right_child {
+            unsafe { lz.materialize(k as usize, tree, rows); }
+            stale1 = false;
+            unsafe { lz.check_rows(group2, rows, "mat_side1", step_idx); }
+        }
+    }
+    if !stale0 {
+        unsafe { lz.check_rows(group1, rows, "cur_side0", step_idx); }
+    }
+    if !stale1 {
+        unsafe { lz.check_rows(group2, rows, "cur_side1", step_idx); }
+    }
+
+    let raw_sum = |group: &[usize]| group.iter().map(|&i| weights[i]).fold(0.0f64, |a, b| a + b);
+    let eff1 = raw_sum(group1);
+    let eff2 = raw_sum(group2);
+    let prof1 = if let Some(p) = cached1.filter(|_| try_cache) {
+        p
+    } else {
+        unsafe { build_profile_from_sync(group1, rows, weights, scoring) }
+    };
+    let prof2 = if let Some(p) = cached2.filter(|_| try_cache) {
+        p
+    } else {
+        unsafe { build_profile_from_sync(group2, rows, weights, scoring) }
+    };
+
+    let aln = if msalign_even_pairs {
+        mafft_align::msalignmm(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if use_fft
+        && group1.len() == 1
+        && group2.len() == 1
+        && constraints.is_none()
+        && (!weights[group1[0]].is_finite() || !weights[group2[0]].is_finite())
+    {
+        let s1 = unsafe { rows.row(group1[0]) };
+        let s2 = unsafe { rows.row(group2[0]) };
+        pairwise_align11_ex(
+            s1, s2,
+            &scoring.consweight_matrix, &scoring.amino_map,
+            scoring.gap.open as f64, scoring.gap.extend as f64,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if !use_fft && group1.len() == 1 && group2.len() == 1 && constraints.is_none() {
+        let s1 = unsafe { rows.row(group1[0]) };
+        let s2 = unsafe { rows.row(group2[0]) };
+        pairwise_align11_ex(
+            s1, s2,
+            &scoring.consweight_matrix, &scoring.amino_map,
+            scoring.gap.open as f64, scoring.gap.extend as f64,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if use_fft {
+        let total_eff = mafft_align::fft_total_eff(
+            &normalized_group_weights(group1, weights),
+            &normalized_group_weights(group2, weights),
+        );
+        let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff1: normalized_group_weights(group1, weights),
+            rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff2: normalized_group_weights(group2, weights),
+        });
+        fft_profile_align_ref(
+            &prof1, &prof2,
+            &scoring.consweight_matrix,
+            &fft_ctx.site_matrix,
+            fft_ctx.prop_refs(),
+            &fft_ctx.segment_params,
+            gap,
+            penalize_term_gaps,
+            penalize_term_gaps,
+            total_eff,
+            udpari_long,
+            nuc_rows.as_ref(),
+        )
+    } else if let Some(table) = constraints {
+        let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        const MINIMUM_WEIGHT: f64 = 0.00001;
+        let w1: Vec<f64> = group1.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
+        let w2: Vec<f64> = group2.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
+        let s1: f64 = w1.iter().sum();
+        let s2: f64 = w2.iter().sum();
+        let w1n: Vec<f64> = if s1 > 0.0 { w1.iter().map(|w| w / s1).collect() } else { vec![1.0; group1.len()] };
+        let w2n: Vec<f64> = if s2 > 0.0 { w2.iter().map(|w| w / s2).collect() } else { vec![1.0; group2.len()] };
+        let (lg1, lg2) = (prof1.length, prof2.length);
+        let mut imp_buf = mafft_align::take_imp_pool();
+        mafft_align::build_imp_matrix_flat_into(
+            &mut imp_buf,
+            table,
+            group1, group2,
+            &g1_seq_refs, &g2_seq_refs,
+            &w1n, &w2n,
+            lg1, lg2,
+            mafft_align::FASTATHRESHOLD_DEFAULT,
+        );
+        let imp = mafft_align::ImpMtx::Flat { data: &imp_buf[..lg1 * lg2], rows: lg1, cols: lg2 };
+        let aln = mafft_align::profile_align_imp_view(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps, Some(imp),
+            false, mafft_align::BoundaryFreqs::default(), None,
+        );
+        mafft_align::return_imp_pool(imp_buf);
+        aln
+    } else if memsave_dp {
+        mafft_align::msalignmm(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else {
+        profile_align(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    };
+
+    let new_width = aln.operations.len();
+    let total_eff = eff1 + eff2;
+    let combined_seqs = group1.len() + group2.len();
+    let will_cache = try_cache && total_eff > 0.0 && combined_seqs > 20;
+
+    let defer0 = lz_on
+        && new_gap_char == b'-'
+        && matches!(step.left_child, TreeChild::Node(_))
+        && (stale0 || will_cache);
+    let defer1 = lz_on
+        && new_gap_char == b'-'
+        && matches!(step.right_child, TreeChild::Node(_))
+        && (stale1 || will_cache);
+
+    let need_gt1 = will_cache || (defer0 && new_width > len1);
+    let need_gt2 = will_cache || (defer1 && new_width > len2);
+    let mut gaptable1 = if need_gt1 { Vec::with_capacity(new_width) } else { Vec::new() };
+    let mut gaptable2 = if need_gt2 { Vec::with_capacity(new_width) } else { Vec::new() };
+    if need_gt1 || need_gt2 {
+        for op in &aln.operations {
+            match op {
+                AlignOp::Match => {
+                    if need_gt1 { gaptable1.push(b'o'); }
+                    if need_gt2 { gaptable2.push(b'o'); }
+                }
+                AlignOp::Delete => {
+                    if need_gt1 { gaptable1.push(b'o'); }
+                    if need_gt2 { gaptable2.push(b'-'); }
+                }
+                AlignOp::Insert => {
+                    if need_gt1 { gaptable1.push(b'-'); }
+                    if need_gt2 { gaptable2.push(b'o'); }
+                }
+            }
+        }
+    }
+
+    let merged_prof = if will_cache {
+        let norm_sum = |group: &[usize]| {
+            normalized_group_weights(group, weights).iter().fold(0.0f64, |a, b| a + b)
+        };
+        let blend_eff1 = norm_sum(group1) * eff1 / total_eff;
+        let blend_eff2 = norm_sum(group2) * eff2 / total_eff;
+        let zeros1 = vec![0.0f64; prof1.ogcp.len().max(prof1.fgcp.len())];
+        let zeros2 = vec![0.0f64; prof2.ogcp.len().max(prof2.fgcp.len())];
+        let scratch1 = msalign_even_pairs && from_cache1;
+        let scratch2 = msalign_even_pairs && from_cache2;
+        Some(blend_profiles_with_counts(
+            &prof1, &prof2,
+            blend_eff1, blend_eff2,
+            &gaptable1, &gaptable2,
+            scoring.nalphabets,
+            [
+                if scratch1 { &zeros1 } else { &prof1.ogcp },
+                if scratch1 { &zeros1 } else { &prof1.fgcp },
+                if scratch2 { &zeros2 } else { &prof2.ogcp },
+                if scratch2 { &zeros2 } else { &prof2.fgcp },
+            ],
+        ))
+    } else {
+        None
+    };
+
+    unsafe {
+        lz.update_shadow_side(group1, &aln.operations, true, new_width, new_gap_char);
+        lz.update_shadow_side(group2, &aln.operations, false, new_width, new_gap_char);
+        lz.set_len(step_idx, new_width);
+    }
+
+    let side0_stale = if new_width == len1 {
+        stale0
+    } else if defer0 {
+        if let TreeChild::Node(k) = step.left_child {
+            unsafe {
+                lz.set_op(k as usize, LzOp { gt: gaptable1, lin: len1, lout: new_width });
+            }
+            true
+        } else {
+            unreachable!()
+        }
+    } else {
+        let runs1 = merge_copy_runs(&aln.operations, true);
+        let new_seqs_g1 = unsafe { rebuild_rows_sync(group1, rows, &runs1, new_width, new_gap_char) };
+        for (&idx, row) in group1.iter().zip(new_seqs_g1) {
+            unsafe { rows.set_row(idx, row); }
+        }
+        false
+    };
+
+    let side1_stale = if new_width == len2 {
+        stale1
+    } else if defer1 {
+        if let TreeChild::Node(k) = step.right_child {
+            unsafe {
+                lz.set_op(k as usize, LzOp { gt: gaptable2, lin: len2, lout: new_width });
+            }
+            true
+        } else {
+            unreachable!()
+        }
+    } else {
+        let runs2 = merge_copy_runs(&aln.operations, false);
+        let new_seqs_g2 = unsafe { rebuild_rows_sync(group2, rows, &runs2, new_width, new_gap_char) };
+        for (&idx, row) in group2.iter().zip(new_seqs_g2) {
+            unsafe { rows.set_row(idx, row); }
+        }
+        false
+    };
+
+    unsafe { lz.set_stale(step_idx, side0_stale || side1_stale); }
+
+    (aln.score, merged_prof, new_width)
+}
+
+/// Core merge step operating in-place on `SyncRows` and taking owned child
+/// cached profiles directly (zero profile cloning, zero O(N) row array copies).
+///
+/// # Safety
+/// The caller must guarantee exclusive access to every leaf index in
+/// `group1 ∪ group2` across all concurrently running merges.
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge_step_sync(
+    group1: &[usize],
+    group2: &[usize],
+    rows: &SyncRows,
+    weights: &[f64],
+    scoring: &ScoringContext,
+    fft_ctx: &FftPassCtx,
+    gap: &GapModel,
+    use_fft: bool,
+    cached1: Option<Profile>,
+    cached2: Option<Profile>,
+    constraints: Option<&mafft_types::LocalHomologyTable>,
+    penalize_term_gaps: bool,
+    memsave_dp: bool,
+    use_cache: bool,
+    new_gap_char: u8,
+    msalign_even_pairs: bool,
+    udpari_long: bool,
+) -> (f64, Option<Profile>) {
+    let try_cache = use_cache && !use_fft;
+    let raw_sum = |group: &[usize]| group.iter().map(|&i| weights[i]).fold(0.0f64, |a, b| a + b);
+    let eff1 = raw_sum(group1);
+    let eff2 = raw_sum(group2);
+    let from_cache1 = try_cache && cached1.is_some();
+    let from_cache2 = try_cache && cached2.is_some();
+    let prof1 = if let Some(p) = cached1.filter(|_| try_cache) {
+        p
+    } else {
+        unsafe { build_profile_from_sync(group1, rows, weights, scoring) }
+    };
+    let prof2 = if let Some(p) = cached2.filter(|_| try_cache) {
+        p
+    } else {
+        unsafe { build_profile_from_sync(group2, rows, weights, scoring) }
+    };
+
+    let aln = if msalign_even_pairs {
+        mafft_align::msalignmm(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if use_fft
+        && group1.len() == 1
+        && group2.len() == 1
+        && constraints.is_none()
+        && (!weights[group1[0]].is_finite() || !weights[group2[0]].is_finite())
+    {
+        let s1 = unsafe { rows.row(group1[0]) };
+        let s2 = unsafe { rows.row(group2[0]) };
+        pairwise_align11_ex(
+            s1, s2,
+            &scoring.consweight_matrix, &scoring.amino_map,
+            scoring.gap.open as f64, scoring.gap.extend as f64,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if !use_fft && group1.len() == 1 && group2.len() == 1 && constraints.is_none() {
+        let s1 = unsafe { rows.row(group1[0]) };
+        let s2 = unsafe { rows.row(group2[0]) };
+        pairwise_align11_ex(
+            s1, s2,
+            &scoring.consweight_matrix, &scoring.amino_map,
+            scoring.gap.open as f64, scoring.gap.extend as f64,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else if use_fft {
+        let total_eff = mafft_align::fft_total_eff(
+            &normalized_group_weights(group1, weights),
+            &normalized_group_weights(group2, weights),
+        );
+        let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff1: normalized_group_weights(group1, weights),
+            rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
+            eff2: normalized_group_weights(group2, weights),
+        });
+        fft_profile_align_ref(
+            &prof1, &prof2,
+            &scoring.consweight_matrix,
+            &fft_ctx.site_matrix,
+            fft_ctx.prop_refs(),
+            &fft_ctx.segment_params,
+            gap,
+            penalize_term_gaps,
+            penalize_term_gaps,
+            total_eff,
+            udpari_long,
+            nuc_rows.as_ref(),
+        )
+    } else if let Some(table) = constraints {
+        let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        const MINIMUM_WEIGHT: f64 = 0.00001;
+        let w1: Vec<f64> = group1.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
+        let w2: Vec<f64> = group2.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
+        let s1: f64 = w1.iter().sum();
+        let s2: f64 = w2.iter().sum();
+        let w1n: Vec<f64> = if s1 > 0.0 { w1.iter().map(|w| w / s1).collect() } else { vec![1.0; group1.len()] };
+        let w2n: Vec<f64> = if s2 > 0.0 { w2.iter().map(|w| w / s2).collect() } else { vec![1.0; group2.len()] };
+        let (lg1, lg2) = (prof1.length, prof2.length);
+        let mut imp_buf = mafft_align::take_imp_pool();
+        mafft_align::build_imp_matrix_flat_into(
+            &mut imp_buf,
+            table,
+            group1, group2,
+            &g1_seq_refs, &g2_seq_refs,
+            &w1n, &w2n,
+            lg1, lg2,
+            mafft_align::FASTATHRESHOLD_DEFAULT,
+        );
+        let imp = mafft_align::ImpMtx::Flat { data: &imp_buf[..lg1 * lg2], rows: lg1, cols: lg2 };
+        let aln = mafft_align::profile_align_imp_view(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps, Some(imp),
+            false, mafft_align::BoundaryFreqs::default(), None,
+        );
+        mafft_align::return_imp_pool(imp_buf);
+        aln
+    } else if memsave_dp {
+        mafft_align::msalignmm(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    } else {
+        profile_align(
+            &prof1, &prof2, &scoring.consweight_matrix, gap,
+            penalize_term_gaps, penalize_term_gaps,
+        )
+    };
+
+    let new_width = aln.operations.len();
+    let total_eff = eff1 + eff2;
+    let combined_seqs = group1.len() + group2.len();
+    let keep_cache = use_cache && !use_fft;
+    let merged_prof = if keep_cache && total_eff > 0.0 && combined_seqs > 20 {
+        let mut gaptable1 = Vec::with_capacity(new_width);
+        let mut gaptable2 = Vec::with_capacity(new_width);
+        for op in &aln.operations {
+            match op {
+                AlignOp::Match => { gaptable1.push(b'o'); gaptable2.push(b'o'); }
+                AlignOp::Delete => { gaptable1.push(b'o'); gaptable2.push(b'-'); }
+                AlignOp::Insert => { gaptable1.push(b'-'); gaptable2.push(b'o'); }
+            }
+        }
+        let norm_sum = |group: &[usize]| {
+            normalized_group_weights(group, weights).iter().fold(0.0f64, |a, b| a + b)
+        };
+        let blend_eff1 = norm_sum(group1) * eff1 / total_eff;
+        let blend_eff2 = norm_sum(group2) * eff2 / total_eff;
+        let zeros1 = vec![0.0f64; prof1.ogcp.len().max(prof1.fgcp.len())];
+        let zeros2 = vec![0.0f64; prof2.ogcp.len().max(prof2.fgcp.len())];
+        let scratch1 = msalign_even_pairs && from_cache1;
+        let scratch2 = msalign_even_pairs && from_cache2;
+        Some(blend_profiles_with_counts(
+            &prof1, &prof2,
+            blend_eff1, blend_eff2,
+            &gaptable1, &gaptable2,
+            scoring.nalphabets,
+            [
+                if scratch1 { &zeros1 } else { &prof1.ogcp },
+                if scratch1 { &zeros1 } else { &prof1.fgcp },
+                if scratch2 { &zeros2 } else { &prof2.ogcp },
+                if scratch2 { &zeros2 } else { &prof2.fgcp },
+            ],
+        ))
+    } else {
+        None
+    };
+
+    let len1 = unsafe { rows.row(group1[0]).len() };
+    let len2 = unsafe { rows.row(group2[0]).len() };
+    if new_width != len1 {
+        let runs1 = merge_copy_runs(&aln.operations, true);
+        let new_seqs_g1 = unsafe { rebuild_rows_sync(group1, rows, &runs1, new_width, new_gap_char) };
+        for (&idx, row) in group1.iter().zip(new_seqs_g1) {
+            unsafe { rows.set_row(idx, row); }
+        }
+    }
+    if new_width != len2 {
+        let runs2 = merge_copy_runs(&aln.operations, false);
+        let new_seqs_g2 = unsafe { rebuild_rows_sync(group2, rows, &runs2, new_width, new_gap_char) };
+        for (&idx, row) in group2.iter().zip(new_seqs_g2) {
+            unsafe { rows.set_row(idx, row); }
+        }
+    }
+
+    (aln.score, merged_prof)
+}
+
+unsafe fn build_profile_from_sync(
+    group: &[usize],
+    rows: &SyncRows,
+    weights: &[f64],
+    scoring: &ScoringContext,
+) -> Profile {
+    let seqs: Vec<&[u8]> = group.iter().map(|&i| unsafe { rows.row(i) }).collect();
+    let wn = normalized_group_weights(group, weights);
+    Profile::from_aligned(&seqs, &wn, &scoring.amino_map, scoring.nalphabets)
+}
+
+unsafe fn rebuild_rows_sync(
+    group: &[usize],
+    rows: &SyncRows,
+    runs: &[(usize, usize, usize)],
+    new_width: usize,
+    new_gap_char: u8,
+) -> Vec<Vec<u8>> {
+    const PAR_BYTES: usize = 1 << 18;
+    if group.len() > 1 && group.len() * new_width >= PAR_BYTES && mafft_align::parallel_enabled() {
+        use rayon::prelude::*;
+        group
+            .par_iter()
+            .map(|&i| rebuild_row(unsafe { rows.row(i) }, runs, new_width, new_gap_char))
+            .collect()
+    } else if group.len() > 1
+        && group.len() * new_width >= PAR_BYTES
+        && mafft_align::dphelp::idle_helpers() > 0
+    {
+        struct SyncOut(Vec<UnsafeCell<Vec<u8>>>);
+        unsafe impl Sync for SyncOut {}
+        impl SyncOut {
+            #[inline]
+            unsafe fn set(&self, idx: usize, val: Vec<u8>) {
+                unsafe { *self.0[idx].get() = val; }
+            }
+        }
+        let out = SyncOut((0..group.len()).map(|_| UnsafeCell::new(Vec::new())).collect());
+        let chunk = (group.len() / 64).max(16);
+        mafft_align::dphelp::dphelp_for(
+            group.len(),
+            chunk,
+            (group.len() * new_width) as f64,
+            PAR_BYTES as f64,
+            |lo, hi| {
+                for k in lo..hi {
+                    let row = rebuild_row(unsafe { rows.row(group[k]) }, runs, new_width, new_gap_char);
+                    unsafe { out.set(k, row); }
+                }
+            },
+        );
+        out.0.into_iter().map(UnsafeCell::into_inner).collect()
+    } else {
+        group
+            .iter()
+            .map(|&i| rebuild_row(unsafe { rows.row(i) }, runs, new_width, new_gap_char))
+            .collect()
     }
 }
 
@@ -2380,6 +3794,18 @@ pub(crate) fn fft_try_schedule(topology: &Topology, nlen: &mut [i32]) -> Vec<boo
         .map(|step| {
             let (m1, m2) = (step.left[0], step.right[0]);
             let ffttry = nlen[m1] > step.left.len() as i32 && nlen[m2] > step.right.len() as i32;
+            nlen[m1] = (0.5 * (nlen[m1] + nlen[m2]) as f64) as i32;
+            ffttry
+        })
+        .collect()
+}
+
+pub(crate) fn fft_try_schedule_compact(tree: &CompactTree, nlen: &mut [i32]) -> Vec<bool> {
+    tree.steps
+        .iter()
+        .map(|step| {
+            let (m1, m2) = (step.left_rep as usize, step.right_rep as usize);
+            let ffttry = nlen[m1] > step.left_size as i32 && nlen[m2] > step.right_size as i32;
             nlen[m1] = (0.5 * (nlen[m1] + nlen[m2]) as f64) as i32;
             ffttry
         })

@@ -20,7 +20,20 @@
 
 use mafft_types::fp::fmadd;
 use num_complex::Complex64;
+use std::cell::RefCell;
 use std::f64::consts::PI;
+
+struct FftTables {
+    n: usize,
+    sintbl: Vec<f64>,
+    bitrev: Vec<usize>,
+}
+
+thread_local! {
+    static FFT_TABLES: RefCell<FftTables> = const {
+        RefCell::new(FftTables { n: 0, sintbl: Vec::new(), bitrev: Vec::new() })
+    };
+}
 
 /// Compute `sintbl[i]` for `i in 0..n + n/4`. Mirrors `make_sintbl`
 /// in `fft.c:7-26`.
@@ -101,55 +114,58 @@ pub fn fft_inplace(x: &mut [Complex64], inverse: bool) {
     }
     let n4 = n / 4;
 
-    // Precompute sintbl and bitrev (per-call; could be cached but the
-    // overhead is small relative to the FFT itself).
-    let mut sintbl = vec![0.0f64; n + n4];
-    let mut bitrev = vec![0usize; n];
-    make_sintbl(n, &mut sintbl);
-    make_bitrev(n, &mut bitrev);
-
-    // Bit-reverse permutation. Swap when i < j to avoid double-swap.
-    for i in 0..n {
-        let j = bitrev[i];
-        if i < j {
-            x.swap(i, j);
+    FFT_TABLES.with_borrow_mut(|tbl| {
+        if tbl.n != n {
+            tbl.sintbl.resize(n + n4, 0.0);
+            tbl.bitrev.resize(n, 0);
+            make_sintbl(n, &mut tbl.sintbl);
+            make_bitrev(n, &mut tbl.bitrev);
+            tbl.n = n;
         }
-    }
+        let sintbl = &tbl.sintbl;
+        let bitrev = &tbl.bitrev;
 
-    // Iterative butterfly. `k` doubles each outer iteration: 1, 2, 4, ..., n/2.
-    let mut k = 1usize;
-    while k < n {
-        let k2 = k + k;
-        let d = n / k2;
-        let mut h = 0usize;
-        for j in 0..k {
-            let c = sintbl[h + n4];
-            let s = if inverse { -sintbl[h] } else { sintbl[h] };
-            let mut i = j;
-            while i < n {
-                let ik = i + k;
-                let xr = x[i].re;
-                let xi = x[i].im;
-                let xikr = x[ik].re;
-                let xiki = x[ik].im;
-                // Match C's exact multiply-add order (arm64 clang fuses
-                // these as `fmadd`; baseline x86-64 gcc does not — `fmadd`
-                // follows the `mafft_types::fp` policy):
-                //   dR = s * x[ik].I + c * x[ik].R   →  fma(s, xiki, c * xikr)
-                //   dI = c * x[ik].I - s * x[ik].R   →  fma(-s, xikr, c * xiki)
-                //                                    or  fma(c, xiki, -(s * xikr))
-                let d_r = fmadd(s, xiki, c * xikr);
-                let d_i = fmadd(c, xiki, -(s * xikr));
-                x[ik].re = xr - d_r;
-                x[i].re = xr + d_r;
-                x[ik].im = xi - d_i;
-                x[i].im = xi + d_i;
-                i += k2;
+        // Bit-reverse permutation. Swap when i < j to avoid double-swap.
+        for i in 0..n {
+            let j = bitrev[i];
+            if i < j {
+                x.swap(i, j);
             }
-            h += d;
         }
-        k = k2;
-    }
+
+        // Iterative butterfly with cache-local block outer loop (each butterfly
+        // pair `(i0 + j, i0 + j + k)` within stage `k` is disjoint, so iterating
+        // `i0` outer / `j` inner performs the exact same FP ops on every element
+        // with sequential memory access instead of striding across `x`).
+        let mut k = 1usize;
+        while k < n {
+            let k2 = k + k;
+            let d = n / k2;
+            let mut i0 = 0usize;
+            while i0 < n {
+                let mut h = 0usize;
+                for j in 0..k {
+                    let c = sintbl[h + n4];
+                    let s = if inverse { -sintbl[h] } else { sintbl[h] };
+                    let i = i0 + j;
+                    let ik = i + k;
+                    let xr = x[i].re;
+                    let xi = x[i].im;
+                    let xikr = x[ik].re;
+                    let xiki = x[ik].im;
+                    let d_r = fmadd(s, xiki, c * xikr);
+                    let d_i = fmadd(c, xiki, -(s * xikr));
+                    x[ik].re = xr - d_r;
+                    x[i].re = xr + d_r;
+                    x[ik].im = xi - d_i;
+                    x[i].im = xi + d_i;
+                    h += d;
+                }
+                i0 += k2;
+            }
+            k = k2;
+        }
+    });
 
     // Forward applies the 1/n post-scale.
     if !inverse {

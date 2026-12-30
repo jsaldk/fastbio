@@ -316,20 +316,29 @@ pub fn write_fasta_to_writer_with_width<W: Write>(
     writer: &mut W,
     line_width: usize,
 ) -> Result<(), IoError> {
+    const FLUSH_THRESHOLD: usize = 1 << 20; // 1 MiB batched writes
+    let mut buf = Vec::with_capacity(FLUSH_THRESHOLD + 4096);
     for seq in &seqs.sequences {
-        writer.write_all(b">")?;
-        writer.write_all(seq.name.as_bytes())?;
-        writeln!(writer)?;
+        buf.push(b'>');
+        buf.extend_from_slice(seq.name.as_bytes());
+        buf.push(b'\n');
 
         if line_width == 0 {
-            writer.write_all(&seq.data)?;
-            writeln!(writer)?;
+            buf.extend_from_slice(&seq.data);
+            buf.push(b'\n');
         } else {
             for chunk in seq.data.chunks(line_width) {
-                writer.write_all(chunk)?;
-                writeln!(writer)?;
+                buf.extend_from_slice(chunk);
+                buf.push(b'\n');
             }
         }
+        if buf.len() >= FLUSH_THRESHOLD {
+            writer.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        writer.write_all(&buf)?;
     }
     Ok(())
 }

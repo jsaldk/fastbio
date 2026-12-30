@@ -3,7 +3,7 @@
 //! Only the complete scan establishes a new bound. Updates maintain the
 //! invariant that no unlisted, active neighbor precedes that bound.
 
-use super::get_half;
+use crate::distance::DistanceMatrix;
 
 const K: usize = 16;
 
@@ -70,12 +70,12 @@ impl Candidates {
     }
 
     fn certified(
-        &self, pos: usize, eff: &[Option<Vec<f64>>], active: &[bool],
+        &self, pos: usize, dist: &DistanceMatrix, active: &[bool],
     ) -> Option<Entry> {
         let mut best = Entry::NONE;
         for &id in &self.ids[..self.len] {
             if active[id] {
-                let edge = Entry { distance: get_half(eff, pos, id), id };
+                let edge = Entry { distance: dist.get(pos, id), id };
                 if edge.precedes(best, pos) {
                     best = edge;
                 }
@@ -85,9 +85,9 @@ impl Candidates {
     }
 
     pub(super) fn nearest(
-        &mut self, pos: usize, eff: &[Option<Vec<f64>>], active: &[bool],
+        &mut self, pos: usize, dist: &DistanceMatrix, active: &[bool],
     ) -> (f64, usize) {
-        if let Some(best) = self.certified(pos, eff, active) {
+        if let Some(best) = self.certified(pos, dist, active) {
             return (best.distance, best.id);
         }
 
@@ -96,11 +96,7 @@ impl Candidates {
         let mut top = [Entry::NONE; K];
         self.bound = Entry::NONE;
         self.len = 0;
-        for id in (pos + 1..active.len()).chain(0..pos) {
-            if !active[id] {
-                continue;
-            }
-            let distance = get_half(eff, pos, id);
+        let mut consider = |id: usize, distance: f64| {
             if distance < self.bound.distance {
                 let entry = Entry { distance, id };
                 if distance < top[K - 1].distance {
@@ -116,6 +112,22 @@ impl Candidates {
                     self.bound = entry;
                 }
             }
+        };
+        // Forward: pos+1 .. n-1 (contiguous slice read)
+        let row = dist.row(pos);
+        for (off, &distance) in row.iter().enumerate() {
+            let id = pos + 1 + off;
+            if active[id] {
+                consider(id, distance);
+            }
+        }
+        // Backward: 0 .. pos-1
+        let data = dist.as_slice();
+        let offsets = dist.row_offsets();
+        for id in 0..pos {
+            if active[id] {
+                consider(id, data[offsets[id] + (pos - id - 1)]);
+            }
         }
         for (slot, entry) in self.ids.iter_mut().zip(top.iter()) {
             *slot = entry.id;
@@ -127,35 +139,35 @@ impl Candidates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{find_nearest, set_half, DistanceMatrix};
+    use super::super::find_nearest;
 
     fn check(
-        cache: &mut Candidates, pos: usize, eff: &[Option<Vec<f64>>], active: &[bool],
+        cache: &mut Candidates, pos: usize, dist: &DistanceMatrix, active: &[bool],
     ) {
         let (mut expected, mut index) = (0.0, 0);
-        find_nearest(pos, eff, active, active.len(), &mut expected, &mut index);
-        let (distance, id) = cache.nearest(pos, eff, active);
+        find_nearest(pos, dist, active, active.len(), &mut expected, &mut index);
+        let (distance, id) = cache.nearest(pos, dist, active);
         assert_eq!((distance.to_bits(), id), (expected.to_bits(), index));
     }
 
     #[test]
     fn top16_tie_rank_exhaustive_active_masks() {
         let n = 9;
-        let mut eff = DistanceMatrix::new(n).into_working_rows();
+        let mut dist = DistanceMatrix::new(n);
         for pos in 0..n {
             for id in 0..n {
                 if id != pos {
                     let d = if id % 2 == 0 { -0.0 } else { 0.0 };
-                    set_half(&mut eff, pos, id, d);
+                    dist.set(pos, id, d);
                 }
             }
             for mask in 0..(1usize << n) {
                 let active: Vec<_> = (0..n).map(|id| id == pos || (mask >> id) & 1 != 0).collect();
                 let mut cache = Candidates::default();
-                check(&mut cache, pos, &eff, &active);
+                check(&mut cache, pos, &dist, &active);
                 // Reverse storage order to force explicit tie comparison.
                 cache.ids[..cache.len].reverse();
-                check(&mut cache, pos, &eff, &active);
+                check(&mut cache, pos, &dist, &active);
             }
         }
     }
@@ -164,45 +176,45 @@ mod tests {
     fn top16_overflow_deleted_slots_and_rebuild() {
         let n = 21;
         let mut active = vec![true; n];
-        let mut eff = DistanceMatrix::new(n).into_working_rows();
+        let mut dist = DistanceMatrix::new(n);
         let mut cache = Candidates::default();
         for j in 1..n {
-            set_half(&mut eff, 0, j, j as f64);
+            dist.set(0, j, j as f64);
         }
-        check(&mut cache, 0, &eff, &active);
+        check(&mut cache, 0, &dist, &active);
         assert_eq!(cache.bound.id, K + 1);
-        assert_eq!(cache.certified(0, &eff, &active).unwrap().id, 1);
+        assert_eq!(cache.certified(0, &dist, &active).unwrap().id, 1);
         // No slot frees up. The new outsider is best, so fallback is mandatory.
-        set_half(&mut eff, 0, 18, 0.25);
+        dist.set(0, 18, 0.25);
         cache.changed(0, 18, 20, 0.25, &active);
         active[20] = false;
-        assert!(cache.certified(0, &eff, &active).is_none());
-        check(&mut cache, 0, &eff, &active);
+        assert!(cache.certified(0, &dist, &active).is_none());
+        check(&mut cache, 0, &dist, &active);
         // The retiring neighbor is listed. Its slot can be reused.
-        set_half(&mut eff, 0, 16, 0.125);
+        dist.set(0, 16, 0.125);
         cache.changed(0, 16, 18, 0.125, &active);
         active[18] = false;
-        assert_eq!(cache.certified(0, &eff, &active).unwrap().id, 16);
-        check(&mut cache, 0, &eff, &active);
+        assert_eq!(cache.certified(0, &dist, &active).unwrap().id, 16);
+        check(&mut cache, 0, &dist, &active);
         cache.invalidate();
-        assert!(cache.certified(0, &eff, &active).is_none());
-        check(&mut cache, 0, &eff, &active);
+        assert!(cache.certified(0, &dist, &active).is_none());
+        check(&mut cache, 0, &dist, &active);
     }
 
     #[test]
     fn top16_nonfinite_and_empty_scans_follow_strict_less_than() {
-        let mut eff = DistanceMatrix::new(6).into_working_rows();
+        let mut dist = DistanceMatrix::new(6);
         let mut active = vec![true; 6];
         let mut cache = Candidates::default();
         for (i, d) in [f64::NAN, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, 0.5]
             .iter().copied().enumerate()
         {
-            set_half(&mut eff, 0, i + 1, d);
+            dist.set(0, i + 1, d);
         }
-        check(&mut cache, 0, &eff, &active);
+        check(&mut cache, 0, &dist, &active);
         active[4] = false;
-        check(&mut cache, 0, &eff, &active);
+        check(&mut cache, 0, &dist, &active);
         active[5] = false;
-        check(&mut cache, 0, &eff, &active);
+        check(&mut cache, 0, &dist, &active);
     }
 }

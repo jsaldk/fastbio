@@ -50,11 +50,13 @@ struct DpScratch {
     previousw: Vec<f64>,
     lastverticalw: Vec<f64>,
     mj: Vec<f64>,
-    mpj: Vec<usize>,
-    /// Copy of `prof2.nongap_freq` placed on its own page offset (see
-    /// `pool::coloured_window`).
+    mpj: Vec<i32>,
+    /// Copy of `prof2.nongap_freq` (length `m + 1` with `boundary.tail2` at
+    /// index `m`) placed on its own page offset (see `pool::coloured_window`).
     ngf2: Vec<f64>,
     scarr: Vec<f64>,
+    /// Transposed profile-2 layout for AVX2 `mrowblk_avx2`.
+    dense_cpmx2: crate::simd_dp::DenseCpmx2,
     /// Boundary-init match buffer (`initverticalw` / `currentw` row 0).
     bcarr: Vec<f64>,
     /// Sparse (C `cpmxpd`/`cpmxpdn`) views of the two profiles, as one flat
@@ -90,6 +92,7 @@ impl DpScratch {
             mpj: Vec::new(),
             ngf2: Vec::new(),
             scarr: Vec::new(),
+            dense_cpmx2: crate::simd_dp::DenseCpmx2::new(),
             bcarr: Vec::new(),
             cpmx1_sparse_offsets: Vec::new(),
             cpmx1_sparse_entries: Vec::new(),
@@ -455,6 +458,48 @@ impl Profile {
                 opening_count.extend(part.opening);
                 closing_count.extend(part.closing);
             }
+        } else if length * sequences.len() >= PAR_CELLS
+            && length >= 2 * MIN_CHUNK
+            && crate::dphelp::idle_helpers() > 0
+        {
+            let hthreads = crate::dphelp::pool_threads();
+            let chunk = MIN_CHUNK.max(length.div_ceil(4 * hthreads));
+            let nchunks = length.div_ceil(chunk);
+            struct SyncSlots<T>(Vec<std::cell::UnsafeCell<Option<T>>>);
+            unsafe impl<T: Send> Sync for SyncSlots<T> {}
+            impl<T> SyncSlots<T> {
+                #[inline]
+                unsafe fn set(&self, idx: usize, val: T) {
+                    unsafe { *self.0[idx].get() = Some(val); }
+                }
+            }
+            let slots = SyncSlots((0..nchunks).map(|_| std::cell::UnsafeCell::new(None)).collect());
+            crate::dphelp::dphelp_for(
+                nchunks,
+                1,
+                (length * sequences.len()) as f64,
+                PAR_CELLS as f64,
+                |lo, hi| {
+                    for c in lo..hi {
+                        let a = c * chunk;
+                        let b = (a + chunk).min(length);
+                        let mut acc = ColumnAccum::zeroed(b - a, nalphabets);
+                        accumulate_columns(sequences, weights, amino_map, nalphabets, length, a, b, &mut acc);
+                        unsafe { slots.set(c, acc); }
+                    }
+                },
+            );
+            freqs = Vec::with_capacity(length);
+            gap_freq = Vec::with_capacity(length);
+            opening_count = Vec::with_capacity(length);
+            closing_count = Vec::with_capacity(length);
+            for cell in slots.0 {
+                let part = cell.into_inner().expect("column chunk accumulated");
+                freqs.extend(part.freqs);
+                gap_freq.extend(part.gap_freq);
+                opening_count.extend(part.opening);
+                closing_count.extend(part.closing);
+            }
         } else {
             let mut acc = ColumnAccum::zeroed(length, nalphabets);
             accumulate_columns(sequences, weights, amino_map, nalphabets, length, 0, length, &mut acc);
@@ -791,19 +836,6 @@ fn align_with_anchors_inner(
         let tail_gap = if i == count - 2 { outgap } else { true };
 
         if q1 > p1 || q2 > p2 {
-            let mut sub1 = prof1.sub_profile(p1, q1);
-            let mut sub2 = prof2.sub_profile(p2, q2);
-            // `new_FinalGapCount` (`mltaln9.c:12758`) walks the cut copy up
-            // to its NUL terminator, so a gap in the last column always
-            // counts as closing, whatever `egap` holds: the closing count of
-            // that column is its whole gap weight, not the full profile's
-            // gap-then-residue count.
-            if q1 > p1 && q1 < prof1.length {
-                sub1.fgcp[q1 - p1 - 1] = prof1.gap_freq[q1 - 1];
-            }
-            if q2 > p2 && q2 < prof2.length {
-                sub2.fgcp[q2 - p2 - 1] = prof2.gap_freq[q2 - 1];
-            }
             // `Falign.c:1562-1578`: `sgap` is the column before the cut and
             // `egap` is the column at the cut (the first column of the next
             // segment). `outgapcount` then flips those to nongap fractions.
@@ -819,13 +851,25 @@ fn align_with_anchors_inner(
             // to `MSalignmm` (`Falign.c:3354`), which reads them the same
             // way (`MSalignmm.c:2341-2350`).
             Some(if use_msalign {
+                let mut sub1 = prof1.sub_profile(p1, q1);
+                let mut sub2 = prof2.sub_profile(p2, q2);
+                if q1 > p1 && q1 < prof1.length {
+                    sub1.fgcp[q1 - p1 - 1] = prof1.gap_freq[q1 - 1];
+                }
+                if q2 > p2 && q2 < prof2.length {
+                    sub2.fgcp[q2 - p2 - 1] = prof2.gap_freq[q2 - 1];
+                }
                 crate::msalign::msalignmm_with_boundary(
                     &sub1, &sub2, matrix, gap, head_gap, tail_gap, boundary,
                 )
             } else {
-                profile_align_imp_with_boundary(
-                    &sub1, &sub2, matrix, gap, head_gap, tail_gap,
-                    None, false, boundary,
+                // Zero-copy slice view into `prof1`/`prof2` (eliminates cloning
+                // `(q1 - p1) + (q2 - p2)` Vec<f64>s per FFT segment).
+                profile_align_slice_view(
+                    ProfileSlice::sub(prof1, p1, q1),
+                    ProfileSlice::sub(prof2, p2, q2),
+                    matrix, gap, head_gap, tail_gap,
+                    None, false, boundary, None,
                 )
             })
         } else {
@@ -838,6 +882,30 @@ fn align_with_anchors_inner(
     let segments: Vec<Option<Alignment>> = if count > 2 && crate::parallel_enabled() {
         use rayon::prelude::*;
         (0..count - 1).into_par_iter().map(align_segment).collect()
+    } else if count > 2 && crate::dphelp::idle_helpers() > 0 {
+        let nseg = count - 1;
+        struct SyncSegs(Vec<std::cell::UnsafeCell<Option<Alignment>>>);
+        unsafe impl Sync for SyncSegs {}
+        impl SyncSegs {
+            #[inline]
+            unsafe fn set(&self, idx: usize, val: Option<Alignment>) {
+                unsafe { *self.0[idx].get() = val; }
+            }
+        }
+        let slots = SyncSegs((0..nseg).map(|_| std::cell::UnsafeCell::new(None)).collect());
+        crate::dphelp::dphelp_for(
+            nseg,
+            1,
+            (prof1.length.saturating_mul(prof2.length)) as f64,
+            16_384.0,
+            |lo, hi| {
+                for i in lo..hi {
+                    let res = align_segment(i);
+                    unsafe { slots.set(i, res); }
+                }
+            },
+        );
+        slots.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect()
     } else {
         (0..count - 1).map(align_segment).collect()
     };
@@ -1099,12 +1167,12 @@ fn j_loop<const TW: bool, const STRICT: bool>(
     h_row: &mut [f64], ijp_row: &mut [i32],
     cur_s: &mut [f64], prev_s: &[f64],
     ogcp2_s: &[f64], fgcp2_s: &[f64],
-    mj_s: &mut [f64], mpj_s: &mut [usize],
+    mj_s: &mut [f64], mpj_s: &mut [i32],
     prof2_ngf: &[f64],
     gf1_i: f64, gf1_im1: f64,
     fgcp1_im1: f64, ogcp1_i: f64,
     boundary_tail2: f64, f_ext: f64,
-    mi: &mut f64, mpi: &mut usize,
+    mi: &mut f64, mpi: &mut i32,
     // warp state (only touched when TW == true):
     fpenalty_shift: f64, warpbase: i32,
     wmrecords: &mut [f64], prevwmrecords: &[f64],
@@ -1132,14 +1200,14 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         let g_jskip = unsafe { fmadd(*fgcp2_s.get_unchecked(j - 1), gf1_i, mi_v) };
         if g_jskip > wm {
             wm = g_jskip;
-            unsafe { *ijp_row.get_unchecked_mut(j) = -(j as i32 - mpi_v as i32); }
+            unsafe { *ijp_row.get_unchecked_mut(j) = -(j as i32 - mpi_v); }
         }
 
         let g = unsafe { fmadd(*ogcp2_s.get_unchecked(j), gf1_im1, prevw_jm1) };
         let mi_update = if STRICT { g > mi_v } else { g >= mi_v };
         if mi_update {
             mi_v = g;
-            mpi_v = j - 1;
+            mpi_v = (j - 1) as i32;
         }
         // C `Salignmm.c:1933`: `mi += fpenalty_ex;` — unconditional.
         mi_v += f_ext;
@@ -1150,7 +1218,7 @@ fn j_loop<const TW: bool, const STRICT: bool>(
             wm = g_iskip;
             unsafe {
                 *ijp_row.get_unchecked_mut(j) =
-                    i as i32 - *mpj_s.get_unchecked(j) as i32;
+                    i as i32 - *mpj_s.get_unchecked(j);
             }
         }
 
@@ -1159,7 +1227,7 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         if mj_update {
             unsafe {
                 *mj_s.get_unchecked_mut(j) = g;
-                *mpj_s.get_unchecked_mut(j) = i - 1;
+                *mpj_s.get_unchecked_mut(j) = (i - 1) as i32;
             }
         }
         // C `Salignmm.c:1953`: `m[j] += fpenalty_ex;` — unconditional.
@@ -1317,11 +1385,103 @@ pub fn profile_align_imp_multimtx(
     )
 }
 
+/// Zero-copy borrowed slice view of a [`Profile`] (with optional override of
+/// the last column's `fgcp` for `Falign` segment boundaries).
+#[derive(Clone, Copy)]
+struct ProfileSlice<'a> {
+    freqs: &'a [Vec<f64>],
+    nongap_freq: &'a [f64],
+    ogcp: &'a [f64],
+    fgcp: &'a [f64],
+    tail_fgcp: Option<f64>,
+    length: usize,
+    nalphabets: usize,
+}
+
+impl<'a> ProfileSlice<'a> {
+    #[inline]
+    fn full(p: &'a Profile) -> Self {
+        Self {
+            freqs: &p.freqs[..p.length],
+            nongap_freq: &p.nongap_freq[..p.length],
+            ogcp: &p.ogcp[..p.length],
+            fgcp: &p.fgcp[..p.length],
+            tail_fgcp: None,
+            length: p.length,
+            nalphabets: p.nalphabets,
+        }
+    }
+
+    #[inline]
+    fn sub(p: &'a Profile, start: usize, end: usize) -> Self {
+        let end = end.min(p.length);
+        let start = start.min(end);
+        let len = end - start;
+        let tail_fgcp = if len > 0 && end < p.length {
+            Some(p.gap_freq[end - 1])
+        } else {
+            None
+        };
+        Self {
+            freqs: &p.freqs[start..end],
+            nongap_freq: &p.nongap_freq[start..end],
+            ogcp: &p.ogcp[start..end],
+            fgcp: &p.fgcp[start..end],
+            tail_fgcp,
+            length: len,
+            nalphabets: p.nalphabets,
+        }
+    }
+
+    #[inline]
+    fn fgcp_at(&self, i: usize) -> f64 {
+        if i + 1 == self.length {
+            self.tail_fgcp.unwrap_or(self.fgcp[i])
+        } else {
+            self.fgcp[i]
+        }
+    }
+}
+
 /// [`profile_align_imp_multimtx`] taking the importance matrix as an
 /// [`ImpMtx`] view (flat / gathered buffers, no per-row allocation).
 pub fn profile_align_imp_view(
     prof1: &Profile,
     prof2: &Profile,
+    matrix: &[Vec<f64>],
+    gap: &GapModel,
+    head_gap: bool,
+    tail_gap: bool,
+    impmtx: Option<ImpMtx<'_>>,
+    strict_part_tiebreak: bool,
+    boundary: BoundaryFreqs,
+    multi: Option<&crate::multimtx::MultiMtx>,
+) -> Alignment {
+    if prof1.length == 0 || prof2.length == 0 {
+        return Alignment::against_gaps(prof1.length, prof2.length);
+    }
+    if gap.legacy_gap_cost {
+        let p1 = legacy_gap_profile(prof1);
+        let p2 = legacy_gap_profile(prof2);
+        let mut gap_clean = gap.clone();
+        gap_clean.legacy_gap_cost = false;
+        return profile_align_slice_view(
+            ProfileSlice::full(&p1), ProfileSlice::full(&p2),
+            matrix, &gap_clean, head_gap, tail_gap, impmtx,
+            strict_part_tiebreak, BoundaryFreqs::default(), None,
+        );
+    }
+    profile_align_slice_view(
+        ProfileSlice::full(prof1), ProfileSlice::full(prof2),
+        matrix, gap, head_gap, tail_gap, impmtx,
+        strict_part_tiebreak, boundary, multi,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profile_align_slice_view(
+    prof1: ProfileSlice<'_>,
+    prof2: ProfileSlice<'_>,
     matrix: &[Vec<f64>],
     gap: &GapModel,
     head_gap: bool,
@@ -1338,23 +1498,16 @@ pub fn profile_align_imp_view(
         return Alignment::against_gaps(n, m);
     }
 
-    // `--leavegappyregion` / `--legacygappenalty` (`legacygapcost = 1`,
-    // `Salignmm.c:1592-1610`): force every column to be treated as fully
-    // nongap (`gapfreq[i] = 1.0`, head/tail nongap = 1.0). The cleanest
-    // way to localise this is to clone the inputs with overridden
-    // nongap-freq / gap-freq vectors and recurse with the legacy flag
-    // cleared, so the rest of the DP body stays unchanged.
     if gap.legacy_gap_cost {
-        let p1 = legacy_gap_profile(prof1);
-        let p2 = legacy_gap_profile(prof2);
+        let ones1 = vec![1.0f64; n];
+        let ones2 = vec![1.0f64; m];
+        let s1 = ProfileSlice { nongap_freq: &ones1, ..prof1 };
+        let s2 = ProfileSlice { nongap_freq: &ones2, ..prof2 };
         let mut gap_clean = gap.clone();
         gap_clean.legacy_gap_cost = false;
-        // Same as the former `profile_align_imp_with_boundary` recursion:
-        // default boundary, no multi-class context.
-        return profile_align_imp_view(
-            &p1, &p2, matrix, &gap_clean,
-            head_gap, tail_gap, impmtx, strict_part_tiebreak,
-            BoundaryFreqs::default(), None,
+        return profile_align_slice_view(
+            s1, s2, matrix, &gap_clean, head_gap, tail_gap, impmtx,
+            strict_part_tiebreak, BoundaryFreqs::default(), None,
         );
     }
 
@@ -1375,8 +1528,8 @@ pub fn profile_align_imp_view(
         mut ogcp1, mut fgcp1, ogcp2: mut ogcp2_buf, fgcp2: mut fgcp2_buf,
         mut initverticalw, currentw: mut currentw_buf, previousw: mut previousw_buf,
         mut lastverticalw,
-        mj: mut mj_buf, mpj: mut mpj_buf, ngf2: mut ngf2_buf, mut scarr, mut bcarr,
-        mut cpmx1_sparse_offsets, mut cpmx1_sparse_entries,
+        mj: mut mj_buf, mpj: mut mpj_buf, ngf2: mut ngf2_buf, mut scarr, mut dense_cpmx2, mut bcarr,
+        cpmx1_sparse_offsets, cpmx1_sparse_entries,
         mut cpmx2_sparse_offsets, mut cpmx2_sparse_entries,
         mut wmrecords, mut prevwmrecords,
         mut warpi, mut warpj, mut prevwarpi, mut prevwarpj,
@@ -1398,7 +1551,7 @@ pub fn profile_align_imp_view(
     for i in 0..n { ogcp1.push(0.5 * (1.0 - prof1.ogcp[i]) * penalty * prof1.nongap_freq[i]); }
     ogcp1.push(0.0); // C's calloc padding
     fgcp1.clear(); fgcp1.reserve(n + 1);
-    for i in 0..n { fgcp1.push(0.5 * (1.0 - prof1.fgcp[i]) * penalty * prof1.nongap_freq[i]); }
+    for i in 0..n { fgcp1.push(0.5 * (1.0 - prof1.fgcp_at(i)) * penalty * prof1.nongap_freq[i]); }
     fgcp1.push(0.0);
     let at = crate::pool::coloured_window(&mut ogcp2_buf, m + 1, 0.0, 0);
     let ogcp2: &mut [f64] = &mut ogcp2_buf[at..at + m + 1];
@@ -1406,15 +1559,12 @@ pub fn profile_align_imp_view(
     ogcp2[m] = 0.0;
     let at = crate::pool::coloured_window(&mut fgcp2_buf, m + 1, 0.0, 1);
     let fgcp2: &mut [f64] = &mut fgcp2_buf[at..at + m + 1];
-    for j in 0..m { fgcp2[j] = 0.5 * (1.0 - prof2.fgcp[j]) * penalty * prof2.nongap_freq[j]; }
+    for j in 0..m { fgcp2[j] = 0.5 * (1.0 - prof2.fgcp_at(j)) * penalty * prof2.nongap_freq[j]; }
     fgcp2[m] = 0.0;
-    let at = crate::pool::coloured_window(&mut ngf2_buf, m, 0.0, 2);
-    let ngf2: &mut [f64] = &mut ngf2_buf[at..at + m];
-    ngf2.copy_from_slice(&prof2.nongap_freq[..m]);
-
-    // Exact port of C's MSalignmm_tanni (MSalignmm.c lines 770-888).
-    // Uses C's exact rolling-row scheme, batch match_calc with sparse
-    // dot product, and pointer-order-matching float accumulation.
+    let at = crate::pool::coloured_window(&mut ngf2_buf, m + 1, 0.0, 2);
+    let ngf2: &mut [f64] = &mut ngf2_buf[at..at + m + 1];
+    ngf2[..m].copy_from_slice(&prof2.nongap_freq[..m]);
+    ngf2[m] = boundary.tail2;
 
     let hgf1: f64 = boundary.head1;
     let hgf2: f64 = boundary.head2;
@@ -1422,24 +1572,21 @@ pub fn profile_align_imp_view(
     let gf2_0 = prof2.nongap_freq.first().copied().unwrap_or(1.0);
     let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(matrix.len());
 
-    // Build sparse representations of both profiles (C's cpmxpd/cpmxpdn,
-    // lines 196-212): per position, only the non-zero (alphabet_index,
-    // frequency) pairs, in alphabet order. Pooled flat buffers: the hot
-    // row scorer walks prof2's entries once per DP row, so a single
-    // contiguous entry list plus an offsets table avoids an outer-Vec
-    // indirection per column (and per-column allocations).
-    build_sparse_cpmx(
-        &prof1.freqs, n, nalpha,
-        &mut cpmx1_sparse_offsets, &mut cpmx1_sparse_entries,
-    );
-    build_sparse_cpmx(
-        &prof2.freqs, m, nalpha,
-        &mut cpmx2_sparse_offsets, &mut cpmx2_sparse_entries,
-    );
+    let simd_enabled = crate::simd_dp::simd_dp_enabled();
+    let simd_check = crate::simd_dp::simd_dp_check();
+    let fused4 = crate::simd_dp::fused4_enabled();
+    let use_mrowblk = simd_enabled && multi.is_none() && nalpha <= 32 && m >= 8;
+    let mut cpmx2_sparse_built = false;
+    if use_mrowblk {
+        dense_cpmx2.build(prof2.freqs, m, nalpha);
+    } else if multi.is_none() {
+        build_sparse_cpmx(
+            prof2.freqs, m, nalpha,
+            &mut cpmx2_sparse_offsets, &mut cpmx2_sparse_entries,
+        );
+        cpmx2_sparse_built = true;
+    }
 
-    // Ensure scarr has nalpha slots; cleared lazily per-row inside
-    // `match_calc_row_into` (each cell is fully overwritten by the
-    // `for l` loop before any read in the `for j` accumulator below).
     if scarr.len() < nalpha {
         scarr.resize(nalpha, 0.0);
     }
@@ -1516,11 +1663,13 @@ pub fn profile_align_imp_view(
             }
         }
         for i in 0..n {
-            initverticalw[i] = 0.0;
-            let (start, end) = (cpmx1_sparse_offsets[i], cpmx1_sparse_offsets[i + 1]);
-            for &(k, v) in &cpmx1_sparse_entries[start..end] {
-                initverticalw[i] = fmadd(bcarr[k], v, initverticalw[i]);
+            let mut acc = 0.0f64;
+            for (k, &v) in prof1.freqs[i][..nalpha].iter().enumerate() {
+                if v != 0.0 {
+                    acc = fmadd(bcarr[k], v, acc);
+                }
             }
+            initverticalw[i] = acc;
         }
     }
     // C: imp_match_out_vead_tate(initverticalw, 0, lgth1) — add impmtx[i][0] to initverticalw[i].
@@ -1563,20 +1712,47 @@ pub fn profile_align_imp_view(
         let row = mm.match_row(0, m);
         currentw[..m].copy_from_slice(&row[..m]);
     } else {
-        // Same pattern as initverticalw above — pooled boundary-init buffer.
         bcarr.clear();
         bcarr.resize(nalpha, 0.0);
-        for l in 0..nalpha {
-            bcarr[l] = 0.0;
-            for j in 0..nalpha {
-                bcarr[l] = fmadd(matrix[j][l], prof1.freqs[0][j], bcarr[l]);
+        let mut row0_done = false;
+        #[cfg(target_arch = "x86_64")]
+        if use_mrowblk {
+            let (rmask, finite) = crate::simd_dp::compute_scarr_and_mask(
+                &prof1.freqs[0], matrix, nalpha, &mut bcarr[..nalpha],
+            );
+            if finite {
+                unsafe {
+                    crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &bcarr[..nalpha], rmask, &mut currentw[..m]);
+                }
+                row0_done = true;
             }
         }
-        for j in 0..m {
-            currentw[j] = 0.0;
-            let (start, end) = (cpmx2_sparse_offsets[j], cpmx2_sparse_offsets[j + 1]);
-            for &(k, v) in &cpmx2_sparse_entries[start..end] {
-                currentw[j] = fmadd(bcarr[k], v, currentw[j]);
+        if !row0_done {
+            for l in 0..nalpha {
+                bcarr[l] = 0.0;
+                for j in 0..nalpha {
+                    bcarr[l] = fmadd(matrix[j][l], prof1.freqs[0][j], bcarr[l]);
+                }
+            }
+            if cpmx2_sparse_built {
+                for j in 0..m {
+                    let mut acc = 0.0f64;
+                    let (start, end) = (cpmx2_sparse_offsets[j], cpmx2_sparse_offsets[j + 1]);
+                    for &(k, v) in &cpmx2_sparse_entries[start..end] {
+                        acc = fmadd(bcarr[k], v, acc);
+                    }
+                    currentw[j] = acc;
+                }
+            } else {
+                for j in 0..m {
+                    let mut acc = 0.0f64;
+                    for (k, &v) in prof2.freqs[j][..nalpha].iter().enumerate() {
+                        if v != 0.0 {
+                            acc = fmadd(bcarr[k], v, acc);
+                        }
+                    }
+                    currentw[j] = acc;
+                }
             }
         }
     }
@@ -1641,7 +1817,7 @@ pub fn profile_align_imp_view(
     let mj: &mut [f64] = &mut mj_buf[at..at + m + 1];
     mj.fill(f64::NEG_INFINITY);
     let at = crate::pool::coloured_window(&mut mpj_buf, m + 1, 0, 6);
-    let mpj: &mut [usize] = &mut mpj_buf[at..at + m + 1];
+    let mpj: &mut [i32] = &mut mpj_buf[at..at + m + 1];
     mpj.fill(0);
     for j in 1..=m {
         let gf2_jm1 = prof2.nongap_freq.get(j - 1).copied().unwrap_or(0.0);
@@ -1817,7 +1993,64 @@ pub fn profile_align_imp_view(
     let mut match_block_start = 0usize;
     let mut match_block_rows = 0usize;
 
+    let dp_all_finite = simd_enabled
+        && !try_warp
+        && f_ext == 0.0
+        && m >= 4
+        && n < (1 << 28)
+        && m < (1 << 28)
+        && penalty.is_finite()
+        && boundary.head1.is_finite()
+        && boundary.head2.is_finite()
+        && boundary.tail1.is_finite()
+        && boundary.tail2.is_finite()
+        && ogcp1.iter().all(|x| x.is_finite())
+        && ogcp2.iter().all(|x| x.is_finite())
+        && fgcp1.iter().all(|x| x.is_finite())
+        && fgcp2.iter().all(|x| x.is_finite())
+        && prof1.nongap_freq[..n].iter().all(|x| x.is_finite())
+        && ngf2.iter().all(|x| x.is_finite())
+        && initverticalw.iter().all(|x| x.is_finite())
+        && currentw.iter().all(|x| x.is_finite());
+
+    let mut tiled_ijp: Option<crate::simd_dp::TiledIjp> = None;
+    #[cfg(target_arch = "x86_64")]
+    if dp_all_finite
+        && use_mrowblk
+        && multi.is_none()
+        && impmtx.is_none()
+        && !keep_full_h
+        && !simd_check
+        && lasti >= 3
+        && crate::simd_dp::should_try_tiled(lasti - 1, m)
+        && prof1.freqs[..n]
+            .iter()
+            .all(|row| row[..nalpha].iter().all(|x| x.is_finite()))
+    {
+        let nrows = lasti - 1;
+        tiled_ijp = unsafe {
+            if strict_part_tiebreak {
+                crate::simd_dp::adp_tiled_avx2::<true>(
+                    n, m, nrows, nalpha, matrix, prof1.freqs, prof1.nongap_freq,
+                    boundary.tail1, &dense_cpmx2, currentw, previousw, mj, mpj, &mut ijp,
+                    &ogcp1, &fgcp1, ogcp2, fgcp2, ngf2, &initverticalw, &mut lastverticalw,
+                )
+            } else {
+                crate::simd_dp::adp_tiled_avx2::<false>(
+                    n, m, nrows, nalpha, matrix, prof1.freqs, prof1.nongap_freq,
+                    boundary.tail1, &dense_cpmx2, currentw, previousw, mj, mpj, &mut ijp,
+                    &ogcp1, &fgcp1, ogcp2, fgcp2, ngf2, &initverticalw, &mut lastverticalw,
+                )
+            }
+        };
+        if tiled_ijp.is_some() {
+            let last_row = if (nrows & 1) == 0 { &currentw[..=m] } else { &previousw[..=m] };
+            h[h_base..=h_base + m].copy_from_slice(last_row);
+        }
+    }
+
     let mut dp_cancel_hit = false;
+    if tiled_ijp.is_none() {
     for i in 1..lasti {
         if (i & 31) == 0 && crate::dp_cancelled() {
             dp_cancel_hit = true;
@@ -1826,20 +2059,118 @@ pub fn profile_align_imp_view(
         std::mem::swap(&mut previousw, &mut currentw);
         previousw[0] = initverticalw[i - 1];
 
+        let gf1_im1 = prof1.nongap_freq[i - 1];
+        let gf1_i = if i < n { prof1.nongap_freq[i] } else { boundary.tail1 };
+        let fgcp1_im1 = fgcp1[i - 1];
+        let ogcp1_i = ogcp1[i];
+        let mut mi = unsafe {
+            fmadd(*ogcp2.get_unchecked(1), gf1_im1, *previousw.get_unchecked(0))
+        };
+        let mut mpi: i32 = 0;
+
+        // Fast path: fuse <= 4 active-letter match scoring straight into the
+        // 4-lane AVX2 Hillis-Steele DP loop (eliminating the separate mrowblk
+        // store + reload pass on 100% of canonical DNA rows and sparse protein rows).
+        #[cfg(target_arch = "x86_64")]
+        if dp_all_finite
+            && use_mrowblk
+            && fused4
+            && !par_match
+            && !simd_check
+            && impmtx.is_none()
+            && i < n
+            && mi.is_finite()
+        {
+            let (rmask, finite) = crate::simd_dp::compute_scarr_and_mask(
+                &prof1.freqs[i], matrix, nalpha, &mut scarr[..nalpha],
+            );
+            if finite {
+                currentw[0] = initverticalw[i];
+                let row_start = i * stride;
+                let ijp_row: &mut [i32] = &mut ijp[row_start..row_start + stride];
+                if rmask != 0 && rmask.count_ones() <= 4 {
+                    unsafe {
+                        if strict_part_tiebreak {
+                            crate::simd_dp::adp_row_avx2_fused4::<true>(
+                                &dense_cpmx2, &scarr[..nalpha], rmask,
+                                m, i, ijp_row, currentw, previousw, ogcp2, fgcp2,
+                                mj, mpj, ngf2, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        } else {
+                            crate::simd_dp::adp_row_avx2_fused4::<false>(
+                                &dense_cpmx2, &scarr[..nalpha], rmask,
+                                m, i, ijp_row, currentw, previousw, ogcp2, fgcp2,
+                                mj, mpj, ngf2, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        }
+                    }
+                } else {
+                    unsafe {
+                        crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &scarr[..nalpha], rmask, &mut currentw[..m]);
+                    }
+                    currentw[m] = 0.0;
+                    currentw[0] = initverticalw[i];
+                    unsafe {
+                        if strict_part_tiebreak {
+                            crate::simd_dp::adp_row_avx2::<true>(
+                                m, i, ijp_row, currentw, previousw, ogcp2, fgcp2,
+                                mj, mpj, ngf2, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        } else {
+                            crate::simd_dp::adp_row_avx2::<false>(
+                                m, i, ijp_row, currentw, previousw, ogcp2, fgcp2,
+                                mj, mpj, ngf2, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        }
+                    }
+                }
+                if keep_full_h {
+                    h[row_start..row_start + stride].copy_from_slice(&currentw[..=m]);
+                } else if i == lasti - 1 {
+                    h[h_base..=h_base + m].copy_from_slice(&currentw[..=m]);
+                }
+                lastverticalw[i] = currentw[m - 1];
+                continue;
+            }
+        }
+
         // Batch match_calc for row i (C line 816: ist+i)
         // Fills currentw[0..m-1]. Position m doesn't exist in prof2.
         if par_match {
             if i >= match_block_start + match_block_rows {
                 use rayon::prelude::*;
+                if !cpmx2_sparse_built {
+                    build_sparse_cpmx(
+                        prof2.freqs, m, nalpha,
+                        &mut cpmx2_sparse_offsets, &mut cpmx2_sparse_entries,
+                    );
+                    cpmx2_sparse_built = true;
+                }
                 match_block_start = i;
                 match_block_rows = MATCH_BLOCK_ROWS.min(lasti - i);
                 match_block.resize(match_block_rows * m, 0.0);
                 let (offsets, entries) = (&cpmx2_sparse_offsets, &cpmx2_sparse_entries);
+                let dense_ref = &dense_cpmx2;
                 match_block.par_chunks_mut(m).enumerate().for_each(|(r, out)| {
                     let mut row_scarr = vec![0.0f64; nalpha];
+                    let rp = match_block_start + r;
+                    #[cfg(target_arch = "x86_64")]
+                    if use_mrowblk && rp < n {
+                        let (rmask, finite) = crate::simd_dp::compute_scarr_and_mask(
+                            &prof1.freqs[rp], matrix, nalpha, &mut row_scarr,
+                        );
+                        if finite {
+                            unsafe { crate::simd_dp::mrowblk_avx2(dense_ref, &row_scarr, rmask, out); }
+                            return;
+                        }
+                    }
                     match_calc_row_into(
-                        match_block_start + r, out, &mut row_scarr,
-                        None, n, m, nalpha, matrix, &prof1.freqs,
+                        rp, out, &mut row_scarr,
+                        None, n, m, nalpha, matrix, prof1.freqs,
                         offsets, entries,
                     );
                 });
@@ -1847,11 +2178,33 @@ pub fn profile_align_imp_view(
             let off = (i - match_block_start) * m;
             currentw[..m].copy_from_slice(&match_block[off..off + m]);
         } else {
-            match_calc_row_into(
-                i, &mut currentw, &mut scarr[..nalpha],
-                multi, n, m, nalpha, matrix, &prof1.freqs,
-                &cpmx2_sparse_offsets, &cpmx2_sparse_entries,
-            );
+            let mut mrow_done = false;
+            #[cfg(target_arch = "x86_64")]
+            if use_mrowblk && i < n {
+                let (rmask, finite) = crate::simd_dp::compute_scarr_and_mask(
+                    &prof1.freqs[i], matrix, nalpha, &mut scarr[..nalpha],
+                );
+                if finite {
+                    unsafe {
+                        crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &scarr[..nalpha], rmask, &mut currentw[..m]);
+                    }
+                    mrow_done = true;
+                }
+            }
+            if !mrow_done {
+                if !cpmx2_sparse_built && multi.is_none() {
+                    build_sparse_cpmx(
+                        prof2.freqs, m, nalpha,
+                        &mut cpmx2_sparse_offsets, &mut cpmx2_sparse_entries,
+                    );
+                    cpmx2_sparse_built = true;
+                }
+                match_calc_row_into(
+                    i, &mut currentw, &mut scarr[..nalpha],
+                    multi, n, m, nalpha, matrix, prof1.freqs,
+                    &cpmx2_sparse_offsets, &cpmx2_sparse_entries,
+                );
+            }
         }
         // C: imp_match_out_vead(currentw, i, lgth2) — add impmtx[i][:] (Salignmm.c:1848).
         if let Some(imp) = impmtx {
@@ -1862,112 +2215,151 @@ pub fn profile_align_imp_view(
         currentw[m] = 0.0; // padding: no substitution score beyond prof2
         currentw[0] = initverticalw[i];
 
-        let gf1_im1 = prof1.nongap_freq[i - 1]; // i-1 in 0..n-1, always valid
-        // Per-row invariants — gf1_i, gf1_im1, fgcp1_im1, ogcp1_i do not
-        // depend on j; hoist out of the inner loop to save bounds checks +
-        // branch per cell. For long profiles (~hundreds of residues) this
-        // is a measurable win. (fgcp1_im1 / ogcp1_i were previously read
-        // inside the j-loop and re-loaded every iteration.)
-        let gf1_i = if i < n { prof1.nongap_freq[i] } else { boundary.tail1 };
-        let fgcp1_im1 = fgcp1[i - 1];
-        let ogcp1_i = ogcp1[i];
-        // Bind row i of the flat h / ijp matrices to local mutable slices
-        // of exactly `m + 1` cells (one checked range per row), so the
-        // inner loop indexes a slice of known length instead of re-deriving
-        // `i * stride + j` per cell.
-        // SAFETY (for the get_unchecked calls in j_loop): i < lasti <= n+1
-        // and h/ijp are sized (n+1) * (m+1), so this range is in bounds.
-        // CONFIRMED MICRO-WIN ~ a few % on long FFT-NS-i inputs.
         let row_start = i * stride;
         let h_row: &mut [f64] = if keep_full_h {
             &mut h[row_start..row_start + stride]
         } else {
-            // Single reused row; cell 0 mirrors `h[i][0] = initverticalw[i]`.
             h[h_base] = initverticalw[i];
             &mut h[h_base..h_base + stride]
         };
         let ijp_row: &mut [i32] = &mut ijp[row_start..row_start + stride];
-        // Bind shared cold slices to locals so the inner loop sees them
-        // as `&[T]` of statically-known length-bound rather than re-deriving
-        // a slice pointer per access. This is purely about giving LLVM
-        // enough info to eliminate the per-access bounds check in concert
-        // with the `get_unchecked` calls below.
         let prof2_ngf: &[f64] = ngf2;
         let ogcp2_s: &[f64] = ogcp2;
         let fgcp2_s: &[f64] = fgcp2;
         let mj_s: &mut [f64] = mj;
-        let mpj_s: &mut [usize] = mpj;
+        let mpj_s: &mut [i32] = mpj;
         let prev_s: &mut [f64] = previousw;
         let cur_s: &mut [f64] = currentw;
-        // SAFETY (the entire inner j-loop, inside j_loop):
-        //   - see j_loop's SAFETY doc-block.
-        // Use `fmadd` throughout. Apple clang fuses `a + b * c` into a
-        // single-rounding FMA; gcc in the Makefile's -std=c99 mode does not,
-        // even on aarch64. `fmadd` follows `mafft_types::fp` (compile-time).
-        // Matching the reference build's rounding count is required for
-        // bit-identity to C's A__align inner DP, which surfaces as tie-break
-        // divergences for matrices with flatter score landscapes (BL50:
-        // Apple clang gives width 712 on the sample, gcc gives 738).
-        let mut mi = unsafe {
-            fmadd(*ogcp2_s.get_unchecked(1), gf1_im1, *prev_s.get_unchecked(0))
-        };
-        let mut mpi: usize = 0;
 
-        // Dispatch the j-loop body to a const-generic specialisation.
-        // The 2×2 matrix of (TW, STRICT) lets LLVM strip the dead warp
-        // path entirely in the FFT-NS-i / L/G/E-INS-i case and replace
-        // the per-cell `if strict_part_tiebreak` branch with a constant
-        // choice. Dispatch cost is one fully-predicted branch per row,
-        // amortised over `m` inner cells.
-        match (try_warp, strict_part_tiebreak) {
-            (false, false) => j_loop::<false, false>(
-                m, i, h_row, ijp_row, cur_s, prev_s,
-                ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
-                gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
-                boundary.tail2, f_ext,
-                &mut mi, &mut mpi,
-                fpenalty_shift, warpbase,
-                &mut wmrecords, &prevwmrecords,
-                &mut warpi, &mut warpj,
-                &prevwarpi, &prevwarpj,
-                &mut warpis, &mut warpjs, &mut warpn,
-            ),
-            (false, true) => j_loop::<false, true>(
-                m, i, h_row, ijp_row, cur_s, prev_s,
-                ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
-                gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
-                boundary.tail2, f_ext,
-                &mut mi, &mut mpi,
-                fpenalty_shift, warpbase,
-                &mut wmrecords, &prevwmrecords,
-                &mut warpi, &mut warpj,
-                &prevwarpi, &prevwarpj,
-                &mut warpis, &mut warpjs, &mut warpn,
-            ),
-            (true, false) => j_loop::<true, false>(
-                m, i, h_row, ijp_row, cur_s, prev_s,
-                ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
-                gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
-                boundary.tail2, f_ext,
-                &mut mi, &mut mpi,
-                fpenalty_shift, warpbase,
-                &mut wmrecords, &prevwmrecords,
-                &mut warpi, &mut warpj,
-                &prevwarpi, &prevwarpj,
-                &mut warpis, &mut warpjs, &mut warpn,
-            ),
-            (true, true) => j_loop::<true, true>(
-                m, i, h_row, ijp_row, cur_s, prev_s,
-                ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
-                gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
-                boundary.tail2, f_ext,
-                &mut mi, &mut mpi,
-                fpenalty_shift, warpbase,
-                &mut wmrecords, &prevwmrecords,
-                &mut warpi, &mut warpj,
-                &prevwarpi, &prevwarpj,
-                &mut warpis, &mut warpjs, &mut warpn,
-            ),
+        #[cfg(target_arch = "x86_64")]
+        let simd_row_ok = dp_all_finite && mi.is_finite();
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd_row_ok = false;
+
+        if simd_row_ok {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if simd_check {
+                    let mut ref_cur = cur_s.to_vec();
+                    let mut ref_mj = mj_s.to_vec();
+                    let mut ref_mpj = mpj_s.to_vec();
+                    let mut ref_ijp = ijp_row.to_vec();
+                    let mut ref_h = h_row.to_vec();
+                    let mut ref_mi = mi;
+                    let mut ref_mpi = mpi;
+                    if strict_part_tiebreak {
+                        j_loop::<false, true>(
+                            m, i, &mut ref_h, &mut ref_ijp, &mut ref_cur, prev_s,
+                            ogcp2_s, fgcp2_s, &mut ref_mj, &mut ref_mpj, prof2_ngf,
+                            gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, boundary.tail2, f_ext,
+                            &mut ref_mi, &mut ref_mpi, fpenalty_shift, warpbase,
+                            &mut wmrecords, &prevwmrecords, &mut warpi, &mut warpj,
+                            &prevwarpi, &prevwarpj, &mut warpis, &mut warpjs, &mut warpn,
+                        );
+                        unsafe {
+                            crate::simd_dp::adp_row_avx2::<true>(
+                                m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
+                                mj_s, mpj_s, prof2_ngf, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        }
+                    } else {
+                        j_loop::<false, false>(
+                            m, i, &mut ref_h, &mut ref_ijp, &mut ref_cur, prev_s,
+                            ogcp2_s, fgcp2_s, &mut ref_mj, &mut ref_mpj, prof2_ngf,
+                            gf1_i, gf1_im1, fgcp1_im1, ogcp1_i, boundary.tail2, f_ext,
+                            &mut ref_mi, &mut ref_mpi, fpenalty_shift, warpbase,
+                            &mut wmrecords, &prevwmrecords, &mut warpi, &mut warpj,
+                            &prevwarpi, &prevwarpj, &mut warpis, &mut warpjs, &mut warpn,
+                        );
+                        unsafe {
+                            crate::simd_dp::adp_row_avx2::<false>(
+                                m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
+                                mj_s, mpj_s, prof2_ngf, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                                &mut mi, &mut mpi,
+                            );
+                        }
+                    }
+                    assert_eq!(mi.to_bits(), ref_mi.to_bits(), "DP_CHECK mi mismatch row={i}");
+                    assert_eq!(mpi, ref_mpi, "DP_CHECK mpi mismatch row={i}");
+                    for j in 1..=m {
+                        assert_eq!(cur_s[j].to_bits(), ref_cur[j].to_bits(), "DP_CHECK cur mismatch row={i} col={j}");
+                        assert_eq!(mj_s[j].to_bits(), ref_mj[j].to_bits(), "DP_CHECK mj mismatch row={i} col={j}");
+                        assert_eq!(mpj_s[j], ref_mpj[j], "DP_CHECK mpj mismatch row={i} col={j}");
+                        assert_eq!(ijp_row[j], ref_ijp[j], "DP_CHECK ijp mismatch row={i} col={j}");
+                    }
+                } else if strict_part_tiebreak {
+                    unsafe {
+                        crate::simd_dp::adp_row_avx2::<true>(
+                            m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
+                            mj_s, mpj_s, prof2_ngf, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                            &mut mi, &mut mpi,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        crate::simd_dp::adp_row_avx2::<false>(
+                            m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
+                            mj_s, mpj_s, prof2_ngf, gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                            &mut mi, &mut mpi,
+                        );
+                    }
+                }
+                if keep_full_h || i == lasti - 1 {
+                    h_row[..=m].copy_from_slice(&cur_s[..=m]);
+                }
+            }
+        } else {
+            match (try_warp, strict_part_tiebreak) {
+                (false, false) => j_loop::<false, false>(
+                    m, i, h_row, ijp_row, cur_s, prev_s,
+                    ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                    boundary.tail2, f_ext,
+                    &mut mi, &mut mpi,
+                    fpenalty_shift, warpbase,
+                    &mut wmrecords, &prevwmrecords,
+                    &mut warpi, &mut warpj,
+                    &prevwarpi, &prevwarpj,
+                    &mut warpis, &mut warpjs, &mut warpn,
+                ),
+                (false, true) => j_loop::<false, true>(
+                    m, i, h_row, ijp_row, cur_s, prev_s,
+                    ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                    boundary.tail2, f_ext,
+                    &mut mi, &mut mpi,
+                    fpenalty_shift, warpbase,
+                    &mut wmrecords, &prevwmrecords,
+                    &mut warpi, &mut warpj,
+                    &prevwarpi, &prevwarpj,
+                    &mut warpis, &mut warpjs, &mut warpn,
+                ),
+                (true, false) => j_loop::<true, false>(
+                    m, i, h_row, ijp_row, cur_s, prev_s,
+                    ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                    boundary.tail2, f_ext,
+                    &mut mi, &mut mpi,
+                    fpenalty_shift, warpbase,
+                    &mut wmrecords, &prevwmrecords,
+                    &mut warpi, &mut warpj,
+                    &prevwarpi, &prevwarpj,
+                    &mut warpis, &mut warpjs, &mut warpn,
+                ),
+                (true, true) => j_loop::<true, true>(
+                    m, i, h_row, ijp_row, cur_s, prev_s,
+                    ogcp2_s, fgcp2_s, mj_s, mpj_s, prof2_ngf,
+                    gf1_i, gf1_im1, fgcp1_im1, ogcp1_i,
+                    boundary.tail2, f_ext,
+                    &mut mi, &mut mpi,
+                    fpenalty_shift, warpbase,
+                    &mut wmrecords, &prevwmrecords,
+                    &mut warpi, &mut warpj,
+                    &prevwarpi, &prevwarpj,
+                    &mut warpis, &mut warpjs, &mut warpn,
+                ),
+            }
         }
         lastverticalw[i] = currentw[m - 1];
 
@@ -1980,6 +2372,7 @@ pub fn profile_align_imp_view(
             prevwarpj.copy_from_slice(&warpj);
         }
     }
+    } // if tiled_ijp.is_none()
 
     let mut ops: Vec<AlignOp> = Vec::new();
     let mut best_score = 0.0f64;
@@ -2063,18 +2456,28 @@ pub fn profile_align_imp_view(
         if impmtx.is_some() {
             // Atracking_localhom port: forward scan, `>=`, includes corner.
             let mut wm = lastverticalw[0];
+            let mut corner_val = if let Some(t) = tiled_ijp {
+                t.get(n, m, &ijp)
+            } else {
+                ijp[n * stride + m]
+            };
             for i in 0..n {
                 if lastverticalw[i] >= wm {
                     wm = lastverticalw[i];
-                    ijp[n * stride + m] = (n - i) as i32;
+                    corner_val = (n - i) as i32;
                 }
             }
             for j in 0..m {
                 let h_last_j = h[last_row_start + j];
                 if h_last_j >= wm {
                     wm = h_last_j;
-                    ijp[n * stride + m] = -((m - j) as i32);
+                    corner_val = -((m - j) as i32);
                 }
+            }
+            if let Some(t) = tiled_ijp {
+                t.set(n, m, &mut ijp, corner_val);
+            } else {
+                ijp[n * stride + m] = corner_val;
             }
             if keep_full_h { h[n * stride + m] = wm; }
             best_wm = Some(wm);
@@ -2082,23 +2485,33 @@ pub fn profile_align_imp_view(
             // Atracking port: reverse scan, strict `>`, excludes corner,
             // then corner fallback.
             let mut wm = last_row_corner - 1.0;
+            let mut corner_val = if let Some(t) = tiled_ijp {
+                t.get(n, m, &ijp)
+            } else {
+                ijp[n * stride + m]
+            };
             for j in (0..m - 1).rev() {
                 let g = h[last_row_start + j];
                 if g > wm {
                     wm = g;
-                    ijp[n * stride + m] = -((m - j) as i32);
+                    corner_val = -((m - j) as i32);
                 }
             }
             for i in (0..n - 1).rev() {
                 let g = lastverticalw[i];
                 if g > wm {
                     wm = g;
-                    ijp[n * stride + m] = (n - i) as i32;
+                    corner_val = (n - i) as i32;
                 }
             }
             if last_row_corner > wm {
                 wm = last_row_corner;
-                ijp[n * stride + m] = 0;
+                corner_val = 0;
+            }
+            if let Some(t) = tiled_ijp {
+                t.set(n, m, &mut ijp, corner_val);
+            } else {
+                ijp[n * stride + m] = corner_val;
             }
             if keep_full_h { h[n * stride + m] = wm; }
             best_wm = Some(wm);
@@ -2114,7 +2527,11 @@ pub fn profile_align_imp_view(
     let mut k = 0;
     while k <= klim {
         let (ifi, jfi): (i32, i32);
-        let v = ijp[iin as usize * stride + jin as usize];
+        let v = if let Some(t) = tiled_ijp {
+            t.get(iin as usize, jin as usize, &ijp)
+        } else {
+            ijp[iin as usize * stride + jin as usize]
+        };
         if v >= warpbase {
             // Warp transition (`Salignmm.c:479-482`). Jump to anchor
             // (warpis[idx], warpjs[idx]).
@@ -2255,7 +2672,7 @@ pub fn profile_align_imp_view(
             ogcp1, fgcp1, ogcp2: ogcp2_buf, fgcp2: fgcp2_buf,
             initverticalw, currentw: currentw_buf, previousw: previousw_buf,
             lastverticalw,
-            mj: mj_buf, mpj: mpj_buf, ngf2: ngf2_buf, scarr, bcarr,
+            mj: mj_buf, mpj: mpj_buf, ngf2: ngf2_buf, scarr, dense_cpmx2, bcarr,
             cpmx1_sparse_offsets, cpmx1_sparse_entries,
             cpmx2_sparse_offsets, cpmx2_sparse_entries,
             wmrecords, prevwmrecords,
@@ -2320,7 +2737,7 @@ pub fn pairwise_align11_ex(
     let n = seq1.len();
     let m = seq2.len();
     if n == 0 || m == 0 {
-        return Alignment { seq1: Vec::new(), seq2: Vec::new(), score: 0.0, operations: Vec::new() };
+        return Alignment::against_gaps(n, m);
     }
 
     let nalpha = matrix.len();
@@ -2382,7 +2799,7 @@ pub fn pairwise_align11_ex(
 
     // m[j] = currentw[j-1], NO ogcp multiplication (C line 1218)
     let mut mj = vec![f64::NEG_INFINITY; m + 1];
-    let mut mpj = vec![0usize; m + 1];
+    let mut mpj = vec![0i32; m + 1];
     for j in 1..=m {
         mj[j] = currentw[j - 1];
         mpj[j] = 0;
@@ -2395,6 +2812,21 @@ pub fn pairwise_align11_ex(
     let mut lastverticalw = vec![0.0f64; n + 1];
     if m > 0 { lastverticalw[0] = currentw[m - 1]; }
 
+    let seq2_idx: Vec<usize> = seq2
+        .iter()
+        .map(|&c| {
+            let idx = amino_map[c as usize] as usize;
+            if idx < nalpha { idx } else { usize::MAX }
+        })
+        .collect();
+    #[cfg(target_arch = "x86_64")]
+    let use_gdp_avx2 = penalty_ex == 0.0
+        && crate::simd_dp::simd_dp_enabled()
+        && m >= 4
+        && n < (1 << 28)
+        && m < (1 << 28)
+        && penalty.is_finite();
+
     let lasti = if tail_gap { n + 1 } else { n };
     for i in 1..lasti {
         std::mem::swap(&mut previousw, &mut currentw);
@@ -2403,28 +2835,39 @@ pub fn pairwise_align11_ex(
         // match_calc_mtx for row i (C line 1252: uses index i, not i-1)
         // C fills currentw[0..lgth2-1]. Position m is padding (0).
         if i < n {
-            for j in 0..m {
-                currentw[j] = score_pair(seq1[i], seq2[j]);
+            let r1 = amino_map[seq1[i] as usize] as usize;
+            if r1 < nalpha {
+                let row = &matrix[r1];
+                for j in 0..m {
+                    let c2 = seq2_idx[j];
+                    currentw[j] = if c2 < nalpha { row[c2] } else { 0.0 };
+                }
+            } else {
+                currentw[..m].fill(0.0);
             }
         } else {
-            // Out-of-bounds tail row: C's over-allocated arrays give zeros
-            for j in 0..m {
-                currentw[j] = 0.0;
-            }
+            currentw[..m].fill(0.0);
         }
         currentw[m] = 0.0; // padding: no substitution score beyond seq2
         currentw[0] = initverticalw[i];
 
         // mi = previousw[0], NO ogcp2 multiplication (C line 1275)
         let mut mi = previousw[0];
-        let mut mpi: usize = 0;
+        let mut mpi: i32 = 0;
 
-        // C `Galign11.c:1336-1337`: `fpenalty_ex_i = (i < lgth1) ?
-        // fpenalty_ex : 0.0` (boundary fix from 2018/May/11). Match
-        // verbatim — at the tail-row (i == n) the in-row extension
-        // contribution is zeroed.
         let fpenalty_ex_i = if i < n { penalty_ex } else { 0.0 };
         let ijp_row = &mut ijp[i * stride..(i + 1) * stride];
+        #[cfg(target_arch = "x86_64")]
+        if use_gdp_avx2 && mi.is_finite() {
+            unsafe {
+                crate::simd_dp::gdp_row_avx2(
+                    m + 1, i, penalty, ijp_row, &mut currentw, &previousw,
+                    &mut mj, &mut mpj, &mut mi, &mut mpi,
+                );
+            }
+            if m > 0 { lastverticalw[i] = currentw[m - 1]; }
+            continue;
+        }
         for j in 1..=m {
             let mut wm = previousw[j - 1];
             ijp_row[j] = 0;
@@ -2433,13 +2876,13 @@ pub fn pairwise_align11_ex(
             let g = mi + penalty;
             if g > wm {
                 wm = g;
-                ijp_row[j] = -(j as i32 - mpi as i32);
+                ijp_row[j] = -(j as i32 - mpi);
             }
             // Open from diagonal (C line 1311)
             let g = previousw[j - 1];
             if g >= mi {
                 mi = g;
-                mpi = j - 1;
+                mpi = (j - 1) as i32;
             }
             // C `Galign11.c:1362-1363`: `mi += fpenalty_ex_i`
             // — per-cell in-row gap extension contribution.
@@ -2449,13 +2892,13 @@ pub fn pairwise_align11_ex(
             let g = mj[j] + penalty;
             if g > wm {
                 wm = g;
-                ijp_row[j] = i as i32 - mpj[j] as i32;
+                ijp_row[j] = i as i32 - mpj[j];
             }
             // Open from diagonal (C line 1330)
             let g = previousw[j - 1];
             if g >= mj[j] {
                 mj[j] = g;
-                mpj[j] = i - 1;
+                mpj[j] = (i - 1) as i32;
             }
             // C `Galign11.c:1381-1384`: `if (j < lgth2) m[j] += fpenalty_ex;`
             // — per-cell in-col gap extension contribution, gated on
@@ -2472,23 +2915,33 @@ pub fn pairwise_align11_ex(
     // Tail gap handling. After the loop `currentw` holds the last computed
     // row: row `n` when `tail_gap` (its cell `m` is the score), otherwise
     // row `n - 1` (row 0 when `n == 1`), which is C's `lasthorizontalw`.
+    // Mirrors C `Galign11.c::Atracking` `#if 1` (lines 137-161): reverse scan
+    // with strict `>` excluding the corner `(n-1, m-1)`, then corner checked
+    // last with strict `>` so any tied terminal gap wins over `(n-1, m-1)`.
     let score = if tail_gap {
         currentw[m]
     } else {
-        let mut wm = lastverticalw[0];
-        ijp[n * stride + m] = 0;
-        for i in 0..n {
-            if lastverticalw[i] >= wm {
-                wm = lastverticalw[i];
-                ijp[n * stride + m] = (n - i) as i32;
+        let mut wm = currentw[m - 1] - 1.0;
+        let mut corner_val = 0i32;
+        for j in (0..m - 1).rev() {
+            let g = currentw[j];
+            if g > wm {
+                wm = g;
+                corner_val = -((m - j) as i32);
             }
         }
-        for j in 0..m {
-            if currentw[j] >= wm {
-                wm = currentw[j];
-                ijp[n * stride + m] = -((m - j) as i32);
+        for i in (0..n - 1).rev() {
+            let g = lastverticalw[i];
+            if g > wm {
+                wm = g;
+                corner_val = (n - i) as i32;
             }
         }
+        if currentw[m - 1] > wm {
+            wm = currentw[m - 1];
+            corner_val = 0;
+        }
+        ijp[n * stride + m] = corner_val;
         wm
     };
 
@@ -2656,5 +3109,27 @@ mod tests {
         // FP rounding than from-scratch.
         assert!(max_diff < 1e-14,
             "incremental vs from-scratch diverge by {:.3e}", max_diff);
+    }
+
+    #[test]
+    fn pairwise_align11_ex_tail_gap_false_tie_prefers_trailing_gap_like_c() {
+        // Regression test for homfam_sdr N18250 vs N2478 divergence:
+        // When `tail_gap == false` and an interior end-point `(n-1, j)` ties
+        // the corner `(n-1, m-1)`, C `Galign11.c::Atracking` `#if 1` checks
+        // `lasthorizontalw[m-1] > wm` strictly last so the trailing gap wins,
+        // matching `profile_align(..., false, false)` bit-for-bit.
+        let (mtx, map) = simple_setup();
+        let s1 = b"AC";
+        let s2 = b"ACGCAC";
+        let aln11 = pairwise_align11_ex(s1, s2, &mtx, &map, -200.0, 0.0, false, false);
+        let p1 = Profile::from_aligned(&[&s1[..]], &[1.0], &map, 5);
+        let p2 = Profile::from_aligned(&[&s2[..]], &[1.0], &map, 5);
+        let gap = GapModel::new(-200.0, 0.0);
+        let aln_p = profile_align(&p1, &p2, &mtx, &gap, false, false);
+        assert_eq!(aln11.operations, aln_p.operations);
+        assert_eq!(aln11.score.to_bits(), aln_p.score.to_bits());
+        // Empty-segment edge case must emit pure gaps, not drop residues.
+        let emp = pairwise_align11_ex(b"", b"ACG", &mtx, &map, -200.0, 0.0, true, true);
+        assert_eq!(emp.operations, vec![AlignOp::Insert; 3]);
     }
 }

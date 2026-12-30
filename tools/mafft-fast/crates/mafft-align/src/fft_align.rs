@@ -9,12 +9,15 @@
 use mafft_types::fp::fmadd;
 use mafft_fft::{
     alignable_segments, block_align, get_top_candidates,
-    multichannel_correlate, soukan_c_compat, SegmentParams,
+    multichannel_correlate, soukan_c_compat, soukan_c_compat_single, SegmentParams,
 };
 
-use crate::dp::{Alignment, GapModel};
+use crate::dp::{AlignOp, Alignment, GapModel};
 use crate::msalign::msalignmm;
-use crate::profile::{align_with_anchors_outgap, align_with_anchors_outgap_msalign, profile_align, Profile};
+use crate::profile::{
+    align_with_anchors_outgap, align_with_anchors_outgap_msalign, pairwise_align11_ex,
+    profile_align, Profile,
+};
 
 /// `fft.h` `NKOUHO_LONG`. `Falign_udpari_long` asks `getKouho` for this
 /// many lags; ordinary `Falign` asks for `NKOUHO` (20).
@@ -148,8 +151,14 @@ pub fn find_fft_anchors(
     if n == 0 || m == 0 {
         return None;
     }
+    // `alignable_segments` walks `1..len - win` and emits only when `length > win`,
+    // which is impossible unless `len >= 2 * win + 2`.
+    if n.min(m) <= 2 * params.segment_params.window_size + 1 {
+        return None;
+    }
 
     let fft_size = fft_length(n, m);
+    let use_vec2 = matches!(std::env::var("FASTBIO_MAFFT_FFT_VEC2").as_deref(), Ok("1"));
     let udpari_nuc = if params.udpari_long && params.property_channels.is_none() {
         Some(params.nuc_rows.as_ref().expect("Falign_udpari_long on nucleotides needs nuc_rows"))
     } else {
@@ -158,29 +167,35 @@ pub fn find_fft_anchors(
     let soukan = if let Some(rows) = udpari_nuc {
         // `Falign_udpari_long`, `scoremtx == -1`: one complex `seq_vec_4`
         // channel per group (`Falign.c:2785`, `:2825`).
-        let a = seq_vec_4(&rows.rows1, &rows.eff1, fft_size);
-        let b = seq_vec_4(&rows.rows2, &rows.eff2, fft_size);
-        soukan_c_compat(&[a], &[b])
+        let mut a = seq_vec_4(&rows.rows1, &rows.eff1, fft_size);
+        let mut b = seq_vec_4(&rows.rows2, &rows.eff2, fft_size);
+        soukan_c_compat_single(&mut a, &mut b)
     } else if let Some((polarity, volume)) = &params.property_channels {
-        // Mirrors C's `seq_vec_2` 2-channel polarity+volume convolution
-        // (`Falign.c:342-348`). Used by all protein scoring matrices.
-        let channels_a = profile_to_property_channels(prof1, polarity, volume, fft_size);
-        let channels_b = profile_to_property_channels(prof2, polarity, volume, fft_size);
-        let raw_corr = multichannel_correlate(&channels_a, &channels_b);
-        let nlen = fft_size;
-        let nlen2 = nlen / 2;
-        let mut soukan = vec![0.0f64; nlen];
-        for idx in 0..nlen {
-            let lag = idx as i32 - nlen2 as i32;
-            let src = lag.rem_euclid(nlen as i32) as usize;
-            soukan[idx] = raw_corr[src];
+        if use_vec2 {
+            let channels_a = profile_to_property_channels(prof1, polarity, volume, fft_size);
+            let channels_b = profile_to_property_channels(prof2, polarity, volume, fft_size);
+            let raw_corr = multichannel_correlate(&channels_a, &channels_b);
+            let nlen = fft_size;
+            let nlen2 = nlen / 2;
+            let mut soukan = vec![0.0f64; nlen];
+            for idx in 0..nlen {
+                let lag = idx as i32 - nlen2 as i32;
+                let src = lag.rem_euclid(nlen as i32) as usize;
+                soukan[idx] = raw_corr[src];
+            }
+            soukan
+        } else {
+            // Mirrors C's `Falign.c:1120 seq_vec_5`: 1 complex channel with
+            // real = polarity, imag = volume (3 FFTs instead of 5, zero clones).
+            let mut a = profile_to_seq_vec5(prof1, polarity, volume, fft_size);
+            let mut b = profile_to_seq_vec5(prof2, polarity, volume, fft_size);
+            soukan_c_compat_single(&mut a, &mut b)
         }
-        soukan
+    } else if params.num_channels == 1 {
+        let mut a = profile_to_channel0(prof1, fft_size);
+        let mut b = profile_to_channel0(prof2, fft_size);
+        soukan_c_compat_single(&mut a, &mut b)
     } else {
-        // C's `seq_vec_3` indicator channels (`Falign.c:1133`), correlated
-        // exactly as `Falign` does. For nucleotides that is ONE channel:
-        // `n20or4or2 = 1` when `scoremtx == -1` (`Falign.c:923`), so only
-        // the first alphabet letter (`a`) enters the correlation.
         let channels_a = profile_to_channels(prof1, params.num_channels, fft_size);
         let channels_b = profile_to_channels(prof2, params.num_channels, fft_size);
         soukan_c_compat(&channels_a, &channels_b)
@@ -203,33 +218,65 @@ pub fn find_fft_anchors(
     // (`Falign.c:1310`) and break on first empty `tmpint == 0`
     // (`Falign.c:1330`). `Falign_udpari_long` leaves that break commented
     // out (`Falign.c:2999`) and walks every candidate.
+    // Pre-extract sparse non-zero profile columns once across all candidate lags.
+    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(site_matrix.len());
+    let (sp1_off, sp1_ent) = build_sparse_site_profile(&prof1.freqs, n, nalpha);
+    let (sp2_off, sp2_ent) = build_sparse_site_profile(&prof2.freqs, m, nalpha);
+
     struct PairSeg { center1: usize, center2: usize, score: f64 }
     let mut all: Vec<PairSeg> = Vec::new();
-    for cand in &candidates {
-        let lag = cand.lag;
-        if lag <= -(n as i32) || lag >= m as i32 { continue; }
-        let shifted_scores = shift_and_score(prof1, prof2, site_matrix, lag, params.total_eff);
-        let segments = alignable_segments(&shifted_scores, &params.segment_params);
-        if segments.is_empty() {
-            if params.udpari_long {
-                continue;
-            }
-            break; // C Falign: `if(tmpint == 0) break;`
+    if params.udpari_long && candidates.len() >= 16 && crate::parallel_enabled() {
+        use rayon::prelude::*;
+        let per_cand: Vec<Vec<PairSeg>> = candidates
+            .par_iter()
+            .map(|cand| {
+                let lag = cand.lag;
+                if lag <= -(n as i32) || lag >= m as i32 {
+                    return Vec::new();
+                }
+                let shifted_scores = shift_and_score_sparse(
+                    n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, params.total_eff,
+                );
+                let segments = alignable_segments(&shifted_scores, &params.segment_params);
+                let mut out = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                        (seg.center, seg.center as i32 + lag)
+                    } else {
+                        ((seg.center as i32 - lag) as usize, seg.center as i32)
+                    };
+                    if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                    out.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+                }
+                out
+            })
+            .collect();
+        for chunk in per_cand {
+            all.extend(chunk);
         }
-        for seg in segments {
-            // shift_and_score's `seg.center` is in the shifted-frame:
-            //   lag >= 0: index in prof1 → seq1_idx = center, seq2_idx = center + lag
-            //   lag <  0: index in prof2 → seq2_idx = center, seq1_idx = center - lag
-            // Either way `seq2_idx - seq1_idx == lag`. Mirrors C's segment1/2
-            // mapping in Falign.c:540-563 and the same mapping in
-            // `Falign_udpari_long` (`Falign.c:3009-3031`).
-            let (c1, c2_signed): (usize, i32) = if lag >= 0 {
-                (seg.center, seg.center as i32 + lag)
-            } else {
-                ((seg.center as i32 - lag) as usize, seg.center as i32)
-            };
-            if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
-            all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+    } else {
+        for cand in &candidates {
+            let lag = cand.lag;
+            if lag <= -(n as i32) || lag >= m as i32 { continue; }
+            let shifted_scores = shift_and_score_sparse(
+                n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, params.total_eff,
+            );
+            let segments = alignable_segments(&shifted_scores, &params.segment_params);
+            if segments.is_empty() {
+                if params.udpari_long {
+                    continue;
+                }
+                break; // C Falign: `if(tmpint == 0) break;`
+            }
+            for seg in segments {
+                let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                    (seg.center, seg.center as i32 + lag)
+                } else {
+                    ((seg.center as i32 - lag) as usize, seg.center as i32)
+                };
+                if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+            }
         }
     }
 
@@ -356,6 +403,441 @@ pub fn fft_profile_align(
     }
 }
 
+/// Borrowed-reference variant of [`fft_profile_align`] avoiding per-step
+/// cloning of `site_matrix` and `property_channels` across progressive merges.
+#[allow(clippy::too_many_arguments)]
+pub fn fft_profile_align_ref(
+    prof1: &Profile,
+    prof2: &Profile,
+    matrix: &[Vec<f64>],
+    site_matrix: &[Vec<f64>],
+    property_channels: Option<(&[f64], &[f64])>,
+    segment_params: &SegmentParams,
+    gap: &GapModel,
+    head_gap: bool,
+    tail_gap: bool,
+    total_eff: f64,
+    udpari_long: bool,
+    nuc_rows: Option<&NucRows>,
+) -> Alignment {
+    let n = prof1.length;
+    let m = prof2.length;
+    if n == 0 || m == 0 {
+        return Alignment::against_gaps(n, m);
+    }
+
+    let anchors = find_fft_anchors_ref(
+        prof1, prof2, site_matrix, property_channels, segment_params, gap,
+        total_eff, udpari_long, nuc_rows,
+    );
+    match anchors {
+        Some(anchors) => {
+            if udpari_long {
+                align_with_anchors_outgap_msalign(prof1, prof2, matrix, gap, &anchors, head_gap)
+            } else {
+                align_with_anchors_outgap(prof1, prof2, matrix, gap, &anchors, head_gap)
+            }
+        }
+        None => {
+            if udpari_long {
+                msalignmm(prof1, prof2, matrix, gap, head_gap, tail_gap)
+            } else {
+                profile_align(prof1, prof2, matrix, gap, head_gap, tail_gap)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_fft_anchors_ref(
+    prof1: &Profile,
+    prof2: &Profile,
+    site_matrix: &[Vec<f64>],
+    property_channels: Option<(&[f64], &[f64])>,
+    segment_params: &SegmentParams,
+    gap: &GapModel,
+    total_eff: f64,
+    udpari_long: bool,
+    nuc_rows: Option<&NucRows>,
+) -> Option<Vec<(usize, usize)>> {
+    let n = prof1.length;
+    let m = prof2.length;
+    if n == 0 || m == 0 || n.min(m) <= 2 * segment_params.window_size + 1 {
+        return None;
+    }
+
+    let fft_size = fft_length(n, m);
+    let use_vec2 = matches!(std::env::var("FASTBIO_MAFFT_FFT_VEC2").as_deref(), Ok("1"));
+    let soukan = if udpari_long && property_channels.is_none() {
+        let rows = nuc_rows.expect("Falign_udpari_long on nucleotides needs nuc_rows");
+        let mut a = seq_vec_4(&rows.rows1, &rows.eff1, fft_size);
+        let mut b = seq_vec_4(&rows.rows2, &rows.eff2, fft_size);
+        soukan_c_compat_single(&mut a, &mut b)
+    } else if let Some((polarity, volume)) = property_channels {
+        if use_vec2 {
+            let channels_a = profile_to_property_channels(prof1, polarity, volume, fft_size);
+            let channels_b = profile_to_property_channels(prof2, polarity, volume, fft_size);
+            let raw_corr = multichannel_correlate(&channels_a, &channels_b);
+            let nlen = fft_size;
+            let nlen2 = nlen / 2;
+            let mut soukan = vec![0.0f64; nlen];
+            for idx in 0..nlen {
+                let lag = idx as i32 - nlen2 as i32;
+                let src = lag.rem_euclid(nlen as i32) as usize;
+                soukan[idx] = raw_corr[src];
+            }
+            soukan
+        } else {
+            let mut a = profile_to_seq_vec5(prof1, polarity, volume, fft_size);
+            let mut b = profile_to_seq_vec5(prof2, polarity, volume, fft_size);
+            soukan_c_compat_single(&mut a, &mut b)
+        }
+    } else {
+        let mut a = profile_to_channel0(prof1, fft_size);
+        let mut b = profile_to_channel0(prof2, fft_size);
+        soukan_c_compat_single(&mut a, &mut b)
+    };
+
+    let n_cand = if udpari_long { NKOUHO_LONG } else { 20 };
+    let candidates = get_top_candidates(&soukan, n_cand);
+
+    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(site_matrix.len());
+    let (sp1_off, sp1_ent) = build_sparse_site_profile(&prof1.freqs, n, nalpha);
+    let (sp2_off, sp2_ent) = build_sparse_site_profile(&prof2.freqs, m, nalpha);
+
+    struct PairSeg { center1: usize, center2: usize, score: f64 }
+    let mut all: Vec<PairSeg> = Vec::new();
+    if udpari_long && candidates.len() >= 16 && crate::parallel_enabled() {
+        use rayon::prelude::*;
+        let per_cand: Vec<Vec<PairSeg>> = candidates
+            .par_iter()
+            .map(|cand| {
+                let lag = cand.lag;
+                if lag <= -(n as i32) || lag >= m as i32 {
+                    return Vec::new();
+                }
+                let shifted_scores = shift_and_score_sparse(
+                    n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, total_eff,
+                );
+                let segments = alignable_segments(&shifted_scores, segment_params);
+                let mut out = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                        (seg.center, seg.center as i32 + lag)
+                    } else {
+                        ((seg.center as i32 - lag) as usize, seg.center as i32)
+                    };
+                    if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                    out.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+                }
+                out
+            })
+            .collect();
+        for chunk in per_cand {
+            all.extend(chunk);
+        }
+    } else {
+        for cand in &candidates {
+            let lag = cand.lag;
+            if lag <= -(n as i32) || lag >= m as i32 { continue; }
+            let shifted_scores = shift_and_score_sparse(
+                n, m, &sp1_off, &sp1_ent, &sp2_off, &sp2_ent, site_matrix, lag, total_eff,
+            );
+            let segments = alignable_segments(&shifted_scores, segment_params);
+            if segments.is_empty() {
+                if udpari_long {
+                    continue;
+                }
+                break;
+            }
+            for seg in segments {
+                let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                    (seg.center, seg.center as i32 + lag)
+                } else {
+                    ((seg.center as i32 - lag) as usize, seg.center as i32)
+                };
+                if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+                all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+            }
+        }
+    }
+
+    if all.is_empty() { return None; }
+
+    if udpari_long && all.len() >= UDPARI_ANCHOR_CAP {
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by(|&a, &b| all[a].center1.cmp(&all[b].center1));
+        let mut cuts: Vec<(usize, usize)> = vec![(0, 0)];
+        for (i, &idx) in order.iter().enumerate() {
+            let seg = &all[idx];
+            let (c1, c2) = (seg.center1, seg.center2);
+            let (p1, p2) = *cuts.last().unwrap();
+            if c1 > p1 && c2 > p2 {
+                cuts.push((c1, c2));
+            } else if i > 0 && seg.score > all[order[i - 1]].score && cuts.len() >= 2 {
+                let (q1, q2) = cuts[cuts.len() - 2];
+                if c1 > q1 && c2 > q2 {
+                    *cuts.last_mut().unwrap() = (c1, c2);
+                }
+            }
+        }
+        let anchors: Vec<(usize, usize)> = cuts.into_iter().skip(1)
+            .filter(|&(a, b)| a < n && b < m)
+            .collect();
+        return if anchors.is_empty() { None } else { Some(anchors) };
+    }
+
+    let nseg = all.len();
+    let mut sort1: Vec<usize> = (0..nseg).collect();
+    sort1.sort_by(|&a, &b| all[a].center1.cmp(&all[b].center1));
+    let mut sort2: Vec<usize> = (0..nseg).collect();
+    sort2.sort_by(|&a, &b| all[a].center2.cmp(&all[b].center2));
+    let mut rank1 = vec![0usize; nseg];
+    let mut rank2 = vec![0usize; nseg];
+    for (r, &i) in sort1.iter().enumerate() { rank1[i] = r; }
+    for (r, &i) in sort2.iter().enumerate() { rank2[i] = r; }
+
+    let size = nseg + 2;
+    let mut crossscore = vec![vec![0.0f64; size]; size];
+    for i in 0..nseg {
+        crossscore[rank1[i] + 1][rank2[i] + 1] = all[i].score;
+    }
+    crossscore[0][0] = 1e7;
+    crossscore[size - 1][size - 1] = 1e7;
+
+    let (sel_i, sel_j) = block_align(&crossscore, gap.open);
+    let mut anchors: Vec<(usize, usize)> = Vec::new();
+    for (&si, &sj) in sel_i.iter().zip(sel_j.iter()) {
+        if si == 0 || si == size - 1 || sj == 0 || sj == size - 1 { continue; }
+        let r1 = si - 1;
+        let r2 = sj - 1;
+        if r1 >= nseg || r2 >= nseg { continue; }
+        let seg_idx = sort1[r1];
+        if rank2[seg_idx] != r2 { continue; }
+        let seg = &all[seg_idx];
+        if seg.center1 < n && seg.center2 < m {
+            anchors.push((seg.center1, seg.center2));
+        }
+    }
+    if anchors.is_empty() { None } else { Some(anchors) }
+}
+
+/// Exact 1-vs-1 FFT-accelerated pairwise alignment mirroring `Falign.c:1690`
+/// (`clus1 == 1 && clus2 == 1` -> `G__align11` per segment), completely
+/// avoiding `Profile::from_aligned`, `DenseCpmx2`, and `sub_profile` cloning.
+#[allow(clippy::too_many_arguments)]
+pub fn fft_pairwise_align11(
+    seq1: &[u8],
+    seq2: &[u8],
+    matrix: &[Vec<f64>],
+    site_matrix: &[Vec<f64>],
+    amino_map: &[u8; 256],
+    nalpha: usize,
+    property_channels: Option<(&[f64], &[f64])>,
+    segment_params: &SegmentParams,
+    gap: &GapModel,
+    head_gap: bool,
+    tail_gap: bool,
+) -> Alignment {
+    let n = seq1.len();
+    let m = seq2.len();
+    if n == 0 || m == 0 {
+        return Alignment::against_gaps(n, m);
+    }
+
+    let run_seg = |s1: &[u8], s2: &[u8], hg: bool, tg: bool| -> Alignment {
+        pairwise_align11_ex(s1, s2, matrix, amino_map, gap.open, gap.extend, hg, tg)
+    };
+
+    if n.min(m) <= 2 * segment_params.window_size + 1 {
+        return run_seg(seq1, seq2, head_gap, tail_gap);
+    }
+
+    let fft_size = fft_length(n, m);
+    let mut a = vec![num_complex::Complex64::new(0.0, 0.0); fft_size];
+    let mut b = vec![num_complex::Complex64::new(0.0, 0.0); fft_size];
+    if let Some((polarity, volume)) = property_channels {
+        let plen = polarity.len().min(volume.len());
+        for (pos, &ch) in seq1.iter().enumerate() {
+            let idx = amino_map[ch as usize] as usize;
+            if idx < plen {
+                a[pos] = num_complex::Complex64::new(polarity[idx], volume[idx]);
+            }
+        }
+        for (pos, &ch) in seq2.iter().enumerate() {
+            let idx = amino_map[ch as usize] as usize;
+            if idx < plen {
+                b[pos] = num_complex::Complex64::new(polarity[idx], volume[idx]);
+            }
+        }
+    } else {
+        for (pos, &ch) in seq1.iter().enumerate() {
+            if amino_map[ch as usize] == 0 {
+                a[pos].re = 1.0;
+            }
+        }
+        for (pos, &ch) in seq2.iter().enumerate() {
+            if amino_map[ch as usize] == 0 {
+                b[pos].re = 1.0;
+            }
+        }
+    }
+
+    let soukan = soukan_c_compat_single(&mut a, &mut b);
+    let candidates = get_top_candidates(&soukan, 20);
+    let sm_len = nalpha.min(site_matrix.len());
+
+    // Pre-map seq1/seq2 bytes to alphabet indices once for fast lag scoring
+    let idx1: Vec<u8> = seq1.iter().map(|&c| amino_map[c as usize]).collect();
+    let idx2: Vec<u8> = seq2.iter().map(|&c| amino_map[c as usize]).collect();
+
+    struct PairSeg { center1: usize, center2: usize, score: f64 }
+    let mut all: Vec<PairSeg> = Vec::new();
+    let mut shifted_scores = Vec::with_capacity(n.min(m));
+    for cand in &candidates {
+        let lag = cand.lag;
+        if lag <= -(n as i32) || lag >= m as i32 { continue; }
+        let (off1, off2, valid_len) = if lag >= 0 {
+            let l = lag as usize;
+            (0usize, l, n.min(m - l))
+        } else {
+            let l = (-lag) as usize;
+            (l, 0usize, (n - l).min(m))
+        };
+        shifted_scores.clear();
+        for pos in 0..valid_len {
+            let k = idx1[off1 + pos] as usize;
+            let l = idx2[off2 + pos] as usize;
+            let s = if k < sm_len && l < site_matrix[k].len() {
+                site_matrix[k][l]
+            } else {
+                0.0
+            };
+            shifted_scores.push(s);
+        }
+        let segments = alignable_segments(&shifted_scores, segment_params);
+        if segments.is_empty() {
+            break;
+        }
+        for seg in segments {
+            let (c1, c2_signed): (usize, i32) = if lag >= 0 {
+                (seg.center, seg.center as i32 + lag)
+            } else {
+                ((seg.center as i32 - lag) as usize, seg.center as i32)
+            };
+            if c1 >= n || c2_signed < 0 || (c2_signed as usize) >= m { continue; }
+            all.push(PairSeg { center1: c1, center2: c2_signed as usize, score: seg.score });
+        }
+    }
+
+    if all.is_empty() {
+        return run_seg(seq1, seq2, head_gap, tail_gap);
+    }
+
+    let nseg = all.len();
+    let mut sort1: Vec<usize> = (0..nseg).collect();
+    sort1.sort_by(|&x, &y| all[x].center1.cmp(&all[y].center1));
+    let mut sort2: Vec<usize> = (0..nseg).collect();
+    sort2.sort_by(|&x, &y| all[x].center2.cmp(&all[y].center2));
+    let mut rank1 = vec![0usize; nseg];
+    let mut rank2 = vec![0usize; nseg];
+    for (r, &i) in sort1.iter().enumerate() { rank1[i] = r; }
+    for (r, &i) in sort2.iter().enumerate() { rank2[i] = r; }
+
+    let size = nseg + 2;
+    let mut crossscore = vec![vec![0.0f64; size]; size];
+    for i in 0..nseg {
+        crossscore[rank1[i] + 1][rank2[i] + 1] = all[i].score;
+    }
+    crossscore[0][0] = 1e7;
+    crossscore[size - 1][size - 1] = 1e7;
+
+    let (sel_i, sel_j) = block_align(&crossscore, gap.open);
+    let mut cut1: Vec<usize> = Vec::with_capacity(sel_i.len() + 2);
+    let mut cut2: Vec<usize> = Vec::with_capacity(sel_i.len() + 2);
+    cut1.push(0);
+    cut2.push(0);
+    for (&si, &sj) in sel_i.iter().zip(sel_j.iter()) {
+        if si == 0 || si == size - 1 || sj == 0 || sj == size - 1 { continue; }
+        let r1 = si - 1;
+        let r2 = sj - 1;
+        if r1 >= nseg || r2 >= nseg { continue; }
+        let seg_idx = sort1[r1];
+        if rank2[seg_idx] != r2 { continue; }
+        let seg = &all[seg_idx];
+        let (a1, a2) = (seg.center1, seg.center2);
+        if a1 >= n || a2 >= m { continue; }
+        let prev1 = *cut1.last().unwrap();
+        let prev2 = *cut2.last().unwrap();
+        if a1 < prev1 || a2 < prev2 || (a1 == prev1 && a2 == prev2) { continue; }
+        cut1.push(a1);
+        cut2.push(a2);
+    }
+    cut1.push(n);
+    cut2.push(m);
+    let count = cut1.len();
+    if count == 2 {
+        return run_seg(seq1, seq2, head_gap, tail_gap);
+    }
+
+    let mut all_ops: Vec<AlignOp> = Vec::with_capacity(n + m);
+    let mut total_score = 0.0;
+    for i in 0..count - 1 {
+        let (p1, q1) = (cut1[i], cut1[i + 1]);
+        let (p2, q2) = (cut2[i], cut2[i + 1]);
+        let hg = if i == 0 { head_gap } else { true };
+        let tg = if i == count - 2 { tail_gap } else { true };
+        if q1 > p1 || q2 > p2 {
+            let seg_aln = run_seg(&seq1[p1..q1], &seq2[p2..q2], hg, tg);
+            total_score += seg_aln.score;
+            all_ops.extend(seg_aln.operations);
+        }
+    }
+
+    Alignment {
+        seq1: Vec::new(),
+        seq2: Vec::new(),
+        score: total_score,
+        operations: all_ops,
+    }
+}
+
+/// Convert profile frequencies to a single channel-0 complex vector (`a` for DNA).
+fn profile_to_channel0(prof: &Profile, fft_size: usize) -> Vec<num_complex::Complex64> {
+    let mut v = vec![num_complex::Complex64::new(0.0, 0.0); fft_size];
+    if prof.nalphabets > 0 {
+        for pos in 0..prof.length.min(fft_size) {
+            v[pos].re = prof.freqs[pos][0];
+        }
+    }
+    v
+}
+
+/// Convert profile frequencies to C `seq_vec_5` 1-channel complex `(polarity, volume)`.
+fn profile_to_seq_vec5(
+    prof: &Profile,
+    polarity: &[f64],
+    volume: &[f64],
+    fft_size: usize,
+) -> Vec<num_complex::Complex64> {
+    use num_complex::Complex64;
+    let mut v = vec![Complex64::new(0.0, 0.0); fft_size];
+    let nalpha = prof.nalphabets.min(polarity.len()).min(volume.len());
+    for pos in 0..prof.length.min(fft_size) {
+        let mut p_val = 0.0f64;
+        let mut v_val = 0.0f64;
+        for a in 0..nalpha {
+            let f = prof.freqs[pos][a];
+            if f != 0.0 {
+                p_val = fmadd(f, polarity[a], p_val);
+                v_val = fmadd(f, volume[a], v_val);
+            }
+        }
+        v[pos] = Complex64::new(p_val, v_val);
+    }
+    v
+}
+
 /// Convert profile frequencies to per-channel complex vectors for FFT.
 fn profile_to_channels(
     prof: &Profile,
@@ -423,6 +905,75 @@ fn profile_to_property_channels(
 ///   `lag <  0`: `min(prof1.length + lag, prof2.length)`
 /// scores beyond that range are absent — segment detection sees only valid
 /// overlap, not zero-padding.
+fn build_sparse_site_profile(
+    freqs: &[Vec<f64>],
+    len: usize,
+    nalpha: usize,
+) -> (Vec<usize>, Vec<(usize, f64)>) {
+    // C `alignableReagion` (`fftFunctions.c:265`) builds `hat1`/`hat2` by
+    // scanning `for (j = 25; j >= 0; j--)`, so site sums accumulate in
+    // descending alphabet-index order.
+    let lim = nalpha.min(26);
+    let mut off = Vec::with_capacity(len + 1);
+    let mut ent = Vec::with_capacity(len * 2);
+    for col in &freqs[..len] {
+        off.push(ent.len());
+        for k in (0..lim).rev() {
+            let v = col[k];
+            if v != 0.0 {
+                ent.push((k, v));
+            }
+        }
+    }
+    off.push(ent.len());
+    (off, ent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shift_and_score_sparse(
+    n: usize,
+    m: usize,
+    sp1_off: &[usize],
+    sp1_ent: &[(usize, f64)],
+    sp2_off: &[usize],
+    sp2_ent: &[(usize, f64)],
+    matrix: &[Vec<f64>],
+    lag: i32,
+    total_eff: f64,
+) -> Vec<f64> {
+    let n_i = n as i32;
+    let m_i = m as i32;
+    let valid_len = if lag >= 0 {
+        n_i.min(m_i - lag).max(0)
+    } else {
+        (n_i + lag).min(m_i).max(0)
+    } as usize;
+    let mut scores = vec![0.0f64; valid_len];
+    let (off1, off2) = if lag >= 0 {
+        (0usize, lag as usize)
+    } else {
+        ((-lag) as usize, 0usize)
+    };
+    for idx in 0..valid_len {
+        let i = idx + off1;
+        let j = idx + off2;
+        let e1 = &sp1_ent[sp1_off[i]..sp1_off[i + 1]];
+        let e2 = &sp2_ent[sp2_off[j]..sp2_off[j + 1]];
+        let mut s = 0.0f64;
+        for &(k, p1) in e1 {
+            let row = &matrix[k];
+            let rlen = row.len();
+            for &(l, p2) in e2 {
+                if l < rlen {
+                    s = fmadd(row[l] * p1, p2, s);
+                }
+            }
+        }
+        scores[idx] = s / total_eff;
+    }
+    scores
+}
+
 fn shift_and_score(
     prof1: &Profile,
     prof2: &Profile,
@@ -482,15 +1033,15 @@ fn site_score(
     matrix: &[Vec<f64>],
     total_eff: f64,
 ) -> f64 {
-    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(matrix.len());
+    let nalpha = prof1.nalphabets.min(prof2.nalphabets).min(matrix.len()).min(26);
     let f1 = &prof1.freqs[i];
     let f2 = &prof2.freqs[j];
     let mut s = 0.0f64;
-    for k in 0..nalpha {
+    for k in (0..nalpha).rev() {
         let p1 = f1[k];
         if p1 == 0.0 { continue; }
         let row = &matrix[k];
-        for l in 0..nalpha.min(row.len()) {
+        for l in (0..nalpha.min(row.len())).rev() {
             let p2 = f2[l];
             if p2 == 0.0 { continue; }
             // `stra[i] += n_disFFT[k][j] * prf1[k] * prf2[j]`: arm64 clang

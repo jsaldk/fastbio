@@ -11,6 +11,8 @@ mod global;
 mod local;
 mod genaffine;
 mod profile;
+pub mod simd_dp;
+pub mod dphelp;
 mod multimtx;
 mod fft_align;
 mod constraints;
@@ -32,7 +34,10 @@ pub use profile::{
     reset_dp_pools, reset_cpmx_memo,
 };
 pub use multimtx::MultiMtx;
-pub use fft_align::{alignable_site_scores, fft_profile_align, fft_total_eff, find_fft_anchors, FftAlignParams, Anchor, NucRows};
+pub use fft_align::{
+    alignable_site_scores, fft_pairwise_align11, fft_profile_align, fft_profile_align_ref,
+    fft_total_eff, find_fft_anchors, Anchor, FftAlignParams, NucRows,
+};
 pub use constraints::{
     build_local_homology_table, build_homology_table,
     build_homology_table_with_unalign, build_imp_diagonal, build_imp_matrix,
@@ -109,5 +114,5 @@ pub(crate) fn dp_cancelled() -> bool {
 /// Run independent work on the current rayon pool when it has more than
 /// one thread and no forensic trace is active.
 pub fn parallel_enabled() -> bool {
-    rayon::current_num_threads() > 1 && !forensic_trace_active()
+    rayon::current_num_threads() > 1 && !forensic_trace_active() && !dphelp::in_help_pool()
 }

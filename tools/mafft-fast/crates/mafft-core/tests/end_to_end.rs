@@ -3830,3 +3830,32 @@ fn adjust_direction_mixed_dna_byte_identical_to_c() {
     // Direction enum mirrors what we asserted on names above.
     let _ = Direction::Forward;
 }
+
+/// Regression test for `homfam_sdr` (50,157 seqs) 13-sequence `--retree 1`
+/// divergence: `N18250` vs `N2478` ties between aligning the C-terminal `ARP`
+/// against `APS` (trailing gap) vs `SAP` (flush at end). C MAFFT 7.526
+/// `Galign11.c::Atracking` (`#if 1`, lines 137-161) checks `lasthorizontalw[m-1] > wm`
+/// strictly last so the trailing gap wins (`---------ARP---------------`).
+/// `pairwise_align11_ex` previously mirrored the `#else` branch (`>=`),
+/// shifting `ARP` flush to the right end (`------------------------ARP`).
+#[test]
+fn homfam_sdr_n18250_n2478_tail_gap_tie_matches_stock_c() {
+    use mafft_io::read_fasta_from_reader;
+    let fasta = b">N18250\n\
+KVAVITGSNSGIGYETALQLARNGAHVVLACRNEERGREAEASIREALATIPDAGTVEFM\
+QVDVSDLSSVKQFTEEFKKTHNRLNLLINNAGIMGGVYIKTVDGYERQARP\n\
+>N2478\n\
+RVVIVTGANSGIGYETALELARKGAHVVLACRNEERGREAETKLREILSSASEAGKVNFA\
+KLDLGDLSSVKQFSEDFKKTHNRLDLLINNAGIMGGAWGLSADGYEQQFATNHLGHFALT\
+AQLFPLLKESAPSRIVNVSSIMHRSAP\n";
+    let input = read_fasta_from_reader(&fasta[..]).unwrap();
+    let mut engine = MafftEngine::new(AlignmentMode::FftNs2);
+    engine.retree = 1;
+    let msa = engine.align(&input);
+    let seq0 = std::str::from_utf8(&msa.sequences[0]).unwrap();
+    assert!(
+        seq0.ends_with("Q---------------------ARP---------------"),
+        "expected C MAFFT 7.526 trailing gap after ARP, got tail: {:?}",
+        &seq0[seq0.len().saturating_sub(45)..]
+    );
+}
