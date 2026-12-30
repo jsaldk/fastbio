@@ -394,19 +394,25 @@ fn write_manifest(
     writer.flush().map_err(|e| format!("flush error: {e}"))
 }
 
-fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+fn parse_json_str(content: &str, pos: &mut usize) -> Result<String, String> {
+    let bytes = content.as_bytes();
     if bytes.get(*pos) != Some(&b'"') {
         return Err(format!("expected '\"' at byte {pos}"));
     }
     *pos += 1;
     let mut out = String::new();
+    // The input is already valid UTF-8. Both delimiters are ASCII, so
+    // literal runs end on character boundaries even for non-ASCII paths.
+    let mut literal_start = *pos;
     while *pos < bytes.len() {
         let b = bytes[*pos];
         *pos += 1;
         if b == b'"' {
+            out.push_str(&content[literal_start..*pos - 1]);
             return Ok(out);
         }
         if b == b'\\' {
+            out.push_str(&content[literal_start..*pos - 1]);
             let esc = *bytes.get(*pos).ok_or("unterminated JSON escape")?;
             *pos += 1;
             match esc {
@@ -432,17 +438,7 @@ fn parse_json_str(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
                 }
                 _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
             }
-        } else {
-            let start = *pos - 1;
-            if b < 0x80 {
-                out.push(b as char);
-            } else {
-                let s = std::str::from_utf8(&bytes[start..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
-                let ch = s.chars().next().ok_or("truncated UTF-8")?;
-                out.push(ch);
-                *pos = start + ch.len_utf8();
-            }
+            literal_start = *pos;
         }
     }
     Err("unterminated JSON string".to_string())
@@ -489,7 +485,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
             Some(&b'"') => {}
             _ => return Err(format!("unexpected token in JSON manifest at byte {pos}")),
         }
-        let key = parse_json_str(bytes, &mut pos)?;
+        let key = parse_json_str(content, &mut pos)?;
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) != Some(&b':') {
             return Err("expected ':' after JSON key".to_string());
@@ -532,7 +528,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                                 Some(&b'"') => {}
                                 _ => return Err("unexpected token in file object".to_string()),
                             }
-                            let fk = parse_json_str(bytes, &mut pos)?;
+                            let fk = parse_json_str(content, &mut pos)?;
                             skip_ws(bytes, &mut pos);
                             if bytes.get(pos) != Some(&b':') {
                                 return Err("expected ':' in file object".to_string());
@@ -540,8 +536,8 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                             pos += 1;
                             skip_ws(bytes, &mut pos);
                             match fk.as_str() {
-                                "relpath" => relpath = Some(parse_json_str(bytes, &mut pos)?),
-                                "sha256" => sha256 = Some(parse_json_str(bytes, &mut pos)?),
+                                "relpath" => relpath = Some(parse_json_str(content, &mut pos)?),
+                                "sha256" => sha256 = Some(parse_json_str(content, &mut pos)?),
                                 "size" => {
                                     let v = parse_json_int(bytes, &mut pos)?;
                                     if v < 0 {
@@ -565,7 +561,7 @@ fn parse_json_manifest(content: &str) -> Result<BTreeMap<String, Entry>, String>
                 }
             }
         } else if bytes.get(pos) == Some(&b'"') {
-            let _ = parse_json_str(bytes, &mut pos)?;
+            let _ = parse_json_str(content, &mut pos)?;
         } else {
             while pos < bytes.len() && !matches!(bytes[pos], b',' | b'}') {
                 pos += 1;
@@ -1077,5 +1073,30 @@ mod tests {
         let loaded = load_manifest(&p).unwrap();
         assert_eq!(loaded.get(&entries[0].relpath), Some(&entries[0]));
         fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn json_parser_preserves_utf8_runs_between_escapes() {
+        let manifest = r#"{"root":"ø","files":[
+            {"size":42,"sha256":"abc","relpath":"ø日本🙂\\a\nø\u00e6\"終"},
+            {"size":0,"sha256":"def","relpath":"\t🙂\t"}
+        ]}"#;
+        let entries = parse_json_manifest(manifest).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries["ø日本🙂\\a\nøæ\"終"].size, 42);
+        assert_eq!(entries["\t🙂\t"].size, 0);
+    }
+
+    #[test]
+    fn json_parser_reports_errors_after_unicode() {
+        for (input, message) in [
+            (r#"{"root":"ø🙂\x"}"#, "invalid JSON escape \\x"),
+            (r#"{"root":"ø🙂\uD800"}"#, "invalid Unicode scalar"),
+            (r#"{"root":"ø🙂\u12"#, "short \\u escape"),
+            (r#"{"root":"ø🙂\"#, "unterminated JSON escape"),
+            (r#"{"root":"ø🙂"#, "unterminated JSON string"),
+        ] {
+            assert_eq!(parse_json_manifest(input).unwrap_err(), message);
+        }
     }
 }
