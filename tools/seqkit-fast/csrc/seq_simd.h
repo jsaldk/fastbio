@@ -40,6 +40,39 @@ void sk_to_lower_inplace(uint8_t *buf, size_t len);
 void sk_dna_to_rna_inplace(uint8_t *buf, size_t len);
 void sk_rna_to_dna_inplace(uint8_t *buf, size_t len);
 
+/* Single-pass Unix-LF FASTA stats streaming accumulator (no '\r' in slice) */
+typedef struct {
+    uint64_t num_seqs;
+    uint64_t sum_len;
+    uint64_t min_len;
+    uint64_t max_len;
+    uint64_t cur_len;
+    uint32_t in_header;
+    uint32_t prev_is_nl;
+    uint32_t have_record;
+    uint32_t _pad;
+} SkFastaStatsState;
+
+int sk_fasta_stats_scan(const uint8_t *data, size_t len, SkFastaStatsState *st);
+int sk_fasta_stats_scan_scalar(const uint8_t *data, size_t len, SkFastaStatsState *st);
+
+/* Single-pass Unix-LF FASTA fx2tab streaming formatter (no '\r' in slice) */
+typedef struct {
+    uint32_t in_header;
+    uint32_t prev_is_nl;
+    uint32_t have_record;
+    uint32_t no_qual;
+} SkFastaFx2TabState;
+
+int sk_fasta_fx2tab_stream(const uint8_t *data, size_t len,
+                           SkFastaFx2TabState *st,
+                           uint8_t *out, size_t out_cap,
+                           size_t *in_consumed, size_t *out_written);
+int sk_fasta_fx2tab_stream_scalar(const uint8_t *data, size_t len,
+                                  SkFastaFx2TabState *st,
+                                  uint8_t *out, size_t out_cap,
+                                  size_t *in_consumed, size_t *out_written);
+
 /* Scalar reference implementations */
 void sk_count_gc_gap_default_scalar(const uint8_t *seq, size_t len,
                                     uint64_t *gc_out, uint64_t *gap_out);
@@ -66,6 +99,11 @@ void sk_to_upper_inplace_avx2(uint8_t *buf, size_t len);
 void sk_to_lower_inplace_avx2(uint8_t *buf, size_t len);
 void sk_dna_to_rna_inplace_avx2(uint8_t *buf, size_t len);
 void sk_rna_to_dna_inplace_avx2(uint8_t *buf, size_t len);
+int sk_fasta_stats_scan_avx2(const uint8_t *data, size_t len, SkFastaStatsState *st);
+int sk_fasta_fx2tab_stream_avx2(const uint8_t *data, size_t len,
+                                SkFastaFx2TabState *st,
+                                uint8_t *out, size_t out_cap,
+                                size_t *in_consumed, size_t *out_written);
 
 /* AVX-512BW implementations */
 void sk_count_gc_gap_default_avx512(const uint8_t *seq, size_t len,

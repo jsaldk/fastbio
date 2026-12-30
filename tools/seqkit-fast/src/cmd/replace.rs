@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, for_each_record_in_chunk, write_record};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input, open_input_with_threads, OutputWriter};
 use crate::pipeline::run_parallel_files;
 use regex::bytes::Regex;
 use rustc_hash::FxHashMap;
@@ -130,7 +130,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut nr: u64 = 0;
 
     for path in &files {
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, parsed.global.threads)?;
         for_each_record(reader, |rec| {
             nr += 1;
             let mut cur_repl = if has_nr {

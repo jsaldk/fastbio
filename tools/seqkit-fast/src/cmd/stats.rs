@@ -1,11 +1,16 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record_in_chunk, open_mmap_chunks, ChunkData, FastxChunkReader, Format, RawChunk, DEFAULT_CHUNK_BYTES};
-use crate::io::{open_input, OutputWriter};
+use crate::hot_kernel::{
+    try_fast_fasta_stats_chunk, try_fast_fasta_stats_file, try_fast_fasta_stats_stream,
+    StreamStatsOutcome,
+};
+use crate::io::{open_input_with_threads, OutputWriter};
 use crate::seq_util::{avg_qual_from_hist, fq_encoding_offset, guess_seq_type, SeqType};
 use crate::simd::count_gc_gap_default;
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -273,6 +278,23 @@ fn process_chunk_stats(
     }
     let need_all = cfg.all || !cfg.extra_n.is_empty();
     let is_fastq = chunk.format == Format::Fastq;
+
+    if !need_all && chunk.format == Format::Fasta && acc.seq_type.is_some() {
+        if let Some((n, sum, mn, mx)) = try_fast_fasta_stats_chunk(chunk.data.as_slice())? {
+            if n > 0 {
+                acc.num_seqs += n;
+                acc.sum_len += sum;
+                if mn < acc.min_len {
+                    acc.min_len = mn;
+                }
+                if mx > acc.max_len {
+                    acc.max_len = mx;
+                }
+            }
+            return Ok(());
+        }
+    }
+
     for_each_record_in_chunk(chunk, scratch, |rec| {
         let len = rec.seq.len() as u64;
         if acc.seq_type.is_none() {
@@ -334,6 +356,38 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
     };
 
     let mut total = PartialStats::new();
+    let basic_only = !cfg.all && cfg.extra_n.is_empty();
+
+    if basic_only {
+        if let Some(fast) = try_fast_fasta_stats_file(path, threads, cfg.forced_type, cfg.guess_len)? {
+            let avg_len = if fast.num_seqs == 0 {
+                0.0
+            } else {
+                (fast.sum_len as f64) / (fast.num_seqs as f64)
+            };
+            return Ok(FileStats {
+                label,
+                format: Format::Fasta,
+                seq_type: fast.seq_type,
+                num_seqs: fast.num_seqs,
+                sum_len: fast.sum_len,
+                min_len: fast.min_len,
+                avg_len,
+                max_len: fast.max_len,
+                q1: 0.0,
+                q2: 0.0,
+                q3: 0.0,
+                sum_gap: 0,
+                n50: 0,
+                n50_num: 0,
+                q20: 0.0,
+                q30: 0.0,
+                avg_qual: 0.0,
+                gc: 0.0,
+                extra_nx: Vec::new(),
+            });
+        }
+    }
 
     if let Some((map, format, ranges)) = open_mmap_chunks(path, DEFAULT_CHUNK_BYTES)? {
         if threads <= 1 || ranges.len() <= 1 {
@@ -419,7 +473,44 @@ fn stat_one_file(path: &str, cfg: &StatsCfg, threads: usize) -> Result<FileStats
             }
         }
     } else {
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, threads)?;
+        let reader: Box<dyn Read + Send> = if basic_only {
+            match try_fast_fasta_stats_stream(reader, cfg.forced_type, cfg.guess_len)? {
+                StreamStatsOutcome::Done(fmt, fast) => {
+                    let avg_len = if fast.num_seqs == 0 {
+                        0.0
+                    } else {
+                        (fast.sum_len as f64) / (fast.num_seqs as f64)
+                    };
+                    return Ok(FileStats {
+                        label,
+                        format: fmt,
+                        seq_type: fast.seq_type,
+                        num_seqs: fast.num_seqs,
+                        sum_len: fast.sum_len,
+                        min_len: fast.min_len,
+                        avg_len,
+                        max_len: fast.max_len,
+                        q1: 0.0,
+                        q2: 0.0,
+                        q3: 0.0,
+                        sum_gap: 0,
+                        n50: 0,
+                        n50_num: 0,
+                        q20: 0.0,
+                        q30: 0.0,
+                        avg_qual: 0.0,
+                        gc: 0.0,
+                        extra_nx: Vec::new(),
+                    });
+                }
+                StreamStatsOutcome::NotFasta(first_block, rest) => {
+                    Box::new(Cursor::new(first_block).chain(rest))
+                }
+            }
+        } else {
+            reader
+        };
         let mut cr = FastxChunkReader::new(reader);
 
         if threads <= 1 {

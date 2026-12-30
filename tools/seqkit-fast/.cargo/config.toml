@@ -1,0 +1,6 @@
+# Opt-in dev-loop configuration for fast incremental rebuilds.
+# Does not alter [profile.release] codegen or default release flags.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+incremental = true

@@ -11,9 +11,14 @@ static int detect_simd_level(void) {
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
-        __builtin_cpu_supports("avx512vl")) {
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx2") &&
+        __builtin_cpu_supports("bmi") &&
+        __builtin_cpu_supports("popcnt")) {
         level = 2;
-    } else if (__builtin_cpu_supports("avx2")) {
+    } else if (__builtin_cpu_supports("avx2") &&
+               __builtin_cpu_supports("bmi") &&
+               __builtin_cpu_supports("popcnt")) {
         level = 1;
     }
 #endif
@@ -181,4 +186,27 @@ void sk_rna_to_dna_inplace(uint8_t *buf, size_t len) {
     }
 #endif
     sk_rna_to_dna_inplace_scalar(buf, len);
+}
+
+int sk_fasta_stats_scan(const uint8_t *data, size_t len, SkFastaStatsState *st) {
+#if defined(__x86_64__)
+    int lvl = sk_simd_level();
+    if (lvl >= 1) {
+        return sk_fasta_stats_scan_avx2(data, len, st);
+    }
+#endif
+    return sk_fasta_stats_scan_scalar(data, len, st);
+}
+
+int sk_fasta_fx2tab_stream(const uint8_t *data, size_t len,
+                           SkFastaFx2TabState *st,
+                           uint8_t *out, size_t out_cap,
+                           size_t *in_consumed, size_t *out_written) {
+#if defined(__x86_64__)
+    int lvl = sk_simd_level();
+    if (lvl >= 1) {
+        return sk_fasta_fx2tab_stream_avx2(data, len, st, out, out_cap, in_consumed, out_written);
+    }
+#endif
+    return sk_fasta_fx2tab_stream_scalar(data, len, st, out, out_cap, in_consumed, out_written);
 }

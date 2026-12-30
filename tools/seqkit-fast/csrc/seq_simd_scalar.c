@@ -141,3 +141,131 @@ void sk_rna_to_dna_inplace_scalar(uint8_t *buf, size_t len) {
         else if (buf[i] == 'u') buf[i] = 't';
     }
 }
+
+int sk_fasta_stats_scan_scalar(const uint8_t *data, size_t len, SkFastaStatsState *st) {
+    size_t i = 0;
+    if (!st->have_record) {
+        while (i < len && data[i] == '\n') {
+            ++i;
+        }
+        if (i == len) {
+            return 0;
+        }
+        if (data[i] != '>') {
+            return -1;
+        }
+        st->have_record = 1;
+        st->in_header = 1;
+        st->prev_is_nl = 0;
+        st->cur_len = 0;
+        ++i;
+    }
+
+    uint64_t num_seqs = st->num_seqs;
+    uint64_t sum_len = st->sum_len;
+    uint64_t min_len = st->min_len;
+    uint64_t max_len = st->max_len;
+    uint64_t cur_len = st->cur_len;
+    uint32_t in_header = st->in_header;
+    uint32_t prev_is_nl = st->prev_is_nl;
+
+    for (; i < len; ++i) {
+        uint8_t b = data[i];
+        if (in_header) {
+            if (b == '\n') {
+                in_header = 0;
+                prev_is_nl = 1;
+            }
+        } else {
+            if (prev_is_nl && b == '>') {
+                num_seqs += 1;
+                sum_len += cur_len;
+                if (cur_len < min_len) min_len = cur_len;
+                if (cur_len > max_len) max_len = cur_len;
+                cur_len = 0;
+                in_header = 1;
+                prev_is_nl = 0;
+            } else if (b == '\n') {
+                prev_is_nl = 1;
+            } else {
+                cur_len += 1;
+                prev_is_nl = 0;
+            }
+        }
+    }
+
+    st->num_seqs = num_seqs;
+    st->sum_len = sum_len;
+    st->min_len = min_len;
+    st->max_len = max_len;
+    st->cur_len = cur_len;
+    st->in_header = in_header;
+    st->prev_is_nl = prev_is_nl;
+    return 0;
+}
+
+int sk_fasta_fx2tab_stream_scalar(const uint8_t *data, size_t len,
+                                  SkFastaFx2TabState *st,
+                                  uint8_t *out, size_t out_cap,
+                                  size_t *in_consumed, size_t *out_written) {
+    size_t i = 0;
+    size_t o = 0;
+    size_t out_limit = (out_cap >= 64) ? (out_cap - 64) : 0;
+
+    if (!st->have_record) {
+        while (i < len && data[i] == '\n') {
+            ++i;
+        }
+        if (i == len) {
+            *in_consumed = i;
+            *out_written = o;
+            return 0;
+        }
+        if (data[i] != '>') {
+            *in_consumed = i;
+            *out_written = o;
+            return -1;
+        }
+        st->have_record = 1;
+        st->in_header = 1;
+        st->prev_is_nl = 0;
+        ++i;
+    }
+
+    uint32_t in_header = st->in_header;
+    uint32_t prev_is_nl = st->prev_is_nl;
+    uint32_t no_qual = st->no_qual;
+
+    while (i < len && o <= out_limit) {
+        uint8_t b = data[i++];
+        if (in_header) {
+            if (b == '\n') {
+                out[o++] = '\t';
+                in_header = 0;
+                prev_is_nl = 1;
+            } else {
+                out[o++] = b;
+            }
+        } else {
+            if (prev_is_nl && b == '>') {
+                if (!no_qual) {
+                    out[o++] = '\t';
+                }
+                out[o++] = '\n';
+                in_header = 1;
+                prev_is_nl = 0;
+            } else if (b == '\n') {
+                prev_is_nl = 1;
+            } else {
+                out[o++] = b;
+                prev_is_nl = 0;
+            }
+        }
+    }
+
+    st->in_header = in_header;
+    st->prev_is_nl = prev_is_nl;
+    *in_consumed = i;
+    *out_written = o;
+    return 0;
+}

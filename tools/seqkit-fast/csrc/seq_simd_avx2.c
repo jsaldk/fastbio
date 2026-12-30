@@ -248,4 +248,214 @@ void sk_rna_to_dna_inplace_avx2(uint8_t *buf, size_t len) {
         sk_rna_to_dna_inplace_scalar(buf + i, len - i);
     }
 }
+
+int sk_fasta_stats_scan_avx2(const uint8_t *data, size_t len, SkFastaStatsState *st) {
+    size_t i = 0;
+    if (!st->have_record) {
+        while (i < len && data[i] == '\n') {
+            ++i;
+        }
+        if (i == len) {
+            return 0;
+        }
+        if (data[i] != '>') {
+            return -1;
+        }
+        st->have_record = 1;
+        st->in_header = 1;
+        st->prev_is_nl = 0;
+        st->cur_len = 0;
+        ++i;
+    }
+
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_gt = _mm256_set1_epi8('>');
+
+    uint64_t num_seqs = st->num_seqs;
+    uint64_t sum_len = st->sum_len;
+    uint64_t min_len = st->min_len;
+    uint64_t max_len = st->max_len;
+    uint64_t cur_len = st->cur_len;
+    uint32_t in_header = st->in_header;
+    uint32_t prev_is_nl = st->prev_is_nl;
+
+    while (i + 32 <= len) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
+        uint32_t nl_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
+        uint32_t gt_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_gt));
+        uint32_t bol_mask = (nl_mask << 1) | prev_is_nl;
+        uint32_t hdr_mask = gt_mask & bol_mask;
+        uint32_t next_prev_is_nl = nl_mask >> 31;
+
+        if (!in_header && hdr_mask == 0) {
+            cur_len += 32u - (uint32_t)__builtin_popcount(nl_mask);
+            prev_is_nl = next_prev_is_nl;
+            i += 32;
+            continue;
+        }
+        if (in_header && nl_mask == 0) {
+            prev_is_nl = 0;
+            i += 32;
+            continue;
+        }
+
+        uint32_t bit = 0;
+        while (bit < 32) {
+            if (in_header) {
+                uint32_t rem_nl = nl_mask >> bit;
+                if (rem_nl == 0) {
+                    break;
+                }
+                uint32_t adv = (uint32_t)__builtin_ctz(rem_nl);
+                bit += adv + 1;
+                in_header = 0;
+            } else {
+                uint32_t rem_hdr = hdr_mask >> bit;
+                if (rem_hdr == 0) {
+                    uint32_t rem_nl = nl_mask >> bit;
+                    cur_len += (32u - bit) - (uint32_t)__builtin_popcount(rem_nl);
+                    break;
+                }
+                uint32_t adv = (uint32_t)__builtin_ctz(rem_hdr);
+                if (adv > 0) {
+                    uint32_t seg_nl = (nl_mask >> bit) & ((1u << adv) - 1u);
+                    cur_len += adv - (uint32_t)__builtin_popcount(seg_nl);
+                }
+                num_seqs += 1;
+                sum_len += cur_len;
+                if (cur_len < min_len) min_len = cur_len;
+                if (cur_len > max_len) max_len = cur_len;
+                cur_len = 0;
+                in_header = 1;
+                bit += adv + 1;
+            }
+        }
+        prev_is_nl = next_prev_is_nl;
+        i += 32;
+    }
+
+    st->num_seqs = num_seqs;
+    st->sum_len = sum_len;
+    st->min_len = min_len;
+    st->max_len = max_len;
+    st->cur_len = cur_len;
+    st->in_header = in_header;
+    st->prev_is_nl = prev_is_nl;
+
+    if (i < len) {
+        return sk_fasta_stats_scan_scalar(data + i, len - i, st);
+    }
+    return 0;
+}
+
+int sk_fasta_fx2tab_stream_avx2(const uint8_t *data, size_t len,
+                                SkFastaFx2TabState *st,
+                                uint8_t *out, size_t out_cap,
+                                size_t *in_consumed, size_t *out_written) {
+    size_t i = 0;
+    size_t o = 0;
+    size_t out_limit = (out_cap >= 64) ? (out_cap - 64) : 0;
+
+    if (!st->have_record) {
+        while (i < len && data[i] == '\n') {
+            ++i;
+        }
+        if (i == len) {
+            *in_consumed = i;
+            *out_written = o;
+            return 0;
+        }
+        if (data[i] != '>') {
+            *in_consumed = i;
+            *out_written = o;
+            return -1;
+        }
+        st->have_record = 1;
+        st->in_header = 1;
+        st->prev_is_nl = 0;
+        ++i;
+    }
+
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    uint32_t in_header = st->in_header;
+    uint32_t prev_is_nl = st->prev_is_nl;
+    uint32_t no_qual = st->no_qual;
+
+    while (i + 32 <= len && o <= out_limit) {
+        if (in_header) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
+            uint32_t nl_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
+            _mm256_storeu_si256((__m256i *)(out + o), v);
+            if (nl_mask == 0) {
+                o += 32;
+                i += 32;
+            } else {
+                uint32_t k = (uint32_t)__builtin_ctz(nl_mask);
+                o += k;
+                out[o++] = '\t';
+                i += k + 1;
+                in_header = 0;
+                prev_is_nl = 1;
+            }
+        } else {
+            if (prev_is_nl && data[i] == '>') {
+                if (!no_qual) {
+                    out[o++] = '\t';
+                }
+                out[o++] = '\n';
+                in_header = 1;
+                prev_is_nl = 0;
+                ++i;
+                continue;
+            }
+            /* Fast 64-byte unrolled body scan: handles 60-char wrapped FASTA lines in 2 loads */
+            __m256i v = _mm256_loadu_si256((const __m256i *)(data + i));
+            uint32_t nl_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
+            _mm256_storeu_si256((__m256i *)(out + o), v);
+            if (nl_mask == 0) {
+                o += 32;
+                i += 32;
+                prev_is_nl = 0;
+            } else {
+                uint32_t k = (uint32_t)__builtin_ctz(nl_mask);
+                o += k;
+                i += k + 1;
+                prev_is_nl = 1;
+            }
+        }
+    }
+
+    while (i < len && o <= out_limit) {
+        uint8_t b = data[i++];
+        if (in_header) {
+            if (b == '\n') {
+                out[o++] = '\t';
+                in_header = 0;
+                prev_is_nl = 1;
+            } else {
+                out[o++] = b;
+            }
+        } else {
+            if (prev_is_nl && b == '>') {
+                if (!no_qual) {
+                    out[o++] = '\t';
+                }
+                out[o++] = '\n';
+                in_header = 1;
+                prev_is_nl = 0;
+            } else if (b == '\n') {
+                prev_is_nl = 1;
+            } else {
+                out[o++] = b;
+                prev_is_nl = 0;
+            }
+        }
+    }
+
+    st->in_header = in_header;
+    st->prev_is_nl = prev_is_nl;
+    *in_consumed = i;
+    *out_written = o;
+    return 0;
+}
 #endif

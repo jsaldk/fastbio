@@ -23,7 +23,7 @@ fn main() {
     ];
 
     if target_arch == "x86_64" {
-        sources.push(("seq_simd_avx2.c", vec!["-mavx2"]));
+        sources.push(("seq_simd_avx2.c", vec!["-mavx2", "-mbmi", "-mpopcnt"]));
         sources.push((
             "seq_simd_avx512.c",
             vec!["-mavx512f", "-mavx512bw", "-mavx512vl"],

@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record_in_chunk, for_each_record_span_in_chunk, open_mmap_chunks, write_record, ChunkData, FastxChunkReader, Format, RawChunk, DEFAULT_CHUNK_BYTES};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input, open_input_with_threads, OutputWriter};
 use crate::seq_util::IdParser;
 use crate::simd::{revcomp_inplace, to_lower_inplace};
 use crossbeam_channel::bounded;
@@ -336,7 +336,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             break;
                         }
                     }
-                    let reader = match open_input(path) {
+                    let reader = match open_input_with_threads(path, threads) {
                         Ok(r) => r,
                         Err(e) => {
                             set_err_r(e);

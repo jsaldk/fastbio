@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, for_each_record_in_chunk, FastxChunkReader};
-use crate::io::{compress_gzip_member, is_gzip_path, open_input, OutputWriter};
+use crate::io::{compress_gzip_member, is_gzip_path, open_input, open_input_with_threads, OutputWriter};
 use crate::seq_util::{degenerate_to_regex, iupac_mask, IdParser};
 use crate::simd::{revcomp_inplace, to_lower_inplace};
 use crossbeam_channel::bounded;
@@ -448,7 +448,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 if cancel_r.load(Ordering::Relaxed) {
                     break;
                 }
-                let reader = match open_input(path) {
+                let reader = match open_input_with_threads(path, threads) {
                     Ok(r) => r,
                     Err(e) => {
                         set_err_r(e);

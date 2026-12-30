@@ -1,0 +1,396 @@
+namespace seqkit_blood
+
+// Pure Blood implementation of `seqkit stats` and `seqkit fx2tab` for plain FASTA files.
+// No C wrappers, no Rust fallback. Gzip inputs are rejected (explicitly unsupported).
+// Uses bounded 512 KiB streaming buffers with std.bytes.find_byte / count_byte.
+
+priv const IN_BLOCK: u64 = 524288
+priv const OUT_BLOCK: u64 = 262144
+
+priv fn flush(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() > 0 {
+        std.sys.Stdio.write_out(out)?
+        out.clear()
+    }
+}
+
+priv fn push_str_bytes(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    out.push_bytes(b.view_of())
+}
+
+priv fn format_commas_u64(n: u64) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(24)
+    raw.push_u64(n)
+    let v = raw.view_of()
+    let len = v.len()
+    if len <= 3 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0u64..len {
+        if i > 0 && ((len - i) % 3) == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(v[i])
+    }
+    out
+}
+
+priv fn format_avg_1dp(sum_len: u64, num_seqs: u64) -> std.bytes.Bytes {
+    // Exact rational round-half-to-even to 1 decimal place + commas + trim trailing ".0".
+    // Note: binary IEEE-754 f64 {:.1} in Rust/Go can differ by 0.1 on exact .x5 rational ties
+    // (e.g. 3/20 = 0.149999999999999994... in f64); comparator only, not used by seqkit-fast.
+    let out = std.bytes.Bytes.with_capacity(28)
+    if num_seqs == 0 {
+        out.push_byte('0')
+        return out
+    }
+    let scaled10 = (sum_len * 10) / num_seqs
+    let rem = (sum_len * 10) % num_seqs
+    let twice = rem * 2
+    let rounded = if twice > num_seqs {
+        scaled10 + 1
+    } else if twice == num_seqs && (scaled10 % 2) == 1 {
+        scaled10 + 1
+    } else {
+        scaled10
+    }
+    let int_part = rounded / 10
+    let frac = rounded % 10
+    let int_fmt = format_commas_u64(int_part)
+    out.push_bytes(int_fmt.view_of())
+    if frac != 0 {
+        out.push_byte('.')
+        out.push_byte((48u64 + frac).to_u8())
+    }
+    out
+}
+
+priv fn guess_seq_type(sample: [u8]) -> str {
+    let is_dna = true
+    let is_rna = true
+    let is_prot = true
+    for b in sample {
+        let up = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if up == '-' || up == '.' || up == ' ' || up == '\t' || up == '\r' || up == '\n' {
+            continue
+        }
+        let ok_dna = up == 'A' || up == 'C' || up == 'G' || up == 'T' || up == 'N'
+            || up == 'R' || up == 'Y' || up == 'M' || up == 'K' || up == 'W'
+            || up == 'S' || up == 'B' || up == 'D' || up == 'H' || up == 'V'
+        if !ok_dna { is_dna = false }
+        let ok_rna = up == 'A' || up == 'C' || up == 'G' || up == 'U' || up == 'N'
+            || up == 'R' || up == 'Y' || up == 'M' || up == 'K' || up == 'W'
+            || up == 'S' || up == 'B' || up == 'D' || up == 'H' || up == 'V'
+        if !ok_rna { is_rna = false }
+        let ok_prot = (up >= 'A' && up <= 'Z') || up == '*'
+        if !ok_prot { is_prot = false }
+        if !is_dna && !is_rna && !is_prot { return "Unlimit" }
+    }
+    if is_dna { "DNA" }
+    else if is_rna { "RNA" }
+    else if is_prot { "Protein" }
+    else { "Unlimit" }
+}
+
+priv fn next_header_bol(data: [u8], from: u64, bol: bool) -> u64 {
+    let n = data.len()
+    let pos = std.bytes.find_byte(data, from, n, '>')
+    while pos < n {
+        if pos == 0 {
+            if bol { break }
+        } else if data[pos - 1] == '\n' {
+            break
+        }
+        pos = std.bytes.find_byte(data, pos + 1, n, '>')
+    }
+    pos
+}
+
+priv fn run_stats(fd: std.os.Fd, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(IN_BLOCK)
+    let guess = std.bytes.Bytes.with_capacity(10000)
+    let guess_done = false
+    let bol = true
+    let have_rec = false
+    let in_header = false
+    let num_seqs: u64 = 0
+    let sum_len: u64 = 0
+    let min_len: u64 = 18446744073709551615u64
+    let max_len: u64 = 0
+    let cur_len: u64 = 0
+
+    loop {
+        input.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut input, IN_BLOCK)?
+        if n == 0 { break }
+        let data = input.view_of()
+        if !have_rec && num_seqs == 0 && n >= 2 && data[0] == 31u8 && data[1] == 139u8 {
+            fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" }
+        }
+        let pos: u64 = 0
+        if !have_rec {
+            while pos < n && (data[pos] == '\n' || data[pos] == '\r' || data[pos] == ' ' || data[pos] == '\t') {
+                pos += 1
+            }
+            if pos == n {
+                bol = data[n - 1] == '\n'
+                continue
+            }
+            if data[pos] != '>' {
+                fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" }
+            }
+            have_rec = true
+            in_header = true
+            pos += 1
+        }
+
+        while pos < n {
+            if in_header {
+                let lf = std.bytes.find_byte(data, pos, n, '\n')
+                if lf == n {
+                    pos = n
+                    break
+                }
+                in_header = false
+                pos = lf + 1
+            } else {
+                let end = next_header_bol(data, pos, bol)
+                if end > pos {
+                    let seg = data[pos..end]
+                    let nls = std.bytes.count_byte(seg, '\n')
+                    let crs = std.bytes.count_byte(seg, '\r')
+                    cur_len += (end - pos) - nls - crs
+                    if !guess_done {
+                        for k in pos..end {
+                            let c = data[k]
+                            if c != '\n' && c != '\r' {
+                                guess.push_byte(c)
+                                if guess.len() >= 10000 {
+                                    guess_done = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if end == n {
+                    pos = n
+                    break
+                }
+                // Record ends at `end` where data[end] == '>'
+                num_seqs += 1
+                sum_len += cur_len
+                if cur_len < min_len { min_len = cur_len }
+                if cur_len > max_len { max_len = cur_len }
+                cur_len = 0
+                guess_done = true
+                in_header = true
+                pos = end + 1
+            }
+        }
+        bol = data[n - 1] == '\n'
+    }
+
+    if have_rec {
+        num_seqs += 1
+        sum_len += cur_len
+        if cur_len < min_len { min_len = cur_len }
+        if cur_len > max_len { max_len = cur_len }
+    } else {
+        min_len = 0
+    }
+
+    let seq_type = if num_seqs > 0 { guess_seq_type(guess.view_of()) } else { "" }
+    let fmt_str = if num_seqs > 0 { "FASTA" } else { "" }
+    let s_num = format_commas_u64(num_seqs)
+    let s_sum = format_commas_u64(sum_len)
+    let s_min = format_commas_u64(min_len)
+    let s_avg = format_avg_1dp(sum_len, num_seqs)
+    let s_max = format_commas_u64(max_len)
+
+    // Exact seqkit stats 2-space-padded table formatting (cols 0..3 left, cols 3..8 right).
+    let c0_h = "file"
+    let c1_h = "format"
+    let c2_h = "type"
+    let c3_h = "num_seqs"
+    let c4_h = "sum_len"
+    let c5_h = "min_len"
+    let c6_h = "avg_len"
+    let c7_h = "max_len"
+
+    let w0 = if path.len() > c0_h.len() { path.len() } else { c0_h.len() }
+    let w1 = if fmt_str.len() > c1_h.len() { fmt_str.len() } else { c1_h.len() }
+    let w2 = if seq_type.len() > c2_h.len() { seq_type.len() } else { c2_h.len() }
+    let w3 = if s_num.len() > c3_h.len() { s_num.len() } else { c3_h.len() }
+    let w4 = if s_sum.len() > c4_h.len() { s_sum.len() } else { c4_h.len() }
+    let w5 = if s_min.len() > c5_h.len() { s_min.len() } else { c5_h.len() }
+    let w6 = if s_avg.len() > c6_h.len() { s_avg.len() } else { c6_h.len() }
+    let w7 = if s_max.len() > c7_h.len() { s_max.len() } else { c7_h.len() }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    // Header line
+    push_str_bytes(mut out, c0_h)
+    for _ in c0_h.len()..w0 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    push_str_bytes(mut out, c1_h)
+    for _ in c1_h.len()..w1 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    push_str_bytes(mut out, c2_h)
+    for _ in c2_h.len()..w2 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    for _ in c3_h.len()..w3 { out.push_byte(' ') }
+    push_str_bytes(mut out, c3_h)
+    push_str_bytes(mut out, "  ")
+    for _ in c4_h.len()..w4 { out.push_byte(' ') }
+    push_str_bytes(mut out, c4_h)
+    push_str_bytes(mut out, "  ")
+    for _ in c5_h.len()..w5 { out.push_byte(' ') }
+    push_str_bytes(mut out, c5_h)
+    push_str_bytes(mut out, "  ")
+    for _ in c6_h.len()..w6 { out.push_byte(' ') }
+    push_str_bytes(mut out, c6_h)
+    push_str_bytes(mut out, "  ")
+    for _ in c7_h.len()..w7 { out.push_byte(' ') }
+    push_str_bytes(mut out, c7_h)
+    out.push_byte('\n')
+
+    // Data row
+    push_str_bytes(mut out, path)
+    for _ in path.len()..w0 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    push_str_bytes(mut out, fmt_str)
+    for _ in fmt_str.len()..w1 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    push_str_bytes(mut out, seq_type)
+    for _ in seq_type.len()..w2 { out.push_byte(' ') }
+    push_str_bytes(mut out, "  ")
+    for _ in s_num.len()..w3 { out.push_byte(' ') }
+    out.push_bytes(s_num.view_of())
+    push_str_bytes(mut out, "  ")
+    for _ in s_sum.len()..w4 { out.push_byte(' ') }
+    out.push_bytes(s_sum.view_of())
+    push_str_bytes(mut out, "  ")
+    for _ in s_min.len()..w5 { out.push_byte(' ') }
+    out.push_bytes(s_min.view_of())
+    push_str_bytes(mut out, "  ")
+    for _ in s_avg.len()..w6 { out.push_byte(' ') }
+    out.push_bytes(s_avg.view_of())
+    push_str_bytes(mut out, "  ")
+    for _ in s_max.len()..w7 { out.push_byte(' ') }
+    out.push_bytes(s_max.view_of())
+    out.push_byte('\n')
+
+    flush(mut out)?
+}
+
+priv fn emit_slice(slice: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if slice.len() == 0 { return }
+    if out.len() + slice.len() > OUT_BLOCK {
+        flush(mut out)?
+    }
+    if slice.len() > OUT_BLOCK {
+        std.sys.Stdio.write_out(slice)?
+    } else {
+        out.push_bytes(slice)
+    }
+}
+
+priv fn run_fx2tab(fd: std.os.Fd, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(IN_BLOCK)
+    let out = std.bytes.Bytes.with_capacity(OUT_BLOCK)
+    let bol = true
+    let have_rec = false
+    let in_header = false
+
+    loop {
+        input.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut input, IN_BLOCK)?
+        if n == 0 { break }
+        let data = input.view_of()
+        if !have_rec && n >= 2 && data[0] == 31u8 && data[1] == 139u8 {
+            fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" }
+        }
+        let pos: u64 = 0
+        if !have_rec {
+            while pos < n && (data[pos] == '\n' || data[pos] == '\r' || data[pos] == ' ' || data[pos] == '\t') {
+                pos += 1
+            }
+            if pos == n {
+                bol = data[n - 1] == '\n'
+                continue
+            }
+            if data[pos] != '>' {
+                fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" }
+            }
+            have_rec = true
+            in_header = true
+            pos += 1
+        }
+
+        while pos < n {
+            if in_header {
+                let lf = std.bytes.find_byte(data, pos, n, '\n')
+                let end = if lf > pos && data[lf - 1] == '\r' { lf - 1 } else { lf }
+                emit_slice(data[pos..end], mut out)?
+                if lf == n {
+                    pos = n
+                    break
+                }
+                if out.len() + 4 > OUT_BLOCK { flush(mut out)? }
+                out.push_byte('\t')
+                in_header = false
+                pos = lf + 1
+            } else {
+                let is_bol = if pos == 0 { bol } else { data[pos - 1] == '\n' }
+                if is_bol && data[pos] == '>' {
+                    if out.len() + 4 > OUT_BLOCK { flush(mut out)? }
+                    out.push_byte('\t')
+                    out.push_byte('\n')
+                    in_header = true
+                    pos += 1
+                    continue
+                }
+                let lf = std.bytes.find_byte(data, pos, n, '\n')
+                let end = if lf > pos && data[lf - 1] == '\r' { lf - 1 } else { lf }
+                emit_slice(data[pos..end], mut out)?
+                if lf == n {
+                    pos = n
+                    break
+                }
+                pos = lf + 1
+            }
+        }
+        bol = data[n - 1] == '\n'
+    }
+
+    if have_rec {
+        if out.len() + 4 > OUT_BLOCK { flush(mut out)? }
+        if in_header { out.push_byte('\t') }
+        out.push_byte('\t')
+        out.push_byte('\n')
+    }
+    flush(mut out)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let sub = std.sys.Env.arg(0) ?? ""
+    let arg1 = std.sys.Env.arg(1) ?? ""
+    let path = if arg1 == "-j" {
+        std.sys.Env.arg(3) ?? ""
+    } else {
+        arg1
+    }
+    assert path != ""
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd)?
+    if sub == "stats" {
+        run_stats(fd, path)?
+    } else if sub == "fx2tab" {
+        run_fx2tab(fd, path)?
+    } else {
+        fail std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, path: "" }
+    }
+}

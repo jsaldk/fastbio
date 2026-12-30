@@ -1,5 +1,5 @@
 use crate::fastx::{open_mmap_chunks, ChunkData, FastxChunkReader, RawChunk, DEFAULT_CHUNK_BYTES};
-use crate::io::{compress_gzip_member, is_gzip_path, open_input, OutputWriter};
+use crate::io::{compress_gzip_member, is_gzip_path, open_input_with_threads, OutputWriter};
 use crossbeam_channel::bounded;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -48,7 +48,11 @@ where
     F: Fn(&S, &RawChunk, &mut Vec<u8>) -> Result<(), String> + Sync,
 {
     let gz_out = out_path != "-" && is_gzip_path(out_path);
-    let mut raw_out = OutputWriter::create_raw(out_path)?;
+    let mut raw_out: Box<dyn Write + Send> = if gz_out {
+        Box::new(OutputWriter::create_raw(out_path)?)
+    } else {
+        OutputWriter::create_direct(out_path)?
+    };
     let mut wrote_any = false;
 
     if let Some(hdr) = header {
@@ -90,7 +94,7 @@ where
                 }
                 continue;
             }
-            let reader = open_input(path)?;
+            let reader = open_input_with_threads(path, 1)?;
             let mut cr = FastxChunkReader::new(reader);
             while let Some(chunk) = cr.next_chunk_reuse(raw_buf)? {
                 out_buf.clear();
@@ -116,29 +120,41 @@ where
         return Ok(());
     }
 
-    let cap = (threads + 2).max(4);
+    let cap = threads.clamp(4, 6);
+    let free_cap = cap + 2;
+    let max_ahead = (threads * 2).clamp(4, 16) as u64;
     let cancel = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let win_gate = (Mutex::new(0u64), std::sync::Condvar::new());
     let (tx_work, rx_work) = bounded::<RawChunk>(cap);
-    let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(cap + threads + 2);
+    let (tx_raw_free, rx_raw_free) = bounded::<Vec<u8>>(free_cap);
     let (tx_out, rx_out) = bounded::<(u64, Vec<u8>)>(cap);
-    let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(cap + threads + 2);
+    let (tx_out_free, rx_out_free) = bounded::<Vec<u8>>(free_cap);
 
     std::thread::scope(|s| {
         // Reader thread owns tx_work; dropping tx_work on return/error unconditionally closes it.
+        // Bounded end-to-end by win_gate so worker skew can never grow the writer's pending map.
         let cancel_r = &cancel;
         let err_r = &first_err;
+        let wg_r = &win_gate;
         s.spawn(move || {
             let _tx = tx_work;
             let mut global_id: u64 = 0;
+            let wait_window = |gid: u64| -> bool {
+                let mut g = wg_r.0.lock().unwrap();
+                while gid >= (*g).saturating_add(max_ahead) && !cancel_r.load(Ordering::Acquire) {
+                    g = wg_r.1.wait(g).unwrap();
+                }
+                !cancel_r.load(Ordering::Acquire)
+            };
             'files: for path in files {
-                if cancel_r.load(Ordering::Relaxed) {
+                if cancel_r.load(Ordering::Acquire) {
                     break;
                 }
                 match open_mmap_chunks(path, DEFAULT_CHUNK_BYTES) {
                     Ok(Some((map, format, ranges))) => {
                         for (start, end) in ranges {
-                            if cancel_r.load(Ordering::Relaxed) {
+                            if !wait_window(global_id) {
                                 break 'files;
                             }
                             let chunk = RawChunk {
@@ -160,19 +176,21 @@ where
                     Ok(None) => {}
                     Err(e) => {
                         set_err(cancel_r, err_r, e);
+                        wg_r.1.notify_all();
                         break;
                     }
                 }
-                let reader = match open_input(path) {
+                let reader = match open_input_with_threads(path, threads) {
                     Ok(r) => r,
                     Err(e) => {
                         set_err(cancel_r, err_r, e);
+                        wg_r.1.notify_all();
                         break;
                     }
                 };
                 let mut cr = FastxChunkReader::new(reader);
                 loop {
-                    if cancel_r.load(Ordering::Relaxed) {
+                    if !wait_window(global_id) {
                         break 'files;
                     }
                     let reuse = rx_raw_free.try_recv().unwrap_or_else(|_| Vec::with_capacity(1024 * 1024));
@@ -187,6 +205,7 @@ where
                         Ok(None) => break,
                         Err(e) => {
                             set_err(cancel_r, err_r, e);
+                            wg_r.1.notify_all();
                             break 'files;
                         }
                     }
@@ -203,11 +222,12 @@ where
             let rx_of = rx_out_free.clone();
             let cancel_w = &cancel;
             let err_w = &first_err;
+            let wg_w = &win_gate;
             let proc_ref = &process_chunk;
             s.spawn(move || {
-                let mut scratch_out = Vec::with_capacity(1024 * 1024);
+                let mut scratch_out = Vec::with_capacity(256 * 1024);
                 while let Ok(chunk) = rx_w.recv() {
-                    if cancel_w.load(Ordering::Relaxed) {
+                    if cancel_w.load(Ordering::Acquire) {
                         if let Some(v) = chunk.data.into_owned_vec() {
                             let _ = tx_rf.try_send(v);
                         }
@@ -220,6 +240,7 @@ where
                     }
                     if let Err(e) = res {
                         set_err(cancel_w, err_w, e);
+                        wg_w.1.notify_all();
                         break;
                     }
                     let payload = if gz_out && !scratch_out.is_empty() {
@@ -227,6 +248,7 @@ where
                             Ok(gz) => gz,
                             Err(e) => {
                                 set_err(cancel_w, err_w, e);
+                                wg_w.1.notify_all();
                                 break;
                             }
                         }
@@ -249,13 +271,14 @@ where
         let mut next_id: u64 = 0;
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         while let Ok((id, payload)) = rx_out.recv() {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 break;
             }
             if id == next_id {
                 if !payload.is_empty() {
                     if let Err(e) = raw_out.write_all(&payload) {
                         set_err(&cancel, &first_err, format!("write error: {}", e));
+                        win_gate.1.notify_all();
                         break;
                     }
                     wrote_any = true;
@@ -268,6 +291,7 @@ where
                     if !buf.is_empty() {
                         if let Err(e) = raw_out.write_all(&buf) {
                             set_err(&cancel, &first_err, format!("write error: {}", e));
+                            win_gate.1.notify_all();
                             break;
                         }
                         wrote_any = true;
@@ -277,6 +301,10 @@ where
                     }
                     next_id += 1;
                 }
+                if let Ok(mut g) = win_gate.0.lock() {
+                    *g = next_id;
+                }
+                win_gate.1.notify_all();
             } else {
                 pending.insert(id, payload);
             }
@@ -284,6 +312,7 @@ where
         // Drop rx_out explicitly BEFORE scope joins workers, unblocking any blocked tx_out.send()
         drop(rx_out);
         drop(tx_out_free);
+        win_gate.1.notify_all();
     });
 
     if let Some(err) = first_err.into_inner().unwrap() {

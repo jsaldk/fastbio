@@ -1,0 +1,26 @@
+# BloodRust budgets and verification gates for seqkit-fast.
+# Default `[profile.release]` remains unchanged; BloodRust uses opt-in `--profile bloodrust`.
+version = 1
+
+[budgets]
+max_compile_secs = 180
+max_binary_bytes = 6_291_456
+max_median_ms = 5000
+require_oracle_pass = true
+require_safety_comments = true
+
+[build]
+command = "RUSTFLAGS='-C target-cpu=native -C target-feature=-fma,-bmi2' cargo build --profile bloodrust"
+
+[artifacts]
+binary = "target/bloodrust/seqkit-fast"
+
+[bench]
+command = "./target/bloodrust/seqkit-fast stats -j 1 tests/fixtures/smoke.fa"
+runs = 5
+
+[oracle]
+command = "cargo test --quiet"
+
+[gate]
+miri = false
