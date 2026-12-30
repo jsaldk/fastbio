@@ -278,3 +278,159 @@ fn test_multik_k81_kmer3_and_error_reads_determinism() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_paired_fifo_merge_and_split_magic_gzip_fifo() {
+    use std::io::Write;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn make_stored_gzip(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 65535);
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in payload {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        crc ^= 0xFFFF_FFFF;
+        let len = payload.len() as u16;
+        let mut gz = Vec::with_capacity(10 + 5 + payload.len() + 8);
+        gz.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+        gz.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        gz.extend_from_slice(&len.to_le_bytes());
+        gz.extend_from_slice(&(!len).to_le_bytes());
+        gz.extend_from_slice(payload);
+        gz.extend_from_slice(&crc.to_le_bytes());
+        gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        gz
+    }
+
+    let base = std::env::temp_dir().join(format!("idba_fast_fifo_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. Paired single-producer FIFO fq2fa --merge (opens BOTH write ends before writing).
+    let fifo1 = base.join("r1.fq.fifo");
+    let fifo2 = base.join("r2.fq.fifo");
+    let out_fa = base.join("merged_fifo.fa");
+    assert!(Command::new("mkfifo").arg(&fifo1).status().unwrap().success());
+    assert!(Command::new("mkfifo").arg(&fifo2).status().unwrap().success());
+
+    let fq1 = b"@p1/1\nACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIII\n";
+    let fq2 = b"@p1/2\nTGCATGCATGCATGCATGCA\n+\nIIIIIIIIIIIIIIIIIIII\n";
+    let f1_w = fifo1.clone();
+    let f2_w = fifo2.clone();
+    let prod = std::thread::spawn(move || {
+        // Producer opens BOTH R1 and R2 before writing a single byte to either:
+        // opening R1 and blocking in fill_buf() before opening R2 would deadlock.
+        let mut w1 = std::fs::OpenOptions::new().write(true).open(&f1_w).unwrap();
+        let mut w2 = std::fs::OpenOptions::new().write(true).open(&f2_w).unwrap();
+        w1.write_all(fq1).unwrap();
+        w2.write_all(fq2).unwrap();
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let p1s = fifo1.to_string_lossy().into_owned();
+    let p2s = fifo2.to_string_lossy().into_owned();
+    let out_s = out_fa.to_string_lossy().into_owned();
+    let cons = std::thread::spawn(move || {
+        let res = seqio::run_fq2fa(true, false, false, &[p1s, p2s], &out_s);
+        let _ = tx.send(res);
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("paired single-producer FIFO fq2fa --merge deadlocked");
+    res.unwrap();
+    prod.join().unwrap();
+    cons.join().unwrap();
+    let got = std::fs::read_to_string(&out_fa).unwrap();
+    assert_eq!(got, ">p1/1\nACGTACGTACGTACGTACGT\n>p1/2\nTGCATGCATGCATGCATGCA\n");
+
+    // 2. Split-magic compressed FIFO: delivers byte 0x1f first, pauses, then sends 0x8b + payload.
+    let gz_fifo = base.join("split_magic.fa.gz.fifo");
+    assert!(Command::new("mkfifo").arg(&gz_fifo).status().unwrap().success());
+    let fa_payload = b">s1\nACGTACGTACGTACGTACGTACGTACGTACGT\n>s2\nTTTTCCCCAAAAGGGGTTTTCCCCAAAAGGGG\n";
+    let gz_bytes = make_stored_gzip(fa_payload);
+    let gzf_w = gz_fifo.clone();
+    let prod2 = std::thread::spawn(move || {
+        let mut w = std::fs::OpenOptions::new().write(true).open(&gzf_w).unwrap();
+        w.write_all(&gz_bytes[..1]).unwrap();
+        w.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        w.write_all(&gz_bytes[1..]).unwrap();
+        w.flush().unwrap();
+    });
+    let lib = seqio::load_reads_fastx(&gz_fifo).expect("split-magic gzip FIFO must inflate cleanly");
+    prod2.join().unwrap();
+    assert_eq!(lib.num_reads(), 2);
+    assert_eq!(lib.read_slice(0).len(), 32);
+    assert_eq!(lib.read_slice(1).len(), 32);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_even_k_palindrome_deletion_and_determinism() {
+    let base = std::env::temp_dir().join(format!("idba_fast_pal_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Embed an exact 20-bp palindrome ("AAAAAAAAAATTTTTTTTTT") inside a 500 bp contig
+    // plus a low-coverage dead-end tip branching off the palindrome so tip clipping invokes
+    // delete_node on a neighbor of an even-k palindromic unitig.
+    let left = "CGTACGCTAGCTAGGCTAGCTAGCTAGCTAGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGC";
+    let pal20 = "AAAAAAAAAATTTTTTTTTT";
+    let right = "GCATGCCGTAGCTAGCATGCTAGCTAGCTAGCTAGCGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+    let full = format!("{}{}{}", left, pal20, right);
+    let tip_read = format!("{}{}CCCCCCCCCCCCCCCCCCCC", &left[left.len() - 40..], pal20);
+
+    let fa_path = base.join("pal.fa");
+    let mut fa = String::new();
+    for pos in (0..=full.len() - 80).step_by(5) {
+        for rep in 0..8 {
+            fa.push_str(&format!(">r_{}_{}\n{}\n", pos, rep, &full[pos..pos + 80]));
+        }
+    }
+    // Low-coverage tip (count=2, below contig coverage) attached right at the palindrome
+    for rep in 0..2 {
+        fa.push_str(&format!(">tip_{}\n{}\n", rep, tip_read));
+    }
+    std::fs::write(&fa_path, fa).unwrap();
+
+    let out1 = base.join("out1");
+    let out4 = base.join("out4");
+    for (out, t) in [(&out1, 1usize), (&out4, 4usize)] {
+        run_idba_ud(&IdbaConfig {
+            read_path: fa_path.to_string_lossy().into(),
+            long_read_path: None,
+            out_dir: out.to_string_lossy().into(),
+            mink: 20,
+            maxk: 40,
+            step: 20,
+            min_count: 2,
+            min_support: 1,
+            seed_kmer: 20,
+            min_contig: 100,
+            similar: 0.95,
+            min_pairs: 3,
+            no_bubble: false,
+            no_coverage: false,
+            num_threads: t,
+            device: DeviceMode::Cpu,
+        })
+        .unwrap();
+    }
+    let c1 = std::fs::read_to_string(out1.join("contig.fa")).unwrap();
+    let c4 = std::fs::read_to_string(out4.join("contig.fa")).unwrap();
+    let s1 = std::fs::read_to_string(out1.join("scaffold.fa")).unwrap();
+    let s4 = std::fs::read_to_string(out4.join("scaffold.fa")).unwrap();
+    assert_eq!(c1, c4, "even-k palindrome 1t vs 4t contig.fa mismatch");
+    assert_eq!(s1, s4, "even-k palindrome 1t vs 4t scaffold.fa mismatch");
+    assert!(c1.contains(pal20), "assembled contig must preserve the even-k palindrome");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

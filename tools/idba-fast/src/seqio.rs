@@ -75,34 +75,49 @@ impl Default for ReadLib {
     }
 }
 
+type PlainStream = BufReader<io::Chain<io::Cursor<Vec<u8>>, File>>;
+
 enum OpenedInput {
-    Plain(BufReader<File>, usize),
+    Plain(PlainStream, usize),
     Inflated(Vec<u8>),
 }
 
-/// Open `path` once, peek gzip magic via `fill_buf()` (safe on both regular files and
-/// plain/compressed FIFOs without double-opening), and return either a live streaming
-/// `BufReader` or the inflated bytes.
-fn open_input_single(path: &Path) -> Result<OpenedInput, String> {
-    let f = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+/// Probe up to 2 magic bytes from an already-opened `File` (accumulating across short reads
+/// and `EINTR`), returning either a live streaming `BufReader` preserving those bytes or the
+/// inflated gzip payload. Does not reopen the path.
+fn probe_opened_file(path: &Path, mut f: File) -> Result<OpenedInput, String> {
     let file_len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut br = BufReader::with_capacity(1 << 18, f);
-    let is_gz = {
-        let peek = br
-            .fill_buf()
-            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        peek.len() >= 2 && peek[0] == 0x1f && peek[1] == 0x8b
-    };
-    if is_gz {
-        let mut raw = Vec::new();
-        br.read_to_end(&mut raw)
+    let mut magic = [0u8; 2];
+    let mut got = 0usize;
+    while got < 2 {
+        match f.read(&mut magic[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read {}: {}", path.display(), e)),
+        }
+    }
+    if got == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        let mut raw = Vec::with_capacity(file_len.max(4096));
+        raw.extend_from_slice(&magic);
+        f.read_to_end(&mut raw)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         let inflated = gzip::inflate_gzip(&raw)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         Ok(OpenedInput::Inflated(inflated))
     } else {
-        Ok(OpenedInput::Plain(br, file_len))
+        let chained = io::Cursor::new(magic[..got].to_vec()).chain(f);
+        Ok(OpenedInput::Plain(
+            BufReader::with_capacity(1 << 18, chained),
+            file_len,
+        ))
     }
+}
+
+/// Open `path` once and classify as plain or gzip without double-opening.
+fn open_input_single(path: &Path) -> Result<OpenedInput, String> {
+    let f = File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    probe_opened_file(path, f)
 }
 
 pub fn load_reads_fastx(path: &Path) -> Result<ReadLib, String> {
@@ -141,7 +156,7 @@ pub fn load_reads_fastx(path: &Path) -> Result<ReadLib, String> {
     }
 }
 
-fn load_reads_fastx_streaming(path: &Path, mut br: BufReader<File>, file_len: usize) -> Result<ReadLib, String> {
+fn load_reads_fastx_streaming<R: BufRead>(path: &Path, mut br: R, file_len: usize) -> Result<ReadLib, String> {
 
     let mut lib = ReadLib::new();
     lib.data.reserve(file_len / 2 + 64);
@@ -490,8 +505,20 @@ pub fn run_fq2fa(
         if inputs.len() != 2 {
             return Err("fq2fa --merge requires exactly 2 input FASTQ files".to_string());
         }
-        let in1 = open_input_single(Path::new(&inputs[0]))?;
-        let in2 = open_input_single(Path::new(&inputs[1]))?;
+        // Open BOTH input streams before probing/reading either, so a paired single-producer
+        // writing to two named FIFOs (open R1, open R2, then write) never deadlocks.
+        let p1 = Path::new(&inputs[0]);
+        let p2 = Path::new(&inputs[1]);
+        let f1 = File::open(p1).map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
+        let f2 = File::open(p2).map_err(|e| format!("failed to open {}: {}", inputs[1], e))?;
+        let (in1, in2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| probe_opened_file(p1, f1));
+            let r2 = probe_opened_file(p2, f2);
+            let r1 = h1
+                .join()
+                .map_err(|_| "worker panicked while probing R1".to_string())?;
+            Ok::<_, String>((r1?, r2?))
+        })?;
         match (in1, in2) {
             (OpenedInput::Plain(mut br1, _), OpenedInput::Plain(mut br2, _)) => {
                 let mut a = StreamFqRecord::new();
