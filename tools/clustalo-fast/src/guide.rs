@@ -86,6 +86,35 @@ impl<'a> DistCtx<'a> {
             return Tree::leaf();
         }
         let mal = self.mal_of(idx);
+        if self.gpu.is_none() {
+            let n_pairs = n * (n - 1) / 2;
+            let rowstart: Vec<usize> = (0..n).map(|i| i * (2 * n - i - 1) / 2).collect();
+            let mut d = vec![0.0f64; n_pairs];
+            let base_addr = d.as_mut_ptr() as usize;
+            let rs_ref = &rowstart;
+            if n >= 32 {
+                (0..n).into_par_iter().for_each_init(KWork::new, |w, i| {
+                    let s1 = &self.seqs[idx[i]];
+                    let row_ptr = (base_addr as *mut f64).wrapping_add(rs_ref[i]);
+                    for j in (i + 1)..n {
+                        let val = ktuple_dist(s1, &self.seqs[idx[j]], &self.param, mal, w);
+                        // SAFETY: each row i writes disjoint upper-triangle slice [rs[i]..rs[i]+n-i-1].
+                        unsafe { *row_ptr.add(j - i - 1) = val };
+                    }
+                });
+            } else {
+                let mut w = KWork::new();
+                for i in 0..n {
+                    let s1 = &self.seqs[idx[i]];
+                    let off = rowstart[i];
+                    for j in (i + 1)..n {
+                        d[off + (j - i - 1)] =
+                            ktuple_dist(s1, &self.seqs[idx[j]], &self.param, mal, &mut w);
+                    }
+                }
+            }
+            return upgma(n, |i, j| d[rowstart[j] + (i - j - 1)]);
+        }
         let mut pairs = Vec::with_capacity(n * (n - 1) / 2);
         for i in 0..n {
             for j in i + 1..n {

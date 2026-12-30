@@ -252,7 +252,8 @@ fn main() {
     } else {
         std::fs::read(&input).unwrap_or_else(|e| die(&format!("cannot read '{input}': {e}")))
     };
-    let recs = seqio::parse_fasta(&data).unwrap_or_else(|e| die(&format!("{input}: {e}")));
+    let mut recs = seqio::parse_fasta(&data).unwrap_or_else(|e| die(&format!("{input}: {e}")));
+    drop(data);
     if let Some(m) = cli.maxnumseq {
         if recs.len() > m {
             die(&format!("Maximum number of sequences (={m}) exceeded"));
@@ -295,7 +296,7 @@ fn main() {
         cluster_size: cli.cluster_size,
         verbose: cli.verbose,
     };
-    let res = align(
+    let mut res = align(
         &recs,
         &opts,
         if device == gpu::Device::Cpu {
@@ -310,6 +311,10 @@ fn main() {
             eprintln!("cuda: peak device memory {:.1} MiB", v as f64 / 1048576.0);
         }
     }
+    // Release raw input sequences now that alignment is complete.
+    for r in &mut recs {
+        r.seq = Vec::new();
+    }
     // upstream computes no tree (and writes no file) for two sequences
     if let Some(p) = cli.guidetree_out.as_ref().filter(|_| recs.len() > 2) {
         let names: Vec<String> = recs.iter().map(|r| r.name.clone()).collect();
@@ -317,37 +322,47 @@ fn main() {
             .unwrap_or_else(|e| die(&format!("writing '{p}': {e}")));
     }
     // TraverseTree: sequences in depth-first leaf order of the guide tree (input order for a pair)
-    let order: Vec<usize> = if cli.tree_order && recs.len() > 2 {
-        res.tree
+    let (orecs, orows): (Vec<seqio::Record>, Vec<Vec<u8>>) = if cli.tree_order && recs.len() > 2 {
+        let order: Vec<usize> = res
+            .tree
             .postorder()
             .into_iter()
             .filter_map(|n| match res.tree.nodes[n] {
                 TNode::Leaf(id) => Some(id),
                 TNode::Inner(..) => None,
             })
-            .collect()
+            .collect();
+        drop(res.tree);
+        let mut rec_slots: Vec<Option<seqio::Record>> = recs.into_iter().map(Some).collect();
+        let mut row_slots: Vec<Option<Vec<u8>>> = res.rows.into_iter().map(Some).collect();
+        let mut orecs = Vec::with_capacity(order.len());
+        let mut orows = Vec::with_capacity(order.len());
+        for k in order {
+            orecs.push(rec_slots[k].take().unwrap());
+            orows.push(row_slots[k].take().unwrap());
+        }
+        (orecs, orows)
     } else {
-        (0..recs.len()).collect()
+        drop(res.tree);
+        (recs, res.rows)
     };
-    let orecs: Vec<seqio::Record> = order
-        .iter()
-        .map(|&k| seqio::Record {
-            name: recs[k].name.clone(),
-            desc: recs[k].desc.clone(),
-            seq: Vec::new(),
-        })
-        .collect();
-    let orows: Vec<Vec<u8>> = order.iter().map(|&k| res.rows[k].clone()).collect();
-    let mut buf: Vec<u8> = Vec::with_capacity(orows.iter().map(|r| r.len() + 64).sum());
-    seqio::write_alignment(&mut buf, cli.outfmt, &orecs, &orows, cli.wrap, cli.resno)
-        .unwrap_or_else(|e| die(&format!("writing the alignment: {e}")));
     match cli.output.as_deref() {
         None | Some("-") => {
             let so = std::io::stdout();
-            let mut l = so.lock();
-            l.write_all(&buf)
+            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, so.lock());
+            seqio::write_alignment(&mut bw, cli.outfmt, &orecs, &orows, cli.wrap, cli.resno)
                 .unwrap_or_else(|e| die(&format!("writing stdout: {e}")));
+            bw.flush()
+                .unwrap_or_else(|e| die(&format!("flushing stdout: {e}")));
         }
-        Some(p) => std::fs::write(p, &buf).unwrap_or_else(|e| die(&format!("writing '{p}': {e}"))),
+        Some(p) => {
+            let f = std::fs::File::create(p)
+                .unwrap_or_else(|e| die(&format!("writing '{p}': {e}")));
+            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, f);
+            seqio::write_alignment(&mut bw, cli.outfmt, &orecs, &orows, cli.wrap, cli.resno)
+                .unwrap_or_else(|e| die(&format!("writing '{p}': {e}")));
+            bw.flush()
+                .unwrap_or_else(|e| die(&format!("flushing '{p}': {e}")));
+        }
     }
 }
