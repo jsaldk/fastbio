@@ -450,7 +450,8 @@ impl UnitigGraph {
             });
         }
 
-        // Pass 2: isolated cycles.
+        // Pass 2: remaining walks (isolated cycles, plus any open walks left over when
+        // in_d == 1 && out_d == 1 k-mers terminate at an already-assigned node).
         for start in 0..n {
             if node_of[start] != EMPTY {
                 continue;
@@ -459,6 +460,7 @@ impl UnitigGraph {
             let mut full: Vec<(u32, bool)> = Vec::new();
             let mut ck = start as u32;
             let mut cf = true;
+            let mut is_closed_cycle = false;
             loop {
                 if node_of[ck as usize] != EMPTY {
                     break;
@@ -472,14 +474,18 @@ impl UnitigGraph {
                 let b = idx.first_base(ck as usize, cf);
                 let (nkey, nf, _) = step_fwd(idx.keys[ck as usize], cf, b, k, mask);
                 let Some(ni) = idx.find(nkey) else { break };
+                if ni == start as u32 && nf {
+                    is_closed_cycle = true;
+                    break;
+                }
                 ck = ni;
                 cf = nf;
             }
             if full.is_empty() {
                 continue;
             }
-            // Canonicalize isolated cycle rotation and strand orientation independently of
-            // shard vs global key ordering so CPU sharded and GPU/-noHash match identically.
+            // Only rotate when the walk actually closed back to (start, true); open walks
+            // must NEVER be rotated across their endpoints (would introduce unsupported bases).
             let orient_cyc = |(ki, kf): (u32, bool)| -> u64 {
                 if kf {
                     idx.keys[ki as usize]
@@ -487,33 +493,69 @@ impl UnitigGraph {
                     revcomp_u64(idx.keys[ki as usize], k)
                 }
             };
-            let clen = full.len();
-            let mut best_km = u64::MAX;
-            let mut best_idx = 0usize;
-            let mut best_rev = false;
-            for (ci, &item) in full.iter().enumerate() {
-                let km = orient_cyc(item);
-                if km < best_km {
-                    best_km = km;
-                    best_idx = ci;
-                    best_rev = false;
+            if is_closed_cycle {
+                let clen = full.len();
+                let mut best_km = u64::MAX;
+                let mut best_idx = 0usize;
+                let mut best_rev = false;
+                for (ci, &item) in full.iter().enumerate() {
+                    let km = orient_cyc(item);
+                    if km < best_km {
+                        best_km = km;
+                        best_idx = ci;
+                        best_rev = false;
+                    }
+                    let rckm = revcomp_u64(km, k);
+                    if rckm < best_km {
+                        best_km = rckm;
+                        best_idx = ci;
+                        best_rev = true;
+                    }
                 }
-                let rckm = revcomp_u64(km, k);
-                if rckm < best_km {
-                    best_km = rckm;
-                    best_idx = ci;
-                    best_rev = true;
+                if best_rev {
+                    full.reverse();
+                    for (ki, kf) in &mut full {
+                        *kf = !*kf;
+                        node_fwd[*ki as usize] = *kf;
+                    }
+                    full.rotate_left(clen - 1 - best_idx);
+                } else if best_idx != 0 {
+                    full.rotate_left(best_idx);
                 }
-            }
-            if best_rev {
-                full.reverse();
-                for (ki, kf) in &mut full {
-                    *kf = !*kf;
-                    node_fwd[*ki as usize] = *kf;
+            } else {
+                // Open walk: extend backwards as well if in_d == 1, then canonicalize linear strand.
+                let mut prefix: Vec<(u32, bool)> = Vec::new();
+                if idx.deg(start, false) == 1 {
+                    let mut pck = start as u32;
+                    let mut pcf = false;
+                    loop {
+                        let b = idx.first_base(pck as usize, pcf);
+                        let (nkey, nf, _) = step_fwd(idx.keys[pck as usize], pcf, b, k, mask);
+                        let Some(ni) = idx.find(nkey) else { break };
+                        if node_of[ni as usize] != EMPTY { break; }
+                        if idx.deg(ni as usize, !nf) != 1 { break; }
+                        node_of[ni as usize] = uid;
+                        node_fwd[ni as usize] = !nf;
+                        prefix.push((ni, !nf));
+                        pck = ni;
+                        pcf = nf;
+                        if idx.deg(pck as usize, pcf) != 1 { break; }
+                    }
                 }
-                full.rotate_left(clen - 1 - best_idx);
-            } else if best_idx != 0 {
-                full.rotate_left(best_idx);
+                if !prefix.is_empty() {
+                    prefix.reverse();
+                    prefix.extend_from_slice(&full);
+                    full = prefix;
+                }
+                let first_kmer_cand = orient_cyc(full[0]);
+                let rc_last_kmer = revcomp_u64(orient_cyc(*full.last().unwrap()), k);
+                if rc_last_kmer < first_kmer_cand {
+                    full.reverse();
+                    for (ki, kf) in &mut full {
+                        *kf = !*kf;
+                        node_fwd[*ki as usize] = *kf;
+                    }
+                }
             }
             let (first_i, first_f) = full[0];
             let first_kmer = orient_cyc((first_i, first_f));
