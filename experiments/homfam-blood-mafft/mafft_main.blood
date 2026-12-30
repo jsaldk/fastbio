@@ -33,10 +33,7 @@ priv fn run_fft_ns2(
         }
         // Release distance matrix immediately after UPGMA so pass-1 and pass-2
         // HalfMatrix allocations never overlap in RAM (halves peak RSS!).
-        dm = HalfMatrix {
-            n: 0, slabs: Vec.new<Vec<std.sync.Atomic<u64>>>(), row_lo: Vec.new<u64>(), row_hi: Vec.new<u64>(),
-            slab_of: Vec.new<u32>(), off_of: Vec.new<u64>(),
-        }
+        dm = hm_empty()
 
         let tp0 = std.sys.Clock.now()
         aligned = progressive_align_pass(fasta.seqs.view_of(), tree, scoring, mut nlen, threads, pass + 1, profile_stages)
@@ -199,12 +196,7 @@ test "dynamic UPGMA candidate cache matches direct full scan on ties and merges"
             pos += 1
         }
     }
-    let slabs = Vec.new<Vec<std.sync.Atomic<u64>>>()
-    slabs.push(move slab)
-    let hm = HalfMatrix {
-        n, slabs, row_lo: plan.row_lo, row_hi: plan.row_hi,
-        slab_of: plan.slab_of, off_of: plan.off_of,
-    }
+    let hm = HalfMatrix { n, data: slab, off_of: plan.off_of }
     let tree = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
         build_guide_tree(mut hm, 1, false)
     }
@@ -234,18 +226,8 @@ test "persistent spin-barrier parallel UPGMA matches serial UPGMA bit-for-bit" {
         slab1[p].store(bits, .Relaxed)
         slab2[p].store(bits, .Relaxed)
     }
-    let s1 = Vec.new<Vec<std.sync.Atomic<u64>>>()
-    s1.push(move slab1)
-    let hm1 = HalfMatrix {
-        n, slabs: s1, row_lo: plan1.row_lo, row_hi: plan1.row_hi,
-        slab_of: plan1.slab_of, off_of: plan1.off_of,
-    }
-    let s2 = Vec.new<Vec<std.sync.Atomic<u64>>>()
-    s2.push(move slab2)
-    let hm2 = HalfMatrix {
-        n, slabs: s2, row_lo: plan2.row_lo, row_hi: plan2.row_hi,
-        slab_of: plan2.slab_of, off_of: plan2.off_of,
-    }
+    let hm1 = HalfMatrix { n, data: slab1, off_of: plan1.off_of }
+    let hm2 = HalfMatrix { n, data: slab2, off_of: plan2.off_of }
     let t_ser = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm1, 1, false) }
     let t_par = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm2, 4, false) }
     assert t_ser.left_node.len() == n - 1
@@ -256,6 +238,44 @@ test "persistent spin-barrier parallel UPGMA matches serial UPGMA bit-for-bit" {
         assert t_ser.left_len[k].to_bits() == t_par.left_len[k].to_bits()
         assert t_ser.right_len[k].to_bits() == t_par.right_len[k].to_bits()
     }
+}
+
+test "masked all-gap single-word skipping matches naive_msa_distance_ref across wide gaps" {
+    let sc = build_scoring(false)
+    let width: u64 = 1600
+    let rows = Vec.with_capacity<Vec<u8>>(260)
+    let aa: [u8; 6] = b"ACDEFG"
+    for i in 0u64..260 {
+        let row = Vec.filled<u8>(width, '-')
+        let p0 = (i % 5) * 3
+        row[p0] = aa[i % 6]
+        row[p0 + 1] = aa[(i + 1) % 6]
+        if (i & 1u64) == 0u64 {
+            row[63] = aa[(i + 2) % 6]
+            row[64] = aa[(i + 3) % 6]
+        }
+        row[1500 + (i % 7)] = aa[(i + 5) % 6]
+        for d in 10u64..20 {
+            if ((i + d) % 3) != 0 { row[d] = aa[(i + d) % 6] }
+        }
+        rows.push(row)
+    }
+    let hm = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
+        compute_msa_distances(rows.view_of(), sc, 1, false)
+    }
+    let ids: [u64; 8] = [0, 1, 2, 3, 4, 5, 127, 259]
+    let checked: u64 = 0
+    for a in ids {
+        for b in ids {
+            if a < b {
+                let got = hm_get(hm, a, b)
+                let exp = naive_msa_distance_ref(rows[a].view_of(), rows[b].view_of(), sc)
+                assert got.to_bits() == exp.to_bits()
+                checked += 1
+            }
+        }
+    }
+    assert checked == 28
 }
 
 test "fft forward inverse roundtrip" {
@@ -319,4 +339,88 @@ test "G__align11 tail-free tie-break matches C Galign11.c reverse strict-gt scan
     // Exact C Galign11.c Atracking: j=0 (corner_val=-2 -> A- vs AA) beats corner (1,1) on tie!
     assert ops[0] == OP_MATCH
     assert ops[1] == OP_INSERT
+}
+
+test "parallel work-stealing UPGMA v7 with heavy ties and parallel rescans matches serial bit-for-bit" {
+    let n: u64 = 1400
+    let pairs = n * (n - 1) / 2
+    let plan1 = build_slab_plan(n, 1)
+    let plan2 = build_slab_plan(n, 8)
+    let data1 = std.Vec.zeroed_atomic_u64(pairs)
+    let data2 = std.Vec.zeroed_atomic_u64(pairs)
+
+    let state: u64 = 0xfeedfacecafebeefu64
+    let idx: u64 = 0
+    for i in 0u64..n {
+        let o1 = plan1.off_of[i]
+        let o2 = plan2.off_of[i]
+        for j in (i + 1)..n {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            // Small 5-value discrete bucket forces heavy ties and frequent parallel KIND_RESCAN batches.
+            let bucket = (state % 5).to_f64() * 0.25
+            let bits = bucket.to_bits()
+            let off = j - i - 1
+            data1[o1 + off].store(bits, .Relaxed)
+            data2[o2 + off].store(bits, .Relaxed)
+            idx += 1
+        }
+    }
+    assert idx == pairs
+    let hm1 = HalfMatrix { n, data: data1, off_of: plan1.off_of }
+    let hm2 = HalfMatrix { n, data: data2, off_of: plan2.off_of }
+    let t_ser = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm1, 1, false) }
+    let t_par = provide { std.tasks.PoolTasks, std.sys.Host } { build_guide_tree(mut hm2, 8, false) }
+    assert t_ser.left_node.len() == n - 1
+    assert t_par.left_node.len() == n - 1
+    for k in 0u64..(n - 1) {
+        assert t_ser.left_node[k] == t_par.left_node[k]
+        assert t_ser.right_node[k] == t_par.right_node[k]
+        assert t_ser.left_len[k].to_bits() == t_par.left_len[k].to_bits()
+        assert t_ser.right_len[k].to_bits() == t_par.right_len[k].to_bits()
+    }
+}
+
+test "masked all-gap word skipping in MSA distance matches naive_msa_distance_ref across wide gaps" {
+    let sc = build_scoring(false)
+    // Width = 4608 (words = 73 -> act_words = 2) and dense columns >= N/8 exercise both multi-word masking
+    // and carry propagation across long all-gap stretches (>128 consecutive gap columns).
+    let width: u64 = 4608
+    let rows = Vec.with_capacity<Vec<u8>>(260)
+    let aa: [u8; 6] = b"ACDEFG"
+    for i in 0u64..260 {
+        let row = Vec.filled<u8>(width, '-')
+        // Place residues near start (word 0), middle (word 35), and tail (word 71) with 2000+ gap cols between.
+        let p0 = (i % 5) * 3
+        row[p0] = aa[i % 6]
+        row[p0 + 1] = aa[(i + 1) % 6]
+        if (i & 1u64) == 0u64 {
+            row[63] = aa[(i + 2) % 6]
+            row[64] = aa[(i + 3) % 6]
+        }
+        row[2240 + (i % 4)] = aa[(i + 4) % 6]
+        row[4544 + (i % 7)] = aa[(i + 5) % 6]
+        // Dense columns at 10..20
+        for d in 10u64..20 {
+            if ((i + d) % 3) != 0 { row[d] = aa[(i + d) % 6] }
+        }
+        rows.push(row)
+    }
+    let hm = provide { std.tasks.Tasks.Deterministic, std.sys.Host } {
+        compute_msa_distances(rows.view_of(), sc, 1, false)
+    }
+    let ids: [u64; 8] = [0, 1, 2, 3, 4, 5, 127, 259]
+    let checked: u64 = 0
+    for a in ids {
+        for b in ids {
+            if a < b {
+                let got = hm_get(hm, a, b)
+                let exp = naive_msa_distance_ref(rows[a].view_of(), rows[b].view_of(), sc)
+                assert got.to_bits() == exp.to_bits()
+                checked += 1
+            }
+        }
+    }
+    assert checked == 28
 }

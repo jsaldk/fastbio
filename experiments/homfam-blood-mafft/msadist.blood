@@ -472,10 +472,14 @@ priv fn emit_dist_value(acc_score: i32, runs: u64, pen: i64, bunbo: f64) -> f64 
 }
 
 @overflow(wrap)
-priv fn compute_msa_slab(idx: MsaIndex, r_lo: u64, r_hi: u64, slen: u64) -> Vec<std.sync.Atomic<u64>> {
+priv fn compute_msa_slab_into(
+    idx: MsaIndex,
+    r_lo: u64,
+    r_hi: u64,
+    out_v: [std.sync.Atomic<u64>],
+    start_off: u64,
+) {
     let n = idx.n
-    let out = std.Vec.zeroed_atomic_u64(slen)
-    let out_v = out.view_of()
     let max_rlen = if r_lo < n { n - 1 - r_lo } else { 0 }
     let acc0 = Vec.filled<i32>(max_rlen, 0)
     let acc1 = Vec.filled<i32>(max_rlen, 0)
@@ -501,7 +505,7 @@ priv fn compute_msa_slab(idx: MsaIndex, r_lo: u64, r_hi: u64, slen: u64) -> Vec<
     let act_c2 = Vec.with_capacity<u8>(num_dense)
     let act_c3 = Vec.with_capacity<u8>(num_dense)
 
-    let pos: u64 = 0
+    let pos: u64 = start_off
     let i = r_lo
 
     // Process 4 rows at a time when dense columns exist (AVX2 pshufb dense + branchless adc4 gap runs).
@@ -668,7 +672,6 @@ priv fn compute_msa_slab(idx: MsaIndex, r_lo: u64, r_hi: u64, slen: u64) -> Vec<
         pos += rlen
         i += 1
     }
-    out
 }
 
 priv fn compute_msa_distances(
@@ -680,34 +683,31 @@ priv fn compute_msa_distances(
     let n = aligned.len()
     let plan = build_slab_plan(n, threads)
     if plan.num_slabs == 0 {
-        return HalfMatrix {
-            n, slabs: Vec.new<Vec<std.sync.Atomic<u64>>>(), row_lo: plan.row_lo, row_hi: plan.row_hi,
-            slab_of: plan.slab_of, off_of: plan.off_of,
-        }
+        return HalfMatrix { n, data: Vec.new<std.sync.Atomic<u64>>(), off_of: plan.off_of }
     }
     let t0 = std.sys.Clock.now()
     let idx = build_msa_index(aligned, scoring, threads)
     let t1 = std.sys.Clock.now()
+    let data = std.Vec.zeroed_atomic_u64(plan.total_pairs)
+    let data_v = data.view_of()
+    let row_lo_v = plan.row_lo.view_of()
+    let row_hi_v = plan.row_hi.view_of()
+    let slab_off_v = plan.slab_off.view_of()
     let conc = if threads > 0 { threads } else { 1 }
-    let slabs = if plan.num_slabs > 1 && conc > 1 {
-        std.tasks.for_n_bounded(plan.num_slabs, conc, { s =>
-            compute_msa_slab(idx, plan.row_lo[s], plan.row_hi[s], plan.slab_len[s])
+    if plan.num_slabs > 1 && conc > 1 {
+        std.tasks.for_n_unordered(plan.num_slabs, conc, { s =>
+            compute_msa_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
         })
     } else {
-        let tmp = Vec.with_capacity<Vec<std.sync.Atomic<u64>>>(plan.num_slabs)
         for s in 0u64..plan.num_slabs {
-            tmp.push(compute_msa_slab(idx, plan.row_lo[s], plan.row_hi[s], plan.slab_len[s]))
+            compute_msa_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
         }
-        tmp
     }
     let t2 = std.sys.Clock.now()
     if profile_stages {
         std.sys.Stdio.eprintln("[mafft-blood] msadist_detail index_ms=${(t1 - t0) / 1_000_000} slab_ms=${(t2 - t1) / 1_000_000} width=${idx.width} words=${idx.words} dense=${idx.num_dense}")
     }
-    HalfMatrix {
-        n, slabs, row_lo: plan.row_lo, row_hi: plan.row_hi,
-        slab_of: plan.slab_of, off_of: plan.off_of,
-    }
+    HalfMatrix { n, data, off_of: plan.off_of }
 }
 
 @overflow(wrap)

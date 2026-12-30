@@ -7,20 +7,25 @@ namespace mafft
 priv struct SlabPlan {
     n: u64
     num_slabs: u64
+    total_pairs: u64
     row_lo: Vec<u64>
     row_hi: Vec<u64>
-    slab_len: Vec<u64>
-    slab_of: Vec<u32>
+    slab_off: Vec<u64>
     off_of: Vec<u64>
 }
 
 priv struct HalfMatrix {
     n: u64
-    slabs: Vec<Vec<std.sync.Atomic<u64>>>
-    row_lo: Vec<u64>
-    row_hi: Vec<u64>
-    slab_of: Vec<u32>
+    data: Vec<std.sync.Atomic<u64>>
     off_of: Vec<u64>
+}
+
+priv fn hm_empty() -> HalfMatrix {
+    HalfMatrix {
+        n: 0,
+        data: Vec.new<std.sync.Atomic<u64>>(),
+        off_of: Vec.new<u64>(),
+    }
 }
 
 priv fn hm_store_at(sl: [std.sync.Atomic<u64>], off: u64, val: f64) {
@@ -31,49 +36,49 @@ priv fn hm_store_at(sl: [std.sync.Atomic<u64>], off: u64, val: f64) {
 priv fn build_slab_plan(n: u64, threads: u64) -> SlabPlan {
     let row_lo = Vec.new<u64>()
     let row_hi = Vec.new<u64>()
-    let slab_len = Vec.new<u64>()
-    let slab_of = Vec.filled<u32>(n, 0u32)
+    let slab_off = Vec.new<u64>()
     let off_of = Vec.filled<u64>(n, 0u64)
 
     if n <= 1 {
-        return SlabPlan { n, num_slabs: 0, row_lo, row_hi, slab_len, slab_of, off_of }
+        return SlabPlan { n, num_slabs: 0, total_pairs: 0, row_lo, row_hi, slab_off, off_of }
     }
 
     let total_pairs = n * (n - 1) / 2
     let want_slabs = if n <= 64 || threads <= 1 {
         1u64
     } else {
-        let target = threads * 2
+        let target = threads * 4
         if target > n { n } else { target }
     }
     let target_per = (total_pairs + want_slabs - 1) / want_slabs
     let max_rows = (n + want_slabs - 1) / want_slabs
 
     let cur_row: u64 = 0
+    let global_off: u64 = 0
     while cur_row < n {
         let lo = cur_row
+        let soff = global_off
         let acc: u64 = 0
-        let sid = row_lo.len().to_u32()
         while cur_row < n {
             let rlen = n - 1 - cur_row
-            slab_of[cur_row] = sid
-            off_of[cur_row] = acc
+            off_of[cur_row] = global_off
+            global_off += rlen
             acc += rlen
             cur_row += 1
             if (acc >= target_per || (cur_row - lo) >= max_rows) && cur_row + 1 < n { break }
         }
         row_lo.push(lo)
         row_hi.push(cur_row)
-        slab_len.push(acc)
+        slab_off.push(soff)
     }
 
     SlabPlan {
         n,
         num_slabs: row_lo.len(),
+        total_pairs,
         row_lo,
         row_hi,
-        slab_len,
-        slab_of,
+        slab_off,
         off_of,
     }
 }
@@ -83,10 +88,8 @@ priv fn hm_get(hm: HalfMatrix, i: u64, j: u64) -> f64 {
     if i == j { return 0.0 }
     let lo = if i < j { i } else { j }
     let hi = if i < j { j } else { i }
-    let s = hm.slab_of[lo].to_u64()
     let off = hm.off_of[lo] + (hi - lo - 1)
-    let sd = hm.slabs[s].view_of()
-    std.f64.from_bits(sd[off].load(.Relaxed))
+    std.f64.from_bits(hm.data[off].load(.Relaxed))
 }
 
 priv fn build_aa_group_lut() -> [u8; 256] {
@@ -383,10 +386,14 @@ priv fn build_kmer_index(seqs: [Vec<u8>], is_dna: bool, threads: u64) -> KmerInd
 }
 
 @overflow(wrap)
-priv fn compute_kmer_slab(idx: KmerIndex, r_lo: u64, r_hi: u64, slen: u64) -> Vec<std.sync.Atomic<u64>> {
+priv fn compute_kmer_slab_into(
+    idx: KmerIndex,
+    r_lo: u64,
+    r_hi: u64,
+    out_v: [std.sync.Atomic<u64>],
+    start_off: u64,
+) {
     let n = idx.n
-    let out = std.Vec.zeroed_atomic_u64(slen)
-    let out_v = out.view_of()
     let max_row_len = if r_lo < n { n - 1 - r_lo } else { 0 }
     let acc = Vec.filled<u32>(max_row_len, 0u32)
     let mw = idx.mask_words
@@ -396,7 +403,7 @@ priv fn compute_kmer_slab(idx: KmerIndex, r_lo: u64, r_hi: u64, slen: u64) -> Ve
     let nogap_v = idx.nogap.view_of()
     let lut_v = idx.lenfac_lut.view_of()
     let two_bits = 2.0f64.to_bits()
-    let pos: u64 = 0
+    let pos: u64 = start_off
 
     for i in r_lo..r_hi {
         let rlen = n - 1 - i
@@ -564,33 +571,29 @@ priv fn compute_kmer_slab(idx: KmerIndex, r_lo: u64, r_hi: u64, slen: u64) -> Ve
         }
         pos += rlen
     }
-    out
 }
 
 priv fn compute_kmer_distances(seqs: [Vec<u8>], is_dna: bool, threads: u64) -> HalfMatrix needs { std.tasks.Tasks } {
     let n = seqs.len()
     let plan = build_slab_plan(n, threads)
     if plan.num_slabs == 0 {
-        return HalfMatrix {
-            n, slabs: Vec.new<Vec<std.sync.Atomic<u64>>>(), row_lo: plan.row_lo, row_hi: plan.row_hi,
-            slab_of: plan.slab_of, off_of: plan.off_of,
-        }
+        return HalfMatrix { n, data: Vec.new<std.sync.Atomic<u64>>(), off_of: plan.off_of }
     }
     let idx = build_kmer_index(seqs, is_dna, threads)
+    let data = std.Vec.zeroed_atomic_u64(plan.total_pairs)
+    let data_v = data.view_of()
+    let row_lo_v = plan.row_lo.view_of()
+    let row_hi_v = plan.row_hi.view_of()
+    let slab_off_v = plan.slab_off.view_of()
     let conc = if threads > 0 { threads } else { 1 }
-    let slabs = if plan.num_slabs > 1 && conc > 1 {
-        std.tasks.for_n_bounded(plan.num_slabs, conc, { s =>
-            compute_kmer_slab(idx, plan.row_lo[s], plan.row_hi[s], plan.slab_len[s])
+    if plan.num_slabs > 1 && conc > 1 {
+        std.tasks.for_n_unordered(plan.num_slabs, conc, { s =>
+            compute_kmer_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
         })
     } else {
-        let tmp = Vec.with_capacity<Vec<std.sync.Atomic<u64>>>(plan.num_slabs)
         for s in 0u64..plan.num_slabs {
-            tmp.push(compute_kmer_slab(idx, plan.row_lo[s], plan.row_hi[s], plan.slab_len[s]))
+            compute_kmer_slab_into(idx, row_lo_v[s], row_hi_v[s], data_v, slab_off_v[s])
         }
-        tmp
     }
-    HalfMatrix {
-        n, slabs, row_lo: plan.row_lo, row_hi: plan.row_hi,
-        slab_of: plan.slab_of, off_of: plan.off_of,
-    }
+    HalfMatrix { n, data, off_of: plan.off_of }
 }

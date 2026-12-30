@@ -1,21 +1,84 @@
 namespace mafft
 
-// Dynamic top-16 exact nearest-neighbor candidate certificate constants & ordering.
-// Extends PR #102's fixed-matrix top-16 scan (experiments/homfam-blood/main.blood)
-// and mixed-linkage guide tree (experiments/homfam-blood-tree/main.blood) to
-// per-slab dynamic merges with changing cluster distances and retiring nodes.
+// Dynamic top-16 exact nearest-neighbor certificate constants, rank ordering,
+// and stack-allocated top-(K+1) accumulator matching MAFFT's `setnearest` walk
+// (indices > row ascending, then indices < row ascending, strict `<` wins).
 
 priv const CAND_WIDTH: u64 = 16
+priv const CAND_KP1: u64 = 17
+priv const RANK_NONE: u32 = 0xffffffffu32
 
-// Precedence test directly on f64 values matching MAFFT's setnearest strict `<`
-// walk (higher indices ascending, then lower indices ascending).
-priv fn precedes_f64(row: u64, d_a: f64, id_a: u64, d_b: f64, id_b: u64) -> bool {
-    if d_a < d_b { return true }
-    if d_a == d_b && d_a < std.f64.MAX {
-        let a_low = id_a < row
-        let b_low = id_b < row
-        if a_low != b_low { return !a_low }
-        return id_a < id_b
+@inline(always)
+@overflow(wrap)
+priv fn rank_of(pos: u64, j: u64, n: u64) -> u32 {
+    if j > pos { j.to_u32() } else { (j + n).to_u32() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn node_of_rank(r: u32, n: u64) -> u64 {
+    let ru = r.to_u64()
+    if ru < n { ru } else { ru - n }
+}
+
+@inline(always)
+priv fn rank_less(v1: f64, r1: u32, v2: f64, r2: u32) -> bool {
+    v1 < v2 || (v1 == v2 && v1 < std.f64.MAX && r1 < r2)
+}
+
+priv struct TopK {
+    v: [f64; 17]
+    r: [u32; 17]
+    len: u64
+    worst: u64
+}
+
+priv fn topk_new() -> TopK {
+    TopK {
+        v: [std.f64.MAX; 17],
+        r: [RANK_NONE; 17],
+        len: 0,
+        worst: 0,
     }
-    false
+}
+
+@inline(always)
+priv fn topk_bound(tk: TopK) -> f64 {
+    if tk.len < CAND_KP1 { std.f64.MAX } else { tk.v[tk.worst] }
+}
+
+@inline(always)
+priv fn topk_bound_rank(tk: TopK) -> u32 {
+    if tk.len < CAND_KP1 { RANK_NONE } else { tk.r[tk.worst] }
+}
+
+@cold
+@overflow(wrap)
+priv fn topk_insert(mut tk: TopK, v: f64, r: u32) {
+    if !(v < std.f64.MAX) { return }
+    let n = tk.len
+    if n < CAND_KP1 {
+        tk.v[n] = v
+        tk.r[n] = r
+        let nn = n + 1
+        tk.len = nn
+        if nn == CAND_KP1 {
+            let w: u64 = 0
+            for k in 1u64..CAND_KP1 {
+                if rank_less(tk.v[w], tk.r[w], tk.v[k], tk.r[k]) { w = k }
+            }
+            tk.worst = w
+        }
+        return
+    }
+    let w = tk.worst
+    if rank_less(v, r, tk.v[w], tk.r[w]) {
+        tk.v[w] = v
+        tk.r[w] = r
+        let nw: u64 = 0
+        for k in 1u64..CAND_KP1 {
+            if rank_less(tk.v[nw], tk.r[nw], tk.v[k], tk.r[k]) { nw = k }
+        }
+        tk.worst = nw
+    }
 }
