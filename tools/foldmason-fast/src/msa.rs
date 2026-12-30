@@ -7,7 +7,7 @@
 //!    weighting and position-specific gap-open scaling.
 //! 4. Optional iterative refinement (`--refine-iters`) maximizing average C-alpha MSA LDDT.
 
-use crate::ffi::{profile_score_row, sw_batch_scores, sw_single_score};
+use crate::ffi::{profile_score_row, sw_batch_scores, sw_batch_scores_scratch, sw_single_score, SwScratch};
 use crate::fsdb::StructDb;
 use crate::gpu::{self, gpu_compute_msa_lddt, gpu_sw_allpairs};
 use crate::matrix::{SubMatrix, ALPH, NUM2AA};
@@ -634,9 +634,13 @@ fn pairwise_distance_matrix_cpu(
     }
 
     // Step 2: compute strict upper triangle (j > i) directly into UpperDistances rows.
-    let all_aa = SyncConstPtrs((0..n).map(|i| db.aa(i).as_ptr()).collect());
-    let all_3di = SyncConstPtrs((0..n).map(|i| db.ss(i).as_ptr()).collect());
-    let all_lens: Vec<i32> = (0..n).map(|i| db.aa(i).len() as i32).collect();
+    // Pre-sort targets once by length so each SIMD block of W=16/32 targets has minimal length
+    // spread (mostly unmasked 0..min_t), while NEVER swapping (i, j) -> (j, i) since q_bias is query-only.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&j| (db.len[j], j));
+    let sorted_aa = SyncConstPtrs(order.iter().map(|&j| db.aa(j).as_ptr()).collect());
+    let sorted_3di = SyncConstPtrs(order.iter().map(|&j| db.ss(j).as_ptr()).collect());
+    let sorted_lens: Vec<i32> = order.iter().map(|&j| db.len[j] as i32).collect();
 
     let mut dist: Vec<Vec<f64>> = (0..n).map(|_| Vec::new()).collect();
     if n > 1 {
@@ -647,18 +651,37 @@ fn pairwise_distance_matrix_cpu(
             for _ in 0..row_workers {
                 let next = &next;
                 let dist_ptr = &dist_ptr;
-                let all_aa = &all_aa;
-                let all_3di = &all_3di;
-                let all_lens = &all_lens;
+                let order = &order;
+                let sorted_aa = &sorted_aa;
+                let sorted_3di = &sorted_3di;
+                let sorted_lens = &sorted_lens;
                 let self_scores = &self_scores;
                 s.spawn(move || {
-                    let mut scores = Vec::with_capacity(n);
+                    let mut t_aa: Vec<*const u8> = Vec::with_capacity(n);
+                    let mut t_3di: Vec<*const u8> = Vec::with_capacity(n);
+                    let mut t_lens: Vec<i32> = Vec::with_capacity(n);
+                    let mut t_orig: Vec<usize> = Vec::with_capacity(n);
+                    let mut scores: Vec<i32> = Vec::with_capacity(n);
+                    let mut scratch = SwScratch::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i + 1 >= n {
                             break;
                         }
                         let t_cnt = n - 1 - i;
+                        t_aa.clear();
+                        t_3di.clear();
+                        t_lens.clear();
+                        t_orig.clear();
+                        for (pos, &j) in order.iter().enumerate() {
+                            if j > i {
+                                t_aa.push(sorted_aa.0[pos]);
+                                t_3di.push(sorted_3di.0[pos]);
+                                t_lens.push(sorted_lens[pos]);
+                                t_orig.push(j);
+                            }
+                        }
+                        debug_assert_eq!(t_orig.len(), t_cnt);
                         scores.resize(t_cnt, 0);
                         let q_aa = db.aa(i);
                         let q_3di = db.ss(i);
@@ -666,27 +689,27 @@ fn pairwise_distance_matrix_cpu(
                             let o = db.off[i];
                             &fb[o..o + q_aa.len()]
                         });
-                        sw_batch_scores(
+                        sw_batch_scores_scratch(
                             q_aa,
                             q_3di,
                             q_bias,
-                            &all_aa.0[i + 1..n],
-                            &all_3di.0[i + 1..n],
-                            &all_lens[i + 1..n],
+                            &t_aa,
+                            &t_3di,
+                            &t_lens,
                             sub_aa,
                             sub_3di,
                             gap_open,
                             gap_extend,
                             &mut scores[..t_cnt],
+                            &mut scratch,
                         );
                         let self_i = self_scores[i];
-                        let mut upper = Vec::with_capacity(t_cnt);
-                        for (off, &sc) in scores[..t_cnt].iter().enumerate() {
-                            let j = i + 1 + off;
+                        let mut upper = vec![0.0f64; t_cnt];
+                        for (&j, &sc) in t_orig.iter().zip(scores[..t_cnt].iter()) {
                             let raw = sc.max(0) as f64;
                             let denom = self_i.min(self_scores[j]).max(1.0);
                             let sim = (raw / denom).clamp(0.0, 1.0);
-                            upper.push(1.0 - sim);
+                            upper[j - i - 1] = 1.0 - sim;
                         }
                         // SAFETY: each row i is written by at most one worker.
                         unsafe { *dist_ptr.0.add(i) = upper };
