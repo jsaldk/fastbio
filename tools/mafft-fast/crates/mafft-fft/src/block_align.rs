@@ -123,9 +123,10 @@ pub fn block_align(
 
             dp[i][j] = cross_scores[i][j] + maximum;
 
-            // Propagate the local maxj into outer state for the NEXT
-            // iteration's first loop (mirrors C's static TLS persistence).
-            maxj_state = maxj;
+            // Propagate the post-penalty `maxj` into outer state for the NEXT
+            // iteration's first loop (mirrors C `fftFunctions.c:1027` where
+            // `maxj += penalty` mutates `static TLS double maxj` in place).
+            maxj_state = maxj_pen;
         }
     }
 
@@ -163,23 +164,21 @@ pub fn block_align(
     path_i.reverse();
     path_j.reverse();
 
-    // Filter + dedupe: mirrors `fftFunctions.c:547-560`. Drop cells whose
-    // `cross_scores` is zero (corner sentinels stripped, unfilled cells
-    // skipped), and when a kept cell shares a row OR column with the
-    // previous kept cell, keep only the higher-scoring one.
+    // Filter + dedupe: mirrors `fftFunctions.c:1066-1079`. Drop cells whose
+    // `cross_scores` is zero, overwrite the previous emitted cell ONLY when
+    // `(ci, cj)` shares a row/col with `(path_i[idx-1], path_j[idx-1])` and
+    // has strictly higher score, and always emit `(ci, cj)` (no `else continue`).
     let mut result_i: Vec<usize> = Vec::new();
     let mut result_j: Vec<usize> = Vec::new();
-    for (&ci, &cj) in path_i.iter().zip(path_j.iter()) {
+    for (idx, (&ci, &cj)) in path_i.iter().zip(path_j.iter()).enumerate() {
         if cross_scores[ci][cj] == 0.0 { continue; }
-        if let (Some(&prev_i), Some(&prev_j)) = (result_i.last(), result_j.last()) {
+        if idx > 0 {
+            let (prev_i, prev_j) = (path_i[idx - 1], path_j[idx - 1]);
             if (ci == prev_i || cj == prev_j)
                 && cross_scores[ci][cj] > cross_scores[prev_i][prev_j]
             {
                 result_i.pop();
                 result_j.pop();
-            } else if ci == prev_i || cj == prev_j {
-                // tie or worse — keep the previous, drop current
-                continue;
             }
         }
         result_i.push(ci);
@@ -333,5 +332,30 @@ mod tests {
         let (ci, cj) = block_align(&[], -5.0);
         assert!(ci.is_empty());
         assert!(cj.is_empty());
+    }
+
+    #[test]
+    fn maxj_state_propagates_post_penalty_like_c() {
+        // Mirrors C `fftFunctions.c:1005-1039` where `maxj += penalty` mutates
+        // `static TLS double maxj` in place so the next `(i, j)` iteration's
+        // first loop compares `dp[i-1][k] > maxj_prev + penalty` (NOT `> maxj_prev`).
+        // With `penalty = -500.0`, at (i=3, j=2): second loop sets `maxj = dp[0][1] = 1000.0`,
+        // then `maxj += -500.0 -> 500.0`. At (i=3, j=3): first loop scans k=0 (`dp[2][0] = 700.0`).
+        // Post-penalty C compares `700.0 > 500.0` (TRUE -> takes jump from k=0, score = 700-500=200 > 0);
+        // pre-penalty buggy code compared `700.0 > 1000.0` (FALSE -> misses k=0 jump!).
+        let mut s = vec![vec![0.0f64; 5]; 5];
+        s[0][0] = 100.0;
+        s[0][1] = 1000.0;
+        s[2][0] = 700.0;
+        s[3][3] = 50.0;
+        s[4][4] = 100.0;
+        let (ci, cj) = block_align(&s, -500.0);
+        // Fixed post-penalty maxj_state gives dp[3][3]=250 (> dp[3][1]-500=200),
+        // keeping (3,3) on the traceback path; buggy pre-penalty gives dp[3][3]=150 (< 200),
+        // bypassing (3,3) via (4,4) -> (3,1).
+        assert!(
+            ci.iter().zip(cj.iter()).any(|(&a, &b)| a == 3 && b == 3),
+            "expected post-penalty maxj_state to keep (3,3) on path, got ({ci:?}, {cj:?})"
+        );
     }
 }
