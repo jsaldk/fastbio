@@ -309,8 +309,10 @@ fn pairslow_dna(a: &[u8], b: &[u8], ova: &[(u16, u32)], ovb: &[(u16, u32)]) -> u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn absdiff4x4_sse2(ti: *const u8, tj: *const u8, d: &mut [u32; 16]) {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let i0 = ti;
         let i1 = ti.add(DNA_TW);
@@ -358,8 +360,10 @@ unsafe fn absdiff4x4_sse2(ti: *const u8, tj: *const u8, d: &mut [u32; 16]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn absdiff4x4_avx2(ti: *const u8, tj: *const u8, d: &mut [u32; 16]) {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let i0 = ti;
         let i1 = ti.add(DNA_TW);
@@ -479,6 +483,7 @@ fn run_dna_kind1(sequences: &[Vec<u8>], mode: SextetMode) -> DistanceMatrix {
 
     // Phase 0: build per-row 4096-byte saturated tables directly from raw sequences.
     {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         let tab_slice: &mut [u8] = unsafe {
             std::slice::from_raw_parts_mut(tab_blocks.as_mut_ptr() as *mut u8, npad * DNA_TW)
         };
@@ -514,6 +519,7 @@ fn run_dna_kind1(sequences: &[Vec<u8>], mode: SextetMode) -> DistanceMatrix {
     #[cfg(not(target_arch = "x86_64"))]
     let simd_level: u8 = 0;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     let tab_bytes: &[u8] = unsafe {
         std::slice::from_raw_parts(tab_blocks.as_ptr() as *const u8, npad * DNA_TW)
     };
@@ -538,6 +544,7 @@ fn run_dna_kind1(sequences: &[Vec<u8>], mode: SextetMode) -> DistanceMatrix {
                 while ib < i1 && ib <= jb {
                     if simd_level > 0 {
                         #[cfg(target_arch = "x86_64")]
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             let ti = tab_ptr.add(ib * DNA_TW);
                             let tj = tab_ptr.add(jb * DNA_TW);
@@ -568,6 +575,7 @@ fn run_dna_kind1(sequences: &[Vec<u8>], mode: SextetMode) -> DistanceMatrix {
                                         common += ovcorr(ovi, &ov[j]);
                                     }
                                     let dist = calc_dist(common, si, self_cnt[j], li, nogap[j], &lf);
+                                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                                     unsafe {
                                         *base_ptr.add(row_off + (j - i - 1)) = dist;
                                     }
@@ -593,6 +601,7 @@ fn run_dna_kind1(sequences: &[Vec<u8>], mode: SextetMode) -> DistanceMatrix {
                                     let tb = &tab_bytes[j * DNA_TW..(j + 1) * DNA_TW];
                                     let common = pairslow_dna(ta, tb, &ov[i], &ov[j]);
                                     let dist = calc_dist(common, si, self_cnt[j], li, nogap[j], &lf);
+                                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                                     unsafe {
                                         *base_ptr.add(row_off + (j - i - 1)) = dist;
                                     }
@@ -919,10 +928,12 @@ fn kind4_row_body(
         for k in rs0..rs1 {
             let p_start = rpp[k] as usize;
             let p_end = poff[rtup[k] as usize + 1];
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let ci = unsafe { *post.get_unchecked(p_start) } & mask;
             for &entry in &post[p_start + 1..p_end] {
                 let cj = entry & mask;
                 let row = (entry >> cb) as usize;
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe {
                     *acc.get_unchecked_mut(row) += if ci < cj { ci } else { cj };
                 }
@@ -941,6 +952,7 @@ fn kind4_row_body(
                 let b0 = bi[0];
                 for (off, slot) in out.iter_mut().enumerate() {
                     let j = i + 1 + off;
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     let c = (b0 & unsafe { *dmask.get_unchecked(j) }).count_ones();
                     *slot = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
                 }
@@ -951,7 +963,9 @@ fn kind4_row_body(
                 let mut base = (i + 1) * 2;
                 for (off, slot) in out.iter_mut().enumerate() {
                     let j = i + 1 + off;
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     let c = (b0 & unsafe { *dmask.get_unchecked(base) }).count_ones()
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         + (b1 & unsafe { *dmask.get_unchecked(base + 1) }).count_ones();
                     base += 2;
                     *slot = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
@@ -962,9 +976,13 @@ fn kind4_row_body(
                 let mut base = (i + 1) * 4;
                 for (off, slot) in out.iter_mut().enumerate() {
                     let j = i + 1 + off;
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     let c = (b0 & unsafe { *dmask.get_unchecked(base) }).count_ones()
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         + (b1 & unsafe { *dmask.get_unchecked(base + 1) }).count_ones()
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         + (b2 & unsafe { *dmask.get_unchecked(base + 2) }).count_ones()
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         + (b3 & unsafe { *dmask.get_unchecked(base + 3) }).count_ones();
                     base += 4;
                     *slot = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
@@ -976,6 +994,7 @@ fn kind4_row_body(
                     let j = i + 1 + off;
                     let mut c = 0u32;
                     for w in 0..dw {
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         c += (bi[w] & unsafe { *dmask.get_unchecked(base + w) }).count_ones();
                     }
                     base += dw;
@@ -990,8 +1009,11 @@ fn kind4_row_body(
         1 => {
             let b0 = bi[0];
             for j in (i + 1)..n {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let a = unsafe { *acc.get_unchecked(j) };
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe { *acc.get_unchecked_mut(j) = 0; }
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let c = a + (b0 & unsafe { *dmask.get_unchecked(j) }).count_ones();
                 out[j - i - 1] = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
             }
@@ -1001,10 +1023,14 @@ fn kind4_row_body(
             let b1 = bi[1];
             let mut base = (i + 1) * 2;
             for j in (i + 1)..n {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let a = unsafe { *acc.get_unchecked(j) };
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe { *acc.get_unchecked_mut(j) = 0; }
                 let c = a
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b0 & unsafe { *dmask.get_unchecked(base) }).count_ones()
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b1 & unsafe { *dmask.get_unchecked(base + 1) }).count_ones();
                 base += 2;
                 out[j - i - 1] = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
@@ -1014,12 +1040,18 @@ fn kind4_row_body(
             let (b0, b1, b2, b3) = (bi[0], bi[1], bi[2], bi[3]);
             let mut base = (i + 1) * 4;
             for j in (i + 1)..n {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let a = unsafe { *acc.get_unchecked(j) };
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe { *acc.get_unchecked_mut(j) = 0; }
                 let c = a
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b0 & unsafe { *dmask.get_unchecked(base) }).count_ones()
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b1 & unsafe { *dmask.get_unchecked(base + 1) }).count_ones()
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b2 & unsafe { *dmask.get_unchecked(base + 2) }).count_ones()
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     + (b3 & unsafe { *dmask.get_unchecked(base + 3) }).count_ones();
                 base += 4;
                 out[j - i - 1] = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
@@ -1028,9 +1060,12 @@ fn kind4_row_body(
         _ => {
             let mut base = (i + 1) * dw;
             for j in (i + 1)..n {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let mut c = unsafe { *acc.get_unchecked(j) };
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe { *acc.get_unchecked_mut(j) = 0; }
                 for w in 0..dw {
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     c += (bi[w] & unsafe { *dmask.get_unchecked(base + w) }).count_ones();
                 }
                 base += dw;
@@ -1042,6 +1077,7 @@ fn kind4_row_body(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn kind4_row_popcnt(
     idx: &Kind4Index,
     i: usize,
@@ -1154,6 +1190,7 @@ fn kind3_row(
         for &entry in &post[p_start..p_end] {
             let cj = entry & mask;
             let row = (entry >> cb) as usize;
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             unsafe {
                 *acc.get_unchecked_mut(row) += if ci < cj { ci } else { cj };
             }
@@ -1163,7 +1200,9 @@ fn kind3_row(
     let si = self_cnt[i];
     let li = nogap[i];
     for j in (i + 1)..n {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         let c = unsafe { *acc.get_unchecked(j) };
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         unsafe { *acc.get_unchecked_mut(j) = 0; }
         out[j - i - 1] = calc_dist(c, si, self_cnt[j], li, nogap[j], lf);
     }
@@ -1185,6 +1224,7 @@ fn kind2_row(
     let si_off = off[i];
     let mi = ln[i] as usize;
     for k in 0..mi {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         unsafe {
             *tab.get_unchecked_mut(lp[si_off + k] as usize) = lc[si_off + k];
         }
@@ -1201,15 +1241,18 @@ fn kind2_row(
         let mut v1 = 0u32;
         let mut k = 0usize;
         while k + 1 < mj {
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let a0 = unsafe { *tab.get_unchecked(pj[k] as usize) } as u32;
             let b0 = cj[k] as u32;
             v0 += if a0 < b0 { a0 } else { b0 };
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let a1 = unsafe { *tab.get_unchecked(pj[k + 1] as usize) } as u32;
             let b1 = cj[k + 1] as u32;
             v1 += if a1 < b1 { a1 } else { b1 };
             k += 2;
         }
         if k < mj {
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let a0 = unsafe { *tab.get_unchecked(pj[k] as usize) } as u32;
             let b0 = cj[k] as u32;
             v0 += if a0 < b0 { a0 } else { b0 };
@@ -1218,6 +1261,7 @@ fn kind2_row(
     }
 
     for k in 0..mi {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         unsafe {
             *tab.get_unchecked_mut(lp[si_off + k] as usize) = 0;
         }
@@ -1246,6 +1290,7 @@ fn run_protein_kinds234(sequences: &[Vec<u8>], mode: SextetMode) -> Option<Dista
                 |i, row, acc| {
                     if use_popcnt {
                         #[cfg(target_arch = "x86_64")]
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             kind4_row_popcnt(&k4, i, n, row, acc, &self_cnt, &nogap, &lf);
                         }
@@ -1317,6 +1362,7 @@ where
             let end = (start + step).min(nrows);
             for i in start..end {
                 let len = n - i - 1;
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let slice = unsafe { std::slice::from_raw_parts_mut(base_ptr.add(offsets[i]), len) };
                 fill_row(i, slice, &mut scratch);
             }

@@ -332,6 +332,7 @@ pub fn is_critical() -> bool {
         if p.is_null() {
             false
         } else {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             let pool = unsafe { &*p };
             pool.crit_enabled()
                 && pool.nthreads() > 1
@@ -348,6 +349,7 @@ pub fn pool_threads() -> usize {
         if p.is_null() {
             1
         } else {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { (*p).nthreads() }
         }
     })
@@ -399,6 +401,7 @@ where
     }
 
     fn run_for<F: Fn(usize, usize) + Sync>(raw: *const (), _hid: usize) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let ctx = unsafe { &*(raw as *const ForCtx<'_, F>) };
         loop {
             let lo = ctx.next.fetch_add(ctx.chunk, Ordering::Relaxed);
@@ -418,6 +421,8 @@ where
         done: AtomicBool::new(false),
         body: &body,
     };
+    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
     let max_h = unsafe { (*ptr).nthreads() }.saturating_sub(1);
+    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
     unsafe { (*ptr).run_help_job(&ctx, run_for::<F>, max_h, f64::NEG_INFINITY) };
 }

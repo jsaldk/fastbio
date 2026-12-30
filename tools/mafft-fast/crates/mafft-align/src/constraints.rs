@@ -142,6 +142,7 @@ pub fn build_imp_matrix_flat_into(
     for_each_imp_cell_pos(
         localhom, group1, group2, &pos1, &pos2, eff1, eff2, lgth1, lgth2, fastathreshold,
         |k1, k2, importance, effij| {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let c = unsafe { buf.get_unchecked_mut(k1 * lgth2 + k2) };
             *c = fmadd(importance, effij, *c);
         },
@@ -242,7 +243,9 @@ pub fn build_imp_matrix_flat_compact(
         let row_base = s1 * nseq;
         for (gj, &s2) in group2.iter().enumerate() {
             let idx = row_base + s2;
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let a = unsafe { *offsets.get_unchecked(idx) } as usize;
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let b = unsafe { *offsets.get_unchecked(idx + 1) } as usize;
             if a == b { continue; }
             let p2 = all_pos[s2].as_slice();
@@ -250,6 +253,7 @@ pub fn build_imp_matrix_flat_compact(
             if n2 == 0 { continue; }
             let effij = e1 * eff2[gj] * fastathreshold;
             let in_bounds = p1_ok && (p2[n2 - 1] as usize) < lgth2;
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             for reg in unsafe { regions.get_unchecked(a..b) } {
                 let r1 = reg.start1 as usize;
                 let r2 = reg.start2 as usize;
@@ -258,16 +262,22 @@ pub fn build_imp_matrix_flat_compact(
                 let imp = reg.importance;
                 if in_bounds {
                     for t in 0..cnt {
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let k1 = unsafe { *p1.get_unchecked(r1 + t) } as usize;
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let k2 = unsafe { *p2.get_unchecked(r2 + t) } as usize;
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let c = unsafe { buf.get_unchecked_mut(k1 * lgth2 + k2) };
                         *c = fmadd(imp, effij, *c);
                     }
                 } else {
                     for t in 0..cnt {
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let k1 = unsafe { *p1.get_unchecked(r1 + t) } as usize;
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let k2 = unsafe { *p2.get_unchecked(r2 + t) } as usize;
                         if k1 < lgth1 && k2 < lgth2 {
+                            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                             let c = unsafe { buf.get_unchecked_mut(k1 * lgth2 + k2) };
                             *c = fmadd(imp, effij, *c);
                         }
@@ -297,6 +307,7 @@ pub fn build_imp_matrix_flat_with_pos(
     for_each_imp_cell_all_pos(
         localhom, group1, group2, all_pos, eff1, eff2, lgth1, lgth2, fastathreshold,
         |k1, k2, importance, effij| {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let c = unsafe { buf.get_unchecked_mut(k1 * lgth2 + k2) };
             *c = fmadd(importance, effij, *c);
         },

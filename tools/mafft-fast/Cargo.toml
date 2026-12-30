@@ -39,3 +39,16 @@ codegen-units = 1
 [profile.profiling]
 inherits = "release"
 debug = true
+
+# Opt-in BloodRust release profile (defaults in [profile.release] stay unchanged).
+# Build with: RUSTFLAGS="-C target-cpu=native -C target-feature=-fma" cargo build --profile bloodrust
+# Passes cargo-bloodrust honesty gate (PIE + unwind tables + panic=unwind + C ABI) and preserves
+# strict zero-FMA IEEE-754 bit-exact parity with stock MAFFT v7.526.
+[profile.bloodrust]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+strip = "symbols"

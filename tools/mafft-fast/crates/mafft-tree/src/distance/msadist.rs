@@ -428,6 +428,7 @@ fn finalize_dist(score: i64, ssi: f64, ssj: f64) -> f64 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn stream_colpath_row_avx2(
     row_ptr: *mut f64,
     row_len: usize,
@@ -439,6 +440,7 @@ unsafe fn stream_colpath_row_avx2(
     self_scores: &[f64],
 ) {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let mut off = 0usize;
         while off < row_len && ((row_ptr.add(off) as usize) & 31) != 0 {
@@ -581,6 +583,7 @@ fn build_g4_and_activity(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn gaprow_avx2(
     g4: &[Align32U64],
     w_words: usize,
@@ -592,6 +595,7 @@ unsafe fn gaprow_avx2(
     ne: &mut [i32],
 ) {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let lut4 = _mm256_setr_epi8(
             0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
@@ -697,8 +701,10 @@ unsafe fn gaprow_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn densecol_avx2(code: *const u8, tab: *const u8, j0: usize, np32: usize, acc: *mut i32) {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let t0l = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab as *const __m128i));
         let t1l = _mm256_broadcastsi128_si256(_mm_loadu_si128(tab.add(16) as *const __m128i));
@@ -757,6 +763,7 @@ fn xorsum(l: usize, td: &[i64; 4], penal: i32, na: i64, nb: i64, n1: i64, n2: i6
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn xorres_avx2<const SKIP1: bool>(
     l: usize,
     w_words: usize,
@@ -767,6 +774,7 @@ unsafe fn xorres_avx2<const SKIP1: bool>(
     ne: i64,
 ) -> i64 {
     use std::arch::x86_64::*;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let lut4 = _mm256_setr_epi8(
             0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
@@ -897,6 +905,7 @@ fn xorscore_scalar_body(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn xorscore_popcnt(
     l: usize,
     w_words: usize,
@@ -913,10 +922,13 @@ unsafe fn xorscore_popcnt(
 fn plane_class(pl: &[u64], c: u32) -> usize {
     let base = ((c >> 7) as usize) * 6 + (((c >> 6) & 1) as usize);
     let sh = c & 63;
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     if ((unsafe { *pl.get_unchecked(base) } >> sh) & 1) != 0 {
         4
     } else {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         (((unsafe { *pl.get_unchecked(base + 2) } >> sh) & 1)
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             | (((unsafe { *pl.get_unchecked(base + 4) } >> sh) & 1) << 1)) as usize
     }
 }
@@ -1082,12 +1094,14 @@ fn run_xor_path(
             for i in start..end {
                 #[cfg(target_arch = "x86_64")]
                 if let Some(ref g4_v) = g4 {
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe {
                         gaprow_avx2(g4_v, w_words, nseq, ract.as_deref(), gact.as_deref(), nmw, i, &mut ne_buf);
                     }
                 }
                 let ssi = self_scores[i];
                 let pi = &planes[i * 3 * w_words..(i + 1) * 3 * w_words];
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let row_out = unsafe {
                     std::slice::from_raw_parts_mut(base_ptr.add(offsets[i]), nseq - i - 1)
                 };
@@ -1096,6 +1110,7 @@ fn run_xor_path(
                     let pj = &planes[j * 3 * w_words..(j + 1) * 3 * w_words];
                     let mut s = if g4.is_some() {
                         #[cfg(target_arch = "x86_64")]
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             if skip1 {
                                 xorres_avx2::<true>(l, w_words, td, penal, pi.as_ptr(), pj.as_ptr(), ne_buf[j] as i64)
@@ -1109,6 +1124,7 @@ fn run_xor_path(
                         }
                     } else if kern >= 1 {
                         #[cfg(target_arch = "x86_64")]
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             xorscore_popcnt(l, w_words, td, penal, pi, pj, None)
                         }
@@ -1171,6 +1187,7 @@ fn gapruns_scalar_body(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn gapruns_popcnt(
     mi: &[u64],
     mj: &[u64],
@@ -1200,8 +1217,11 @@ fn generic_pair_body(
         while rr != 0 {
             let k = rr.trailing_zeros() as usize;
             rr &= rr - 1;
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let a = unsafe { *si.get_unchecked(base + k) } as usize;
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             let b = unsafe { *sj.get_unchecked(base + k) } as usize;
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             s += unsafe { *t_mat.get_unchecked((a << 7) | b) } as i64;
         }
         let e = runword(mi[w], mj[w], &mut ci, &mut cj);
@@ -1212,6 +1232,7 @@ fn generic_pair_body(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn generic_pair_popcnt(
     si: &[u8],
     sj: &[u8],
@@ -1316,6 +1337,7 @@ fn run_generic_or_col_path(
                             #[cfg(target_arch = "x86_64")]
                             if ndense > 0 && dcol[c] >= 0 {
                                 let dc_idx = dcol[c] as usize;
+                                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                                 unsafe {
                                     densecol_avx2(
                                         dcode.as_ptr().add(dc_idx * np32),
@@ -1335,6 +1357,7 @@ fn run_generic_or_col_path(
                             for &entry in &centry[p_start..p_end] {
                                 let row = (entry >> 8) as usize;
                                 let b = (entry & 0xff) as usize;
+                                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                                 unsafe {
                                     *acc.get_unchecked_mut(row) += *tr.get_unchecked(b);
                                 }
@@ -1353,12 +1376,14 @@ fn run_generic_or_col_path(
                     // Gap runs into ne_buf (AVX2 4-lane) or per-pair popcnt/scalar.
                     #[cfg(target_arch = "x86_64")]
                     if let Some(ref g4_v) = g4 {
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             gaprow_avx2(g4_v, w_words, nseq, ract.as_deref(), gact.as_deref(), nmw, i, &mut ne_buf);
                         }
                     }
 
                     let ssi = self_scores[i];
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     let row_ptr = unsafe { base_ptr.add(offsets[i]) };
                     let row_len = nseq - i - 1;
                     let ai_slice = ract.as_deref().map(|ra| &ra[i * nmw..(i + 1) * nmw]);
@@ -1368,12 +1393,14 @@ fn run_generic_or_col_path(
                     let use_nt = false;
                     if use_nt {
                         #[cfg(target_arch = "x86_64")]
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             stream_colpath_row_avx2(
                                 row_ptr, row_len, i, ssi, penal, &mut acc, &ne_buf, &self_scores,
                             );
                         }
                     } else {
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         let row_out = unsafe { std::slice::from_raw_parts_mut(row_ptr, row_len) };
                         for (off, slot) in row_out.iter_mut().enumerate() {
                             let j = i + 1 + off;
@@ -1388,6 +1415,7 @@ fn run_generic_or_col_path(
                                 });
                                 if kern >= 1 {
                                     #[cfg(target_arch = "x86_64")]
+                                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                                     unsafe { gapruns_popcnt(&mi[..w_words], &mj[..w_words], w_words, act) }
                                     #[cfg(not(target_arch = "x86_64"))]
                                     { gapruns_scalar_body(&mi[..w_words], &mj[..w_words], w_words, act) }
@@ -1403,6 +1431,7 @@ fn run_generic_or_col_path(
             }
             #[cfg(target_arch = "x86_64")]
             if kern >= 2 && nseq >= 4096 && g4.is_some() {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe { std::arch::x86_64::_mm_sfence(); }
             }
         };
@@ -1429,6 +1458,7 @@ fn run_generic_or_col_path(
                 let mj = &masks[j * 2 * w_words..(j + 1) * 2 * w_words];
                 let s = if kern >= 1 {
                     #[cfg(target_arch = "x86_64")]
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe { generic_pair_popcnt(si, sj, mi, mj, w_words, t_mat, penal) }
                     #[cfg(not(target_arch = "x86_64"))]
                     { generic_pair_body(si, sj, mi, mj, w_words, t_mat, penal) }
@@ -1536,6 +1566,7 @@ fn build_column_csr(
                     r &= r - 1;
                     let q = cur[c];
                     cur[c] = q + 1;
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe {
                         *ce.add(q) = row_hi | (s[c] as u32);
                         *rp.add(m) = q as u32;

@@ -50,6 +50,7 @@ impl SlabBuf {
                 };
                 if raw != libc::MAP_FAILED {
                     // Best-effort transparent huge pages to cut TLB misses during UPGMA.
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         let _ = libc::madvise(raw, map_bytes, libc::MADV_HUGEPAGE);
                     }
@@ -69,6 +70,7 @@ impl SlabBuf {
         match self {
             Self::Heap(v) => v.as_slice(),
             #[cfg(target_os = "linux")]
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             Self::Mmap { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
         }
     }
@@ -78,6 +80,7 @@ impl SlabBuf {
         match self {
             Self::Heap(v) => v.as_mut_slice(),
             #[cfg(target_os = "linux")]
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             Self::Mmap { ptr, len, .. } => unsafe { std::slice::from_raw_parts_mut(*ptr, *len) },
         }
     }

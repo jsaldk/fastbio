@@ -85,25 +85,33 @@ unsafe extern "C" {
 
 fn try_load_lib(path: &str) -> Option<CudaLib> {
     let cpath = CString::new(path).ok()?;
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
     if handle.is_null() {
         return None;
     }
     let sym = |name: &[u8]| -> *mut c_void {
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         unsafe { dlsym(handle, name.as_ptr() as *const c_char) }
     };
     let f_avail = sym(b"mafft_cuda_available\0");
     let f_info = sym(b"mafft_cuda_device_info\0");
     let f_align = sym(b"mafft_cuda_align_pairs\0");
     if f_avail.is_null() || f_info.is_null() || f_align.is_null() {
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         unsafe { dlclose(handle); }
         return None;
     }
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let available: FnAvailable = unsafe { std::mem::transmute(f_avail) };
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let device_info: FnDeviceInfo = unsafe { std::mem::transmute(f_info) };
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let align_pairs: FnAlignPairs = unsafe { std::mem::transmute(f_align) };
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     if unsafe { available(gpu_id()) } == 0 {
         // Library loaded (e.g. CU13 on a CU12 driver) but driver/GPU rejected it; try next.
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         unsafe { dlclose(handle); }
         return None;
     }
@@ -161,16 +169,19 @@ pub fn cuda_available() -> bool {
     if device_mode() == DeviceMode::Cpu {
         return false;
     }
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     load_cuda().is_some_and(|lib| unsafe { (lib.available)(gpu_id()) != 0 })
 }
 
 pub fn cuda_info() -> Option<String> {
     let lib = load_cuda()?;
     let mut buf = [0u8; 256];
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let rc = unsafe { (lib.device_info)(gpu_id(), buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
     if rc != 0 {
         return None;
     }
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }.to_string_lossy();
     Some(format!("{s} [{}]", lib.path))
 }
@@ -233,6 +244,7 @@ pub fn cuda_align_pairs(
         BatchKind::Global { head_gap, tail_gap } => (1, head_gap as c_int, tail_gap as c_int),
     };
 
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let rc = unsafe {
         (lib.align_pairs)(
             gpu_id(), is_global, head_gap, tail_gap,

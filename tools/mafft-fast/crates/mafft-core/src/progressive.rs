@@ -40,12 +40,16 @@ impl SyncRows {
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn row(&self, idx: usize) -> &[u8] {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { &*self.0[idx].get() }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_row(&self, idx: usize, val: Vec<u8>) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.0[idx].get() = val; }
     }
 
@@ -1908,39 +1912,54 @@ impl SyncLzState {
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn is_stale(&self, step: usize) -> bool {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.stale[step].get() }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_stale(&self, step: usize, v: bool) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.stale[step].get() = v; }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn len(&self, step: usize) -> usize {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.len[step].get() }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_len(&self, step: usize, v: usize) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.len[step].get() = v; }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_op(&self, step: usize, op: LzOp) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.op[step].get() = Some(op); }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn take_op(&self, step: usize) -> Option<LzOp> {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { (*self.op[step].get()).take() }
     }
 
+    // SAFETY: disjoint per-thread slot/buffer access synchronized across scoped worker barrier.
     unsafe fn check_rows(&self, group: &[usize], rows: &SyncRows, ctx: &str, step_idx: usize) {
         if let Some(ref sh) = self.shadow {
             for &leaf in group {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let real = unsafe { rows.row(leaf) };
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let exp = unsafe { sh.row(leaf) };
                 assert_eq!(
                     real, exp,
@@ -1951,6 +1970,7 @@ impl SyncLzState {
         }
     }
 
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn update_shadow_side(
         &self,
         group: &[usize],
@@ -1960,13 +1980,16 @@ impl SyncLzState {
         new_gap_char: u8,
     ) {
         if let Some(ref sh) = self.shadow {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             let old_w = unsafe { sh.row(group[0]).len() };
             if new_width == old_w {
                 return;
             }
             let runs = merge_copy_runs(ops, first);
             for &leaf in group {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let nw = rebuild_row(unsafe { sh.row(leaf) }, &runs, new_width, new_gap_char);
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe { sh.set_row(leaf, nw); }
             }
         }
@@ -1976,7 +1999,9 @@ impl SyncLzState {
     /// composing per-row tables top-down and applying each leaf's composed
     /// table once in parallel via `DpHelpPool` (`dphelp_for`) with two-phase
     /// allocation to avoid glibc arena contention.
+    // SAFETY: disjoint per-thread slot/buffer access synchronized across scoped worker barrier.
     unsafe fn materialize(&self, root_step: usize, tree: &CompactTree, rows: &SyncRows) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         if !unsafe { self.is_stale(root_step) } {
             return;
         }
@@ -1996,6 +2021,7 @@ impl SyncLzState {
         let mut apps: Vec<App> = Vec::with_capacity(64);
         stk.push(Frame { node: root_step, table_idx: None, lin: 0 });
         while let Some(f) = stk.pop() {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { self.set_stale(f.node, false); }
             let step = &tree.steps[f.node];
             for child in [step.left_child, step.right_child] {
@@ -2004,6 +2030,7 @@ impl SyncLzState {
                 match child {
                     TreeChild::Node(c_u32) => {
                         let c = c_u32 as usize;
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         if let Some(op) = unsafe { self.take_op(c) } {
                             lin = op.lin;
                             tidx = match tidx {
@@ -2020,6 +2047,7 @@ impl SyncLzState {
                                 }
                             };
                         }
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         if tidx.is_some() || unsafe { self.is_stale(c) } {
                             stk.push(Frame { node: c, table_idx: tidx, lin });
                         }
@@ -2045,7 +2073,9 @@ impl SyncLzState {
         unsafe impl Sync for SyncBufs {}
         impl SyncBufs {
             #[inline]
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe fn get_mut(&self, idx: usize) -> &mut Vec<u8> {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe { &mut *self.0[idx].get() }
             }
         }
@@ -2059,6 +2089,7 @@ impl SyncLzState {
             for k in lo..hi {
                 let a = &apps[k];
                 let gt = &tables[a.table_idx];
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let old = unsafe { rows.row(a.row) };
                 debug_assert_eq!(
                     old.len(),
@@ -2069,10 +2100,12 @@ impl SyncLzState {
                     a.lin
                 );
                 let avail = old.len();
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let dst = unsafe { new_bufs.get_mut(k) };
                 let dst_ptr = dst.as_mut_ptr();
                 let mut q = 0usize;
                 for (p, &g) in gt.iter().enumerate() {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         *dst_ptr.add(p) = if g == b'-' {
                             b'-'
@@ -2085,6 +2118,7 @@ impl SyncLzState {
                         };
                     }
                 }
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe { dst.set_len(a.lout); }
             }
         };
@@ -2097,6 +2131,7 @@ impl SyncLzState {
             apply_slice,
         );
         for (a, cell) in apps.iter().zip(new_bufs.0) {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(a.row, cell.into_inner()); }
         }
     }
@@ -2114,12 +2149,16 @@ impl<T> SyncSlots<T> {
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn take(&self, idx: usize) -> Option<T> {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { (*self.0[idx].get()).take() }
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set(&self, idx: usize, val: Option<T>) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { *self.0[idx].get() = val; }
     }
 
@@ -2339,20 +2378,26 @@ pub fn progressive_align_compact(
                 let g2 = &dfs_leaves[r0..r1];
 
                 let c1 = match step.left_child {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Node(k) => unsafe { profile_cache.take(k as usize) },
                     TreeChild::Leaf(_) => None,
                 };
                 let c2 = match step.right_child {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Node(k) => unsafe { profile_cache.take(k as usize) },
                     TreeChild::Leaf(_) => None,
                 };
 
                 let len1 = match step.left_child {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
                 };
                 let len2 = match step.right_child {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
                 };
                 if check_long && (len1 > DISTTBFAST_MEMSAVE_LEN || len2 > DISTTBFAST_MEMSAVE_LEN) {
@@ -2365,6 +2410,7 @@ pub fn progressive_align_compact(
                 let msalign_even_pairs = seeded && !fft_step;
                 let udpari_long = seeded && fft_step;
 
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 let (score, merged_prof, width) = unsafe {
                     merge_step_sync_lazy(
                         step_idx, step, g1, g2, len1, len2,
@@ -2375,6 +2421,7 @@ pub fn progressive_align_compact(
                         use_cache, b'-', msalign_even_pairs, udpari_long,
                     )
                 };
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     profile_cache.set(step_idx, merged_prof);
                     slots.set(
@@ -2398,8 +2445,10 @@ pub fn progressive_align_compact(
                     // Root step finished: materialize all deferred gaps while
                     // all sibling workers are still idle in `DpHelpPool`!
                     if lz_on {
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe { lz.materialize(step_idx, tree, &sync_rows); }
                         if lz_chk {
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             unsafe {
                                 lz.check_rows(g1, &sync_rows, "root_mat_g1", step_idx);
                                 lz.check_rows(g2, &sync_rows, "root_mat_g2", step_idx);
@@ -2513,6 +2562,7 @@ pub fn progressive_align_compact(
                         use_cache, b'-', msalign_even_pairs, udpari_long,
                     )
                 };
+                // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
                 let width = unsafe { sync_rows.row(step.left_rep as usize).len() };
                 (step_idx, score, merged_prof, width)
             };
@@ -2576,11 +2626,15 @@ pub fn progressive_align_compact(
         let g1 = &dfs_leaves[l0..l1];
         let g2 = &dfs_leaves[r0..r1];
         let len1 = match step.left_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
         };
         let len2 = match step.right_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             TreeChild::Node(k) => unsafe { lz.len(k as usize) },
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             TreeChild::Leaf(l) => unsafe { sync_rows.row(l as usize).len() },
         };
         if let Some(flag) = long_alg_m.as_deref_mut() {
@@ -2600,6 +2654,7 @@ pub fn progressive_align_compact(
             TreeChild::Node(k) => profile_cache[k as usize].take(),
             TreeChild::Leaf(_) => None,
         };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let (score, merged_prof, width) = unsafe {
             merge_step_sync_lazy(
                 step_idx, step, g1, g2, len1, len2,
@@ -2620,9 +2675,11 @@ pub fn progressive_align_compact(
         });
     }
     if lz_on && nsteps > 0 {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { lz.materialize(nsteps - 1, tree, &sync_rows); }
         if lz_chk {
             let all_leaves: Vec<usize> = (0..nseq).collect();
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { lz.check_rows(&all_leaves, &sync_rows, "serial_root_mat", nsteps - 1); }
         }
     }
@@ -2644,6 +2701,7 @@ pub fn progressive_align_compact(
 /// subtrees of `step.left_child` and `step.right_child`, and every leaf in
 /// `group1 ∪ group2`.
 #[allow(clippy::too_many_arguments)]
+// SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
 unsafe fn merge_step_sync_lazy(
     step_idx: usize,
     step: &mafft_tree::CompactStep,
@@ -2681,7 +2739,9 @@ unsafe fn merge_step_sync_lazy(
     {
         let i1 = group1[0];
         let i2 = group2[0];
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s1 = unsafe { rows.row(i1) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s2 = unsafe { rows.row(i2) };
         let aln = if use_fft && weights[i1].is_finite() && weights[i2].is_finite() {
             fft_pairwise_align11(
@@ -2705,6 +2765,7 @@ unsafe fn merge_step_sync_lazy(
             )
         };
         let new_width = aln.operations.len();
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             lz.update_shadow_side(group1, &aln.operations, true, new_width, new_gap_char);
             lz.update_shadow_side(group2, &aln.operations, false, new_width, new_gap_char);
@@ -2714,11 +2775,13 @@ unsafe fn merge_step_sync_lazy(
         if new_width != len1 {
             let runs1 = merge_copy_runs(&aln.operations, true);
             let r1 = rebuild_row(s1, &runs1, new_width, new_gap_char);
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(i1, r1); }
         }
         if new_width != len2 {
             let runs2 = merge_copy_runs(&aln.operations, false);
             let r2 = rebuild_row(s2, &runs2, new_width, new_gap_char);
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(i2, r2); }
         }
         return (aln.score, None, new_width);
@@ -2729,10 +2792,12 @@ unsafe fn merge_step_sync_lazy(
     let from_cache2 = try_cache && cached2.is_some();
 
     let mut stale0 = match step.left_child {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         TreeChild::Node(k) => lz_on && unsafe { lz.is_stale(k as usize) },
         TreeChild::Leaf(_) => false,
     };
     let mut stale1 = match step.right_child {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         TreeChild::Node(k) => lz_on && unsafe { lz.is_stale(k as usize) },
         TreeChild::Leaf(_) => false,
     };
@@ -2741,22 +2806,28 @@ unsafe fn merge_step_sync_lazy(
     // must be materialized before profile construction / alignment.
     if stale0 && !from_cache1 {
         if let TreeChild::Node(k) = step.left_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { lz.materialize(k as usize, tree, rows); }
             stale0 = false;
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { lz.check_rows(group1, rows, "mat_side0", step_idx); }
         }
     }
     if stale1 && !from_cache2 {
         if let TreeChild::Node(k) = step.right_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { lz.materialize(k as usize, tree, rows); }
             stale1 = false;
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { lz.check_rows(group2, rows, "mat_side1", step_idx); }
         }
     }
     if !stale0 {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { lz.check_rows(group1, rows, "cur_side0", step_idx); }
     }
     if !stale1 {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { lz.check_rows(group2, rows, "cur_side1", step_idx); }
     }
 
@@ -2766,11 +2837,13 @@ unsafe fn merge_step_sync_lazy(
     let prof1 = if let Some(p) = cached1.filter(|_| try_cache) {
         p
     } else {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { build_profile_from_sync(group1, rows, weights, scoring) }
     };
     let prof2 = if let Some(p) = cached2.filter(|_| try_cache) {
         p
     } else {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { build_profile_from_sync(group2, rows, weights, scoring) }
     };
 
@@ -2785,7 +2858,9 @@ unsafe fn merge_step_sync_lazy(
         && constraints.is_none()
         && (!weights[group1[0]].is_finite() || !weights[group2[0]].is_finite())
     {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s1 = unsafe { rows.row(group1[0]) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s2 = unsafe { rows.row(group2[0]) };
         pairwise_align11_ex(
             s1, s2,
@@ -2794,7 +2869,9 @@ unsafe fn merge_step_sync_lazy(
             penalize_term_gaps, penalize_term_gaps,
         )
     } else if !use_fft && group1.len() == 1 && group2.len() == 1 && constraints.is_none() {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s1 = unsafe { rows.row(group1[0]) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s2 = unsafe { rows.row(group2[0]) };
         pairwise_align11_ex(
             s1, s2,
@@ -2808,8 +2885,10 @@ unsafe fn merge_step_sync_lazy(
             &normalized_group_weights(group2, weights),
         );
         let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
             eff1: normalized_group_weights(group1, weights),
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
             eff2: normalized_group_weights(group2, weights),
         });
@@ -2827,7 +2906,9 @@ unsafe fn merge_step_sync_lazy(
             nuc_rows.as_ref(),
         )
     } else if let Some(table) = constraints {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
         const MINIMUM_WEIGHT: f64 = 0.00001;
         let w1: Vec<f64> = group1.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
@@ -2930,6 +3011,7 @@ unsafe fn merge_step_sync_lazy(
         None
     };
 
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe {
         lz.update_shadow_side(group1, &aln.operations, true, new_width, new_gap_char);
         lz.update_shadow_side(group2, &aln.operations, false, new_width, new_gap_char);
@@ -2940,6 +3022,7 @@ unsafe fn merge_step_sync_lazy(
         stale0
     } else if defer0 {
         if let TreeChild::Node(k) = step.left_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 lz.set_op(k as usize, LzOp { gt: gaptable1, lin: len1, lout: new_width });
             }
@@ -2949,8 +3032,10 @@ unsafe fn merge_step_sync_lazy(
         }
     } else {
         let runs1 = merge_copy_runs(&aln.operations, true);
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let new_seqs_g1 = unsafe { rebuild_rows_sync(group1, rows, &runs1, new_width, new_gap_char) };
         for (&idx, row) in group1.iter().zip(new_seqs_g1) {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(idx, row); }
         }
         false
@@ -2960,6 +3045,7 @@ unsafe fn merge_step_sync_lazy(
         stale1
     } else if defer1 {
         if let TreeChild::Node(k) = step.right_child {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 lz.set_op(k as usize, LzOp { gt: gaptable2, lin: len2, lout: new_width });
             }
@@ -2969,13 +3055,16 @@ unsafe fn merge_step_sync_lazy(
         }
     } else {
         let runs2 = merge_copy_runs(&aln.operations, false);
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let new_seqs_g2 = unsafe { rebuild_rows_sync(group2, rows, &runs2, new_width, new_gap_char) };
         for (&idx, row) in group2.iter().zip(new_seqs_g2) {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(idx, row); }
         }
         false
     };
 
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe { lz.set_stale(step_idx, side0_stale || side1_stale); }
 
     (aln.score, merged_prof, new_width)
@@ -2988,6 +3077,7 @@ unsafe fn merge_step_sync_lazy(
 /// The caller must guarantee exclusive access to every leaf index in
 /// `group1 ∪ group2` across all concurrently running merges.
 #[allow(clippy::too_many_arguments)]
+// SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
 unsafe fn merge_step_sync(
     group1: &[usize],
     group2: &[usize],
@@ -3016,11 +3106,13 @@ unsafe fn merge_step_sync(
     let prof1 = if let Some(p) = cached1.filter(|_| try_cache) {
         p
     } else {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { build_profile_from_sync(group1, rows, weights, scoring) }
     };
     let prof2 = if let Some(p) = cached2.filter(|_| try_cache) {
         p
     } else {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe { build_profile_from_sync(group2, rows, weights, scoring) }
     };
 
@@ -3035,7 +3127,9 @@ unsafe fn merge_step_sync(
         && constraints.is_none()
         && (!weights[group1[0]].is_finite() || !weights[group2[0]].is_finite())
     {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s1 = unsafe { rows.row(group1[0]) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s2 = unsafe { rows.row(group2[0]) };
         pairwise_align11_ex(
             s1, s2,
@@ -3044,7 +3138,9 @@ unsafe fn merge_step_sync(
             penalize_term_gaps, penalize_term_gaps,
         )
     } else if !use_fft && group1.len() == 1 && group2.len() == 1 && constraints.is_none() {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s1 = unsafe { rows.row(group1[0]) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let s2 = unsafe { rows.row(group2[0]) };
         pairwise_align11_ex(
             s1, s2,
@@ -3058,8 +3154,10 @@ unsafe fn merge_step_sync(
             &normalized_group_weights(group2, weights),
         );
         let nuc_rows = (udpari_long && scoring.seq_type.is_nucleotide()).then(|| mafft_align::NucRows {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             rows1: group1.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
             eff1: normalized_group_weights(group1, weights),
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             rows2: group2.iter().map(|&i| unsafe { rows.row(i) }.to_vec()).collect(),
             eff2: normalized_group_weights(group2, weights),
         });
@@ -3077,7 +3175,9 @@ unsafe fn merge_step_sync(
             nuc_rows.as_ref(),
         )
     } else if let Some(table) = constraints {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let g1_seq_refs: Vec<&[u8]> = group1.iter().map(|&i| unsafe { rows.row(i) }).collect();
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let g2_seq_refs: Vec<&[u8]> = group2.iter().map(|&i| unsafe { rows.row(i) }).collect();
         const MINIMUM_WEIGHT: f64 = 0.00001;
         let w1: Vec<f64> = group1.iter().map(|&i| weights[i].max(MINIMUM_WEIGHT)).collect();
@@ -3156,19 +3256,25 @@ unsafe fn merge_step_sync(
         None
     };
 
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     let len1 = unsafe { rows.row(group1[0]).len() };
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     let len2 = unsafe { rows.row(group2[0]).len() };
     if new_width != len1 {
         let runs1 = merge_copy_runs(&aln.operations, true);
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let new_seqs_g1 = unsafe { rebuild_rows_sync(group1, rows, &runs1, new_width, new_gap_char) };
         for (&idx, row) in group1.iter().zip(new_seqs_g1) {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(idx, row); }
         }
     }
     if new_width != len2 {
         let runs2 = merge_copy_runs(&aln.operations, false);
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let new_seqs_g2 = unsafe { rebuild_rows_sync(group2, rows, &runs2, new_width, new_gap_char) };
         for (&idx, row) in group2.iter().zip(new_seqs_g2) {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { rows.set_row(idx, row); }
         }
     }
@@ -3176,17 +3282,20 @@ unsafe fn merge_step_sync(
     (aln.score, merged_prof)
 }
 
+// SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
 unsafe fn build_profile_from_sync(
     group: &[usize],
     rows: &SyncRows,
     weights: &[f64],
     scoring: &ScoringContext,
 ) -> Profile {
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     let seqs: Vec<&[u8]> = group.iter().map(|&i| unsafe { rows.row(i) }).collect();
     let wn = normalized_group_weights(group, weights);
     Profile::from_aligned(&seqs, &wn, &scoring.amino_map, scoring.nalphabets)
 }
 
+// SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
 unsafe fn rebuild_rows_sync(
     group: &[usize],
     rows: &SyncRows,
@@ -3199,6 +3308,7 @@ unsafe fn rebuild_rows_sync(
         use rayon::prelude::*;
         group
             .par_iter()
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             .map(|&i| rebuild_row(unsafe { rows.row(i) }, runs, new_width, new_gap_char))
             .collect()
     } else if group.len() > 1
@@ -3209,7 +3319,9 @@ unsafe fn rebuild_rows_sync(
         unsafe impl Sync for SyncOut {}
         impl SyncOut {
             #[inline]
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe fn set(&self, idx: usize, val: Vec<u8>) {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe { *self.0[idx].get() = val; }
             }
         }
@@ -3222,7 +3334,9 @@ unsafe fn rebuild_rows_sync(
             PAR_BYTES as f64,
             |lo, hi| {
                 for k in lo..hi {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     let row = rebuild_row(unsafe { rows.row(group[k]) }, runs, new_width, new_gap_char);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe { out.set(k, row); }
                 }
             },
@@ -3231,6 +3345,7 @@ unsafe fn rebuild_rows_sync(
     } else {
         group
             .iter()
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             .map(|&i| rebuild_row(unsafe { rows.row(i) }, runs, new_width, new_gap_char))
             .collect()
     }

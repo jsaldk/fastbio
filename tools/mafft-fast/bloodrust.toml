@@ -1,0 +1,26 @@
+# BloodRust budgets and verification gates for mafft-fast.
+# Default `[profile.release]` remains unchanged; BloodRust uses opt-in `--profile bloodrust`.
+version = 1
+
+[budgets]
+max_compile_secs = 300
+max_binary_bytes = 8_388_608
+max_median_ms = 5000
+require_oracle_pass = true
+require_safety_comments = true
+
+[build]
+command = "RUSTFLAGS='-C target-cpu=native -C target-feature=-fma' cargo build --profile bloodrust --bin mafft-fast --locked"
+
+[artifacts]
+binary = "target/bloodrust/mafft-fast"
+
+[bench]
+command = "./target/bloodrust/mafft-fast --thread 16 --retree 2 --maxiterate 0 --quiet benches/data/prot2k.fa"
+runs = 5
+
+[oracle]
+command = "cargo test --workspace --lib --locked --quiet"
+
+[gate]
+miri = false

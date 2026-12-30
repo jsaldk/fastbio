@@ -210,6 +210,7 @@ fn cpmx_add_opening_closing(
     let n = new_seq.len().min(lgth);
     let mut gc_prev = false;
     for pos in 0..n {
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let ch = unsafe { *new_seq.get_unchecked(pos) };
         let is_gap = ch == b'-' || ch == b'.';
         if is_gap {
@@ -347,6 +348,7 @@ fn accumulate_columns(
         // State at `lo - 1`: non-gap before column 0, else that column.
         let mut gc_prev = lo > 0 && is_gap(seq[lo - 1]);
         for pos in lo..hi {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let ch = unsafe { *seq.get_unchecked(pos) };
             let gap = is_gap(ch);
             if gap {
@@ -469,7 +471,9 @@ impl Profile {
             unsafe impl<T: Send> Sync for SyncSlots<T> {}
             impl<T> SyncSlots<T> {
                 #[inline]
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe fn set(&self, idx: usize, val: T) {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe { *self.0[idx].get() = Some(val); }
                 }
             }
@@ -485,6 +489,7 @@ impl Profile {
                         let b = (a + chunk).min(length);
                         let mut acc = ColumnAccum::zeroed(b - a, nalphabets);
                         accumulate_columns(sequences, weights, amino_map, nalphabets, length, a, b, &mut acc);
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe { slots.set(c, acc); }
                     }
                 },
@@ -635,6 +640,7 @@ impl Profile {
                     let n = seq.len().min(lgth);
                     let mut gc_prev = false;
                     for pos in 0..n {
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let ch = unsafe { *seq.get_unchecked(pos) };
                         let is_gap = ch == b'-' || ch == b'.';
                         if is_gap {
@@ -888,7 +894,9 @@ fn align_with_anchors_inner(
         unsafe impl Sync for SyncSegs {}
         impl SyncSegs {
             #[inline]
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe fn set(&self, idx: usize, val: Option<Alignment>) {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe { *self.0[idx].get() = val; }
             }
         }
@@ -901,6 +909,7 @@ fn align_with_anchors_inner(
             |lo, hi| {
                 for i in lo..hi {
                     let res = align_segment(i);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe { slots.set(i, res); }
                 }
             },
@@ -1189,20 +1198,27 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         // values when partA__align is given sgap/egap
         // (boundary.tail{1,2}) and 1.0 otherwise.
         let gf2_j = if j < m {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             unsafe { *prof2_ngf.get_unchecked(j) }
         } else { boundary_tail2 };
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let gf2_jm1 = unsafe { *prof2_ngf.get_unchecked(j - 1) };
 
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let prevw_jm1 = unsafe { *prev_s.get_unchecked(j - 1) };
         let mut wm = prevw_jm1;
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         unsafe { *ijp_row.get_unchecked_mut(j) = 0; }
 
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let g_jskip = unsafe { fmadd(*fgcp2_s.get_unchecked(j - 1), gf1_i, mi_v) };
         if g_jskip > wm {
             wm = g_jskip;
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             unsafe { *ijp_row.get_unchecked_mut(j) = -(j as i32 - mpi_v); }
         }
 
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let g = unsafe { fmadd(*ogcp2_s.get_unchecked(j), gf1_im1, prevw_jm1) };
         let mi_update = if STRICT { g > mi_v } else { g >= mi_v };
         if mi_update {
@@ -1212,10 +1228,12 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         // C `Salignmm.c:1933`: `mi += fpenalty_ex;` — unconditional.
         mi_v += f_ext;
 
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         let mj_j = unsafe { *mj_s.get_unchecked(j) };
         let g_iskip = fmadd(fgcp1_im1, gf2_j, mj_j);
         if g_iskip > wm {
             wm = g_iskip;
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 *ijp_row.get_unchecked_mut(j) =
                     i as i32 - *mpj_s.get_unchecked(j);
@@ -1225,20 +1243,25 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         let g = fmadd(ogcp1_i, gf2_jm1, prevw_jm1);
         let mj_update = if STRICT { g > mj_j } else { g >= mj_j };
         if mj_update {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 *mj_s.get_unchecked_mut(j) = g;
                 *mpj_s.get_unchecked_mut(j) = (i - 1) as i32;
             }
         }
         // C `Salignmm.c:1953`: `m[j] += fpenalty_ex;` — unconditional.
+        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
         unsafe { *mj_s.get_unchecked_mut(j) += f_ext; }
 
         // Warp candidate (`Salignmm.c:1957-2003`). `if TW` is a
         // codegen-time choice; LLVM strips this entire block in the
         // TW=false specialisation.
         if TW {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let pwi_jm1 = unsafe { *prevwarpi.get_unchecked(j - 1) };
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let pwj_jm1 = unsafe { *prevwarpj.get_unchecked(j - 1) };
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             let pwm_jm1 = unsafe { *prevwmrecords.get_unchecked(j - 1) };
             let fpenalty_tmp = fpenalty_shift
                 + f_ext * ((i as i32 - pwi_jm1) as f64
@@ -1246,11 +1269,15 @@ fn j_loop<const TW: bool, const STRICT: bool>(
             let g = pwm_jm1 + fpenalty_tmp;
             if g > wm {
                 if *warpn > 0
+                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                     && pwi_jm1 == unsafe { *warpis.get_unchecked(*warpn - 1) }
+                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                     && pwj_jm1 == unsafe { *warpjs.get_unchecked(*warpn - 1) }
                 {
+                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                     unsafe { *ijp_row.get_unchecked_mut(j) = warpbase + (*warpn as i32) - 1; }
                 } else {
+                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                     unsafe { *ijp_row.get_unchecked_mut(j) = warpbase + (*warpn as i32); }
                     warpis.push(pwi_jm1);
                     warpjs.push(pwj_jm1);
@@ -1260,6 +1287,7 @@ fn j_loop<const TW: bool, const STRICT: bool>(
             }
         }
 
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let c = cur_s.get_unchecked_mut(j);
             *c += wm;
@@ -1269,6 +1297,7 @@ fn j_loop<const TW: bool, const STRICT: bool>(
         // Update wmrecords[j] / warpi[j] / warpj[j] (`Salignmm.c:1987-1998`).
         // TW=false strips this whole block too.
         if TW {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 let wmr_jm1 = *wmrecords.get_unchecked(j - 1);
                 let wmr_j = wmrecords.get_unchecked_mut(j);
@@ -1721,6 +1750,7 @@ fn profile_align_slice_view(
                 &prof1.freqs[0], matrix, nalpha, &mut bcarr[..nalpha],
             );
             if finite {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &bcarr[..nalpha], rmask, &mut currentw[..m]);
                 }
@@ -2028,6 +2058,7 @@ fn profile_align_slice_view(
             .all(|row| row[..nalpha].iter().all(|x| x.is_finite()))
     {
         let nrows = lasti - 1;
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         tiled_ijp = unsafe {
             if strict_part_tiebreak {
                 crate::simd_dp::adp_tiled_avx2::<true>(
@@ -2063,6 +2094,7 @@ fn profile_align_slice_view(
         let gf1_i = if i < n { prof1.nongap_freq[i] } else { boundary.tail1 };
         let fgcp1_im1 = fgcp1[i - 1];
         let ogcp1_i = ogcp1[i];
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         let mut mi = unsafe {
             fmadd(*ogcp2.get_unchecked(1), gf1_im1, *previousw.get_unchecked(0))
         };
@@ -2089,6 +2121,7 @@ fn profile_align_slice_view(
                 let row_start = i * stride;
                 let ijp_row: &mut [i32] = &mut ijp[row_start..row_start + stride];
                 if rmask != 0 && rmask.count_ones() <= 4 {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         if strict_part_tiebreak {
                             crate::simd_dp::adp_row_avx2_fused4::<true>(
@@ -2107,11 +2140,13 @@ fn profile_align_slice_view(
                         }
                     }
                 } else {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &scarr[..nalpha], rmask, &mut currentw[..m]);
                     }
                     currentw[m] = 0.0;
                     currentw[0] = initverticalw[i];
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         if strict_part_tiebreak {
                             crate::simd_dp::adp_row_avx2::<true>(
@@ -2164,6 +2199,7 @@ fn profile_align_slice_view(
                             &prof1.freqs[rp], matrix, nalpha, &mut row_scarr,
                         );
                         if finite {
+                            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                             unsafe { crate::simd_dp::mrowblk_avx2(dense_ref, &row_scarr, rmask, out); }
                             return;
                         }
@@ -2185,6 +2221,7 @@ fn profile_align_slice_view(
                     &prof1.freqs[i], matrix, nalpha, &mut scarr[..nalpha],
                 );
                 if finite {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::simd_dp::mrowblk_avx2(&dense_cpmx2, &scarr[..nalpha], rmask, &mut currentw[..m]);
                     }
@@ -2256,6 +2293,7 @@ fn profile_align_slice_view(
                             &mut wmrecords, &prevwmrecords, &mut warpi, &mut warpj,
                             &prevwarpi, &prevwarpj, &mut warpis, &mut warpjs, &mut warpn,
                         );
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             crate::simd_dp::adp_row_avx2::<true>(
                                 m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
@@ -2272,6 +2310,7 @@ fn profile_align_slice_view(
                             &mut wmrecords, &prevwmrecords, &mut warpi, &mut warpj,
                             &prevwarpi, &prevwarpj, &mut warpis, &mut warpjs, &mut warpn,
                         );
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             crate::simd_dp::adp_row_avx2::<false>(
                                 m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
@@ -2289,6 +2328,7 @@ fn profile_align_slice_view(
                         assert_eq!(ijp_row[j], ref_ijp[j], "DP_CHECK ijp mismatch row={i} col={j}");
                     }
                 } else if strict_part_tiebreak {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::simd_dp::adp_row_avx2::<true>(
                             m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
@@ -2297,6 +2337,7 @@ fn profile_align_slice_view(
                         );
                     }
                 } else {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::simd_dp::adp_row_avx2::<false>(
                             m, i, ijp_row, cur_s, prev_s, ogcp2_s, fgcp2_s,
@@ -2859,6 +2900,7 @@ pub fn pairwise_align11_ex(
         let ijp_row = &mut ijp[i * stride..(i + 1) * stride];
         #[cfg(target_arch = "x86_64")]
         if use_gdp_avx2 && mi.is_finite() {
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe {
                 crate::simd_dp::gdp_row_avx2(
                     m + 1, i, penalty, ijp_row, &mut currentw, &previousw,

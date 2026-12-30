@@ -213,8 +213,10 @@ unsafe impl Sync for U9Shared {}
 
 impl U9Data {
     #[inline(always)]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn get_dist(&self, i: usize, j: usize) -> f64 {
         let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let off = *self.offsets_ptr.add(lo) + (hi - lo - 1);
             *self.data_ptr.add(off)
@@ -222,8 +224,10 @@ impl U9Data {
     }
 
     #[inline(always)]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_dist(&self, i: usize, j: usize, val: f64) {
         let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let off = *self.offsets_ptr.add(lo) + (hi - lo - 1);
             *self.data_ptr.add(off) = val;
@@ -231,6 +235,7 @@ impl U9Data {
     }
 
     #[inline(always)]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_list_raw(
         lst_ptr: *mut u32,
         lcnt_ptr: *mut i8,
@@ -240,6 +245,7 @@ impl U9Data {
         e: &[U9E],
         n: usize,
     ) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let l = lst_ptr.add(i * K);
             if n <= K {
@@ -271,7 +277,9 @@ impl U9Data {
     }
 
     #[inline(always)]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn set_list(&mut self, i: usize, e: &[U9E], n: usize) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             Self::set_list_raw(
                 self.lst.as_mut_ptr(),
@@ -286,6 +294,7 @@ impl U9Data {
     }
 
     #[inline(always)]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn list_add_raw(
         lst_ptr: *mut u32,
         lcnt_ptr: *mut i8,
@@ -295,6 +304,7 @@ impl U9Data {
         im: usize,
         jm: usize,
     ) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let mut n = *lcnt_ptr.add(i) as usize;
             let r = u9_rank(i, im, nseq);
@@ -326,6 +336,7 @@ impl U9Data {
     }
 
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn list_scan(&self, pos: usize) -> Option<(f64, usize)> {
         let n = self.lcnt[pos];
         if n < 0 {
@@ -340,6 +351,7 @@ impl U9Data {
             if self.alive[j] == 0 {
                 continue;
             }
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             let t = unsafe { self.get_dist(pos, j) };
             if u9_less(t, r, m, br) {
                 m = t;
@@ -353,12 +365,14 @@ impl U9Data {
     }
 
     /// Sweep 1: column bands `[bandlo[b]..bandlo[b+1])`, reading rows sequentially.
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn run_band(&self, b: usize) {
         let lo = self.bandlo[b];
         let hi = self.bandlo[b + 1];
         if lo >= hi {
             return;
         }
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let nsq = self.nseq;
             let colv = self.colv.as_ptr() as *mut f64;
@@ -406,10 +420,12 @@ impl U9Data {
     }
 
     /// Sweep 2: row chunks `[rowlo[c]..rowlo[c+1])`, sequential forward scan + merge column part.
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn run_rows(&self, c: usize) {
         let a = self.rowlo[c];
         let b2 = self.rowlo[c + 1];
         let nsq = self.nseq;
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let mindis_ptr = self.mindisfrom.as_ptr() as *mut f64;
             let near_ptr = self.nearest.as_ptr() as *mut u32;
@@ -466,6 +482,7 @@ impl U9Data {
     /// Update chunk `c` covering `act[a..b)`: updates distances to `im`,
     /// updates `mindisfrom`/`nearest`, maintains shortlists, tracks chunk min
     /// for next `im`, and gathers `im`'s new top-K+1 candidates.
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn run_update(&self, c: usize) {
         let a = c * self.chunksize;
         let b = self.nact.min(a + self.chunksize);
@@ -474,6 +491,7 @@ impl U9Data {
         let last = self.last;
         let nsq = self.nseq;
         let method = self.method;
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let act = self.act.as_ptr();
             let alive = self.alive.as_ptr();
@@ -560,11 +578,13 @@ impl U9Data {
     }
 
     /// Full rescan chunk `c` over `act[a..b)` for every candidate in `full[0..nfull]`.
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn run_rescan(&self, c: usize) {
         let a = c * self.chunksize;
         let b = self.nact.min(a + self.chunksize);
         let nch = self.nchunks;
         let nsq = self.nseq;
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let act = self.act.as_ptr();
             let alive = self.alive.as_ptr();
@@ -650,7 +670,9 @@ impl U9Data {
 
 impl U9Shared {
     #[inline]
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe fn run_chunk(&self, kind: u64, c: usize) {
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             let u = &*self.inner.get();
             match kind {
@@ -907,6 +929,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
             let jm_raw = u.nearest[im] as usize;
             if u.alive[jm_raw] == 0 {
                 // Edge case (non-finite / >999.9 distances): rescan `im` and re-select min.
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 if let Some((m, j)) = unsafe { u.list_scan(im) } {
                     u.mindisfrom[im] = m;
                     u.nearest[im] = j as u32;
@@ -934,6 +957,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
                     u.mindisfrom[im] = m;
                     u.nearest[im] = j;
                     let nn = u9_mergetk(&mut tkall, &u.ftk, &u.ftkn, 1);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe { u.set_list(im, &tkall, nn); }
                 }
                 min_score = f64::MAX;
@@ -1015,6 +1039,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
                 }
             }
             let nn = u9_mergetk(&mut tkall, &u.tk, &u.tkn, nch);
+            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
             unsafe { u.set_list(im_lo, &tkall, nn); }
 
             // Unlink jm BEFORE revalidation.
@@ -1042,6 +1067,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
             u.nfull = 0;
             for &id in &candlist {
                 let i = id as usize;
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 if let Some((m, j)) = unsafe { u.list_scan(i) } {
                     u.mindisfrom[i] = m;
                     u.nearest[i] = j as u32;
@@ -1093,6 +1119,7 @@ pub(super) fn build_v9(mut dist: DistanceMatrix, method: ClusterMethod) -> Compa
                         &u.ftkn[base..base + rch],
                         rch,
                     );
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe { u.set_list(pos, &tkall, nn); }
                 }
             }

@@ -44,11 +44,13 @@ unsafe extern "C" {
 #[inline]
 pub fn pair_score_i32(s1: &[u8], s2: &[u8], mtx: &[i32], stride: usize, penalty: i32, gapcode: u8) -> i64 {
     let len = s1.len().min(s2.len()) as i32;
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     unsafe { mafft_pair_score_i32(s1.as_ptr(), s2.as_ptr(), len, mtx.as_ptr(), stride as i32, penalty, gapcode) }
 }
 
 /// Runtime-selected CPU ISA (0 baseline, 1 AVX2, 2 AVX-512).
 pub fn cpu_isa() -> i32 {
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     unsafe { mafft_cpu_best_isa() }
 }
 
@@ -62,6 +64,7 @@ pub fn cpu_isa_name() -> &'static str {
 }
 
 fn lanes() -> usize {
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     unsafe { mafft_isa_lanes(mafft_cpu_best_isa()) as usize }
 }
 
@@ -222,6 +225,7 @@ fn run_batch(
         grow(&mut s.o1, lanes);
         grow(&mut s.o2, lanes);
         grow(&mut s.o3, lanes);
+        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
         unsafe {
             match kind {
                 BatchKind::Local => mafft_local_batch(

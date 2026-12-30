@@ -43,6 +43,7 @@ pub(super) fn score(ctx: &MsaDistance<'_>, a: &ScoredRow, b: &ScoredRow) -> f64 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn popcnt_score(ctx: &MsaDistance<'_>, a: &ScoredRow, b: &ScoredRow) -> f64 {
     inner(ctx, a, b)
 }

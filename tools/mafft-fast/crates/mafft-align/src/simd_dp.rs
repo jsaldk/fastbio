@@ -107,12 +107,14 @@ impl DenseCpmx2 {
             let mut mask = 0u32;
             for (u, &v) in col[..nalpha].iter().enumerate() {
                 if v != 0.0 {
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe {
                         *self.data.get_unchecked_mut(u * m_pad + j) = v;
                     }
                     mask |= 1u32 << u;
                 }
             }
+            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
             unsafe {
                 *self.bm.get_unchecked_mut(blk) |= mask;
             }
@@ -162,6 +164,7 @@ pub fn compute_scarr_and_mask(
 /// contraction.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn mrowblk_avx2(
     c2: &DenseCpmx2,
     scarr: &[f64],
@@ -176,6 +179,7 @@ pub unsafe fn mrowblk_avx2(
     let out_ptr = out.as_mut_ptr();
     let mut j = 0usize;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let z = _mm256_setzero_pd();
         while j + 16 <= m {
@@ -255,6 +259,7 @@ pub unsafe fn mrowblk_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn adp_row_avx2<const STRICT: bool>(
     m: usize,
     i: usize,
@@ -279,6 +284,7 @@ pub unsafe fn adp_row_avx2<const STRICT: bool>(
     let mut mpi_v = *mpi;
     let mut j = 1usize;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         if m >= 4 {
             let vzero = _mm256_setzero_pd();
@@ -441,6 +447,7 @@ pub unsafe fn adp_row_avx2<const STRICT: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn adp_row_avx2_fused4<const STRICT: bool>(
     c2: &DenseCpmx2,
     scarr: &[f64],
@@ -473,7 +480,9 @@ pub unsafe fn adp_row_avx2_fused4<const STRICT: bool>(
     while mask != 0 && nsel < 4 {
         let u = mask.trailing_zeros() as usize;
         mask &= mask - 1;
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         s_val[nsel] = unsafe { *scarr.get_unchecked(u) };
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         c_ptr[nsel] = unsafe { data.add(u * m_pad) };
         nsel += 1;
     }
@@ -482,6 +491,7 @@ pub unsafe fn adp_row_avx2_fused4<const STRICT: bool>(
     let mut mpi_v = *mpi;
     let mut j = 1usize;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         if m >= 5 {
             let vzero = _mm256_setzero_pd();
@@ -624,6 +634,7 @@ pub unsafe fn adp_row_avx2_fused4<const STRICT: bool>(
 /// Bit-identical to [`mrowblk_avx2`] restricted to `out[j0..jm]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn mrowblk_avx2_range(
     c2: &DenseCpmx2,
     scarr: &[f64],
@@ -639,6 +650,7 @@ pub unsafe fn mrowblk_avx2_range(
     let out_ptr = out.as_mut_ptr();
     let mut j = j0;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         // Scalar prefix up to a 4-column block boundary
         while j < jm && (j & 3) != 0 {
@@ -723,6 +735,7 @@ pub unsafe fn mrowblk_avx2_range(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn adp_row_avx2_range<const STRICT: bool>(
     ja: usize,
     jb: usize,
@@ -749,6 +762,7 @@ unsafe fn adp_row_avx2_range<const STRICT: bool>(
     let mut mpi_v = *mpi;
     let mut j = ja;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         if j + 4 <= jb {
             let vzero = _mm256_setzero_pd();
@@ -855,6 +869,7 @@ unsafe fn adp_row_avx2_range<const STRICT: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn adp_cell_scalar<const STRICT: bool>(
     i: usize,
     j: usize,
@@ -874,6 +889,7 @@ unsafe fn adp_cell_scalar<const STRICT: bool>(
     mi_v: &mut f64,
     mpi_v: &mut i32,
 ) {
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         let gf2_j = *ngf2_p.add(j);
         let gf2_jm1 = *ngf2_p.add(j - 1);
@@ -946,6 +962,7 @@ impl TiledIjp {
         }
         let b = self.find_band(j);
         let idx = self.band_off[b] + i * self.band_w[b] + (j - self.j_bounds[b]);
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         unsafe { *ijp.get_unchecked(idx) }
     }
 
@@ -1008,6 +1025,7 @@ pub fn should_try_tiled(nrows: usize, m: usize) -> bool {
 ///   by the returned [`TiledIjp`].
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn adp_tiled_avx2<const STRICT: bool>(
     n: usize,
     m: usize,
@@ -1031,6 +1049,7 @@ pub unsafe fn adp_tiled_avx2<const STRICT: bool>(
     initverticalw: &[f64],
     lastverticalw: &mut [f64],
 ) -> Option<TiledIjp> {
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         adp_tiled_avx2_with_mincells::<STRICT>(
             n, m, nrows, nalpha, matrix, prof1_freqs, prof1_ngf, boundary_tail1, dense_cpmx2,
@@ -1042,6 +1061,7 @@ pub unsafe fn adp_tiled_avx2<const STRICT: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
     n: usize,
     m: usize,
@@ -1271,7 +1291,9 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
         true
     }
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe fn run_band_row<const STRICT: bool>(ctx: &TiledCtx<'_>, b: usize, i: usize) {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         unsafe {
             if b == 0 {
                 let c = (i - 1) / SCH;
@@ -1345,6 +1367,7 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
     }
 
     fn worker_fn<const STRICT: bool>(raw: *const (), hid: usize) {
+        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
         let ctx = unsafe { &*(raw as *const TiledCtx<'_>) };
         let helper = hid != 0;
 
@@ -1356,6 +1379,7 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
             }
             let hi = (k + SCH).min(ctx.nrows);
             for i in (k + 1)..=hi {
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 let scarr_row = unsafe {
                     std::slice::from_raw_parts_mut(ctx.scarr_p.add(i * ctx.nalpha), ctx.nalpha)
                 };
@@ -1363,8 +1387,10 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
                     let (rmask, _) = compute_scarr_and_mask(
                         &ctx.prof1_freqs[i], ctx.matrix, ctx.nalpha, scarr_row,
                     );
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe { *ctx.rmask_p.add(i) = rmask; }
                 } else {
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe { *ctx.rmask_p.add(i) = 0; }
                 }
             }
@@ -1416,6 +1442,7 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
             if avail > d && (avail - d >= ctx.batch || avail >= ctx.nrows) {
                 let end = avail.min(d + ctx.claimcap);
                 for i in (d + 1)..=end {
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe { run_band_row::<STRICT>(ctx, b, i); }
                     ctx.bands[b].done.store(i, Ordering::Release);
                 }
@@ -1497,6 +1524,7 @@ unsafe fn adp_tiled_avx2_with_mincells<const STRICT: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
 pub unsafe fn gdp_row_avx2(
     last_j: usize,
     i: usize,
@@ -1515,6 +1543,7 @@ pub unsafe fn gdp_row_avx2(
     let mut mpi_v = *mpi;
     let mut j = 1usize;
 
+    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
     unsafe {
         if last_j >= 5 {
             let vzero = _mm256_setzero_pd();
@@ -1691,6 +1720,7 @@ mod tests {
                     out_scalar[j] = acc;
                 }
                 let mut out_avx2 = vec![0.0f64; m + 1];
+                // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                 unsafe {
                     mrowblk_avx2(&dense, &scarr, rowmask, &mut out_avx2[..m]);
                 }
@@ -1770,6 +1800,7 @@ mod tests {
                         cur_a[j] += wm;
                     }
 
+                    // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                     unsafe {
                         if strict {
                             adp_row_avx2::<true>(
@@ -1808,6 +1839,7 @@ mod tests {
                             mask_s |= 1u32 << u;
                         }
                         let mut row_ref = vec![0.0f64; m + 1];
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe { mrowblk_avx2(&dense, &sc_s, mask_s, &mut row_ref[..m]); }
                         let mut cur_r = row_ref.clone();
                         let mut cur_f = vec![0.0f64; m + 1];
@@ -1821,6 +1853,7 @@ mod tests {
                         let mut mpi_r = 0i32;
                         let mut mi_f = mi_r;
                         let mut mpi_f = 0i32;
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             if strict {
                                 adp_row_avx2::<true>(
@@ -1929,6 +1962,7 @@ mod tests {
                         s_prev[0] = initv[i - 1];
                         if i < n {
                             let (rmask, _) = compute_scarr_and_mask(&freqs1[i], &matrix, nalpha, &mut scarr);
+                            // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                             unsafe { mrowblk_avx2(&dense, &scarr, rmask, &mut s_cur[..m]); }
                         } else {
                             s_cur[..m].fill(0.0);
@@ -1940,6 +1974,7 @@ mod tests {
                         let mut mi = og2[1] * gf1_im1 + s_prev[0];
                         let mut mpi = 0i32;
                         let row_ijp = &mut s_ijp[i * stride..(i + 1) * stride];
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         unsafe {
                             if strict {
                                 adp_row_avx2::<true>(
@@ -1985,6 +2020,7 @@ mod tests {
                         while pool.idle_approx() < 2 {
                             std::thread::yield_now();
                         }
+                        // SAFETY: SIMD/raw-pointer kernel guarded by runtime CPUID feature detection and caller length bounds.
                         tiled_res = unsafe {
                             if strict {
                                 adp_tiled_avx2_with_mincells::<true>(

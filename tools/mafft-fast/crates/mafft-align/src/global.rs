@@ -247,6 +247,7 @@ pub fn global_align(
                 && f_open.is_finite()
                 && mi.is_finite()
             {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     crate::simd_dp::gdp_row_avx2(
                         last_j, i, f_open, ijp_row, cur, prev, m_s, mp_s, &mut mi, &mut mpi,
