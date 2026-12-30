@@ -370,6 +370,65 @@ fn test_paired_fifo_merge_and_split_magic_gzip_fifo() {
     assert_eq!(lib.read_slice(0).len(), 32);
     assert_eq!(lib.read_slice(1).len(), 32);
 
+    // 3. Sequential >64 KiB compressed FIFO producer: writes >128 KiB gzipped R1 to completion
+    //    and closes R1 BEFORE opening R2 (would deadlock if consumer opened R1 then R2 synchronously).
+    let seq_f1 = base.join("seq_r1.fq.gz.fifo");
+    let seq_f2 = base.join("seq_r2.fq.gz.fifo");
+    let seq_out = base.join("seq_merged.fa");
+    assert!(Command::new("mkfifo").arg(&seq_f1).status().unwrap().success());
+    assert!(Command::new("mkfifo").arg(&seq_f2).status().unwrap().success());
+    let mut big_fq1 = Vec::with_capacity(140_000);
+    let mut big_fq2 = Vec::with_capacity(140_000);
+    for idx in 0..1800usize {
+        use std::fmt::Write as _;
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        let _ = writeln!(s1, "@sr{idx}/1\nACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII");
+        let _ = writeln!(s2, "@sr{idx}/2\nTGCATGCATGCATGCATGCATGCATGCATGCA\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII");
+        big_fq1.extend_from_slice(s1.as_bytes());
+        big_fq2.extend_from_slice(s2.as_bytes());
+    }
+    let make_multi_stored_gzip = |data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 256);
+        for chunk in data.chunks(32_000) {
+            out.extend_from_slice(&make_stored_gzip(chunk));
+        }
+        out
+    };
+    let gz1 = make_multi_stored_gzip(&big_fq1);
+    let gz2 = make_multi_stored_gzip(&big_fq2);
+    assert!(gz1.len() > 128 * 1024 && gz2.len() > 128 * 1024);
+
+    let sf1_w = seq_f1.clone();
+    let sf2_w = seq_f2.clone();
+    let prod3 = std::thread::spawn(move || {
+        {
+            let mut w1 = std::fs::OpenOptions::new().write(true).open(&sf1_w).unwrap();
+            w1.write_all(&gz1).unwrap();
+            w1.flush().unwrap();
+        }
+        {
+            let mut w2 = std::fs::OpenOptions::new().write(true).open(&sf2_w).unwrap();
+            w2.write_all(&gz2).unwrap();
+            w2.flush().unwrap();
+        }
+    });
+    let (tx3, rx3) = mpsc::channel();
+    let sp1 = seq_f1.to_string_lossy().into_owned();
+    let sp2 = seq_f2.to_string_lossy().into_owned();
+    let sout = seq_out.to_string_lossy().into_owned();
+    let cons3 = std::thread::spawn(move || {
+        let res = seqio::run_fq2fa(true, false, false, &[sp1, sp2], &sout);
+        let _ = tx3.send(res);
+    });
+    rx3.recv_timeout(Duration::from_secs(5))
+        .expect("sequential >64 KiB compressed FIFO fq2fa --merge deadlocked")
+        .unwrap();
+    prod3.join().unwrap();
+    cons3.join().unwrap();
+    let seq_text = std::fs::read_to_string(&seq_out).unwrap();
+    assert_eq!(seq_text.lines().filter(|l| l.starts_with('>')).count(), 3600);
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

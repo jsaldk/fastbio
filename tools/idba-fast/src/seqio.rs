@@ -505,18 +505,17 @@ pub fn run_fq2fa(
         if inputs.len() != 2 {
             return Err("fq2fa --merge requires exactly 2 input FASTQ files".to_string());
         }
-        // Open BOTH input streams before probing/reading either, so a paired single-producer
-        // writing to two named FIFOs (open R1, open R2, then write) never deadlocks.
+        // Open and probe BOTH input streams independently on concurrent threads so neither
+        // paired single-producer FIFOs (open R1, open R2, write both) nor sequential >64 KiB
+        // compressed FIFO producers (write+close R1 >pipe cap, then open R2) can deadlock.
         let p1 = Path::new(&inputs[0]);
         let p2 = Path::new(&inputs[1]);
-        let f1 = File::open(p1).map_err(|e| format!("failed to open {}: {}", inputs[0], e))?;
-        let f2 = File::open(p2).map_err(|e| format!("failed to open {}: {}", inputs[1], e))?;
         let (in1, in2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| probe_opened_file(p1, f1));
-            let r2 = probe_opened_file(p2, f2);
+            let h1 = s.spawn(|| open_input_single(p1));
+            let r2 = open_input_single(p2);
             let r1 = h1
                 .join()
-                .map_err(|_| "worker panicked while probing R1".to_string())?;
+                .map_err(|_| "worker panicked while opening/probing R1".to_string())?;
             Ok::<_, String>((r1?, r2?))
         })?;
         match (in1, in2) {
