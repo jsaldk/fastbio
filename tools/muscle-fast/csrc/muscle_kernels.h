@@ -69,7 +69,7 @@ uint64_t mf_pair_batch_work_floats(const mf_pair_task_t *tasks, uint32_t count);
 
 /* One consistency iteration for pair (X,Y): writes updated probabilities in
  * the same order as the pair's existing entries (upstream ConsPair +
- * UpdateFromPost). acc scratch: seq_len[X] * seq_len[Y] floats. */
+ * UpdateFromPost). acc scratch: min(16, seq_len[X]) * seq_len[Y] floats. */
 void mf_cons_pair(const mf_sparse_store_t *s, uint32_t X, uint32_t Y,
                   float inv_n, float *out, float *acc);
 
@@ -90,6 +90,15 @@ void mf_build_post_slice(const mf_sparse_store_t *s,
                          const uint32_t *smi1, const uint32_t *p2c1, const uint64_t *p2c1_off,
                          uint32_t n2, const uint32_t *smi2, const uint32_t *p2c2, const uint64_t *p2c2_off,
                          uint32_t c1, uint32_t c2, float *post);
+/* Row-partitioned exact BuildPost for output rows [c1_lo, c1_hi) into post_strip
+ * (length (c1_hi - c1_lo) * c2 floats). Preserves exact (a=0..n1, b=0..n2) f32 order.
+ * Uses CSC transposes for S1 > S2 when s->trow_off != NULL. */
+void mf_build_post_rows(const mf_sparse_store_t *s,
+                        uint32_t c1_lo, uint32_t c1_hi,
+                        uint32_t n1, const uint32_t *smi1, const uint32_t *p2c1, const uint64_t *p2c1_off,
+                        const uint32_t *pos_lo1, const uint32_t *pos_hi1,
+                        uint32_t n2, const uint32_t *smi2, const uint32_t *p2c2, const uint64_t *p2c2_off,
+                        uint32_t c2, float *post_strip);
 uint32_t mf_ea_dp_traceback(const float *post, uint32_t c1, uint32_t c2,
                             float *dprows, uint8_t *tb, uint8_t *path, float *score);
 

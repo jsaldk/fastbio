@@ -341,117 +341,97 @@ static uint32_t MF_SUFFIX(pair_post_scalar)(const mf_hmm_t *h, const uint8_t *X,
 /* ------------------------------------------------------------------ */
 /* Consistency (one pair).                                            */
 /* ------------------------------------------------------------------ */
-static inline const mf_entry_t *mf_row(const mf_sparse_store_t *s, uint64_t p, uint32_t r, uint32_t *n) {
-    const uint32_t *off = s->offsets + s->row_off[p];
-    uint32_t a = off[r], b = off[r + 1];
-    *n = b - a;
-    return s->entries + s->ent_off[p] + a;
-}
-static inline const mf_entry_t *mf_trow(const mf_sparse_store_t *s, uint64_t p, uint32_t c, uint32_t *n) {
-    const uint32_t *off = s->toffsets + s->trow_off[p];
-    uint32_t a = off[c], b = off[c + 1];
-    *n = b - a;
-    return s->tentries + s->ent_off[p] + a;
+static inline void MF_SUFFIX(cons_tile_step)(
+    const uint32_t *oa, const mf_entry_t *ea,
+    const uint32_t *ob, const mf_entry_t *eb,
+    const uint32_t *act_x, const uint32_t *ylo, const uint32_t *yhi,
+    uint32_t nact, uint32_t LY, float *post) {
+    for (uint32_t r = 0; r < nact; ++r) {
+        const uint32_t x = act_x[r];
+        const uint32_t a0 = oa[x], a1 = oa[x + 1];
+        if (a0 == a1) continue;
+        float *prow = post + (uint64_t)r * LY;
+        const uint32_t lo = ylo[r], hi = yhi[r];
+        for (uint32_t a = a0; a < a1; ++a) {
+            const float p1 = ea[a].p;
+            const uint32_t z = ea[a].col;
+            const uint32_t b0 = ob[z], b1 = ob[z + 1];
+            if (b0 == b1 || eb[b1 - 1].col < lo || eb[b0].col > hi) continue;
+            for (uint32_t b = b0; b < b1; ++b)
+                prow[eb[b].col] = MF_FMAF(p1, eb[b].p, prow[eb[b].col]);
+        }
+    }
 }
 
-/* Z-outer L2-cache-friendly consistency using precomputed CSR + CSC transposes.
- * Accumulates into dense post[LX * LY] (fits in L2 for typical L <= 500) in
- * exact ascending (Z, PosZ) order, then extracts only existing CSR nonzeros. */
+/* Bx=16 row-tiled L1D-resident consistency using CSR + CSC transposes.
+ * Accumulates each 16-row strip in exact ascending (Z, z) order with
+ * [ylo, yhi] coarse bounding-box skipping, then extracts XY nonzeros. */
 void MF_SUFFIX(cons_pair)(const mf_sparse_store_t *s, uint32_t X, uint32_t Y, float inv_n,
                           float *out, float *post) {
     const uint32_t N = s->nseq;
     const uint64_t pxy = mf_pair_index(N, X, Y);
     const uint32_t LX = s->seq_len[X];
     const uint32_t LY = s->seq_len[Y];
-    memset(post, 0, sizeof(float) * (uint64_t)LX * LY);
-    {
-        const uint32_t *off = s->offsets + s->row_off[pxy];
-        const mf_entry_t *ent = s->entries + s->ent_off[pxy];
-        for (uint32_t x = 0; x < LX; ++x) {
-            float *prow = post + (uint64_t)x * LY;
-            for (uint32_t k = off[x]; k < off[x + 1]; ++k)
-                prow[ent[k].col] = ent[k].p * 2.0f;
-        }
-    }
-    for (uint32_t Z = 0; Z < X; ++Z) {
-        const uint32_t lenZ = s->seq_len[Z];
-        /* ZX (CSR: row=z, col=x) and ZY (CSR: row=z, col=y) */
-        uint64_t pzx = mf_pair_index(N, Z, X);
-        uint64_t pzy = mf_pair_index(N, Z, Y);
-        const uint32_t *ozx = s->offsets + s->row_off[pzx];
-        const mf_entry_t *ezx = s->entries + s->ent_off[pzx];
-        const uint32_t *ozy = s->offsets + s->row_off[pzy];
-        const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
-        uint32_t a0 = ozx[0], b0 = ozy[0];
-        for (uint32_t z = 0; z < lenZ; ++z) {
-            uint32_t a1 = ozx[z + 1], b1 = ozy[z + 1];
-            if (a0 != a1 && b0 != b1) {
-                for (uint32_t a = a0; a < a1; ++a) {
-                    float pxz = ezx[a].p;
-                    float *prow = post + (uint64_t)ezx[a].col * LY;
-                    for (uint32_t b = b0; b < b1; ++b)
-                        prow[ezy[b].col] = MF_FMAF(pxz, ezy[b].p, prow[ezy[b].col]);
-                }
+    const uint32_t *off_xy = s->offsets + s->row_off[pxy];
+    const mf_entry_t *ent_xy = s->entries + s->ent_off[pxy];
+
+    for (uint32_t x0 = 0; x0 < LX; x0 += 16u) {
+        const uint32_t x1 = (x0 + 16u < LX) ? (x0 + 16u) : LX;
+        uint32_t act_x[16], ylo[16], yhi[16];
+        uint32_t nact = 0;
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t k0 = off_xy[x], k1 = off_xy[x + 1];
+            if (k0 < k1) {
+                act_x[nact] = x;
+                ylo[nact] = ent_xy[k0].col;
+                yhi[nact] = ent_xy[k1 - 1].col;
+                ++nact;
             }
-            a0 = a1;
-            b0 = b1;
         }
-    }
-    for (uint32_t Z = X + 1; Z < Y; ++Z) {
-        /* XZ (CSR: row=x, col=z) and ZY (CSR: row=z, col=y) */
-        uint64_t pxz = mf_pair_index(N, X, Z);
-        uint64_t pzy = mf_pair_index(N, Z, Y);
-        const uint32_t *oxz = s->offsets + s->row_off[pxz];
-        const mf_entry_t *exz = s->entries + s->ent_off[pxz];
-        const uint32_t *ozy = s->offsets + s->row_off[pzy];
-        const mf_entry_t *ezy = s->entries + s->ent_off[pzy];
-        uint32_t a0 = oxz[0];
-        for (uint32_t x = 0; x < LX; ++x) {
-            uint32_t a1 = oxz[x + 1];
-            if (a0 != a1) {
-                float *prow = post + (uint64_t)x * LY;
-                for (uint32_t a = a0; a < a1; ++a) {
-                    float p1 = exz[a].p;
-                    uint32_t z = exz[a].col;
-                    uint32_t b0 = ozy[z], b1 = ozy[z + 1];
-                    for (uint32_t b = b0; b < b1; ++b)
-                        prow[ezy[b].col] = MF_FMAF(p1, ezy[b].p, prow[ezy[b].col]);
-                }
-            }
-            a0 = a1;
+        if (nact == 0) continue;
+
+        memset(post, 0, sizeof(float) * (uint64_t)nact * LY);
+        for (uint32_t r = 0; r < nact; ++r) {
+            const uint32_t x = act_x[r];
+            float *prow = post + (uint64_t)r * LY;
+            for (uint32_t k = off_xy[x]; k < off_xy[x + 1]; ++k)
+                prow[ent_xy[k].col] = ent_xy[k].p * 2.0f;
         }
-    }
-    for (uint32_t Z = Y + 1; Z < N; ++Z) {
-        /* XZ (CSR: row=x, col=z) and YZ^T (CSC: row=z, col=y) */
-        uint64_t pxz = mf_pair_index(N, X, Z);
-        uint64_t pyz = mf_pair_index(N, Y, Z);
-        const uint32_t *oxz = s->offsets + s->row_off[pxz];
-        const mf_entry_t *exz = s->entries + s->ent_off[pxz];
-        const uint32_t *tyz = s->toffsets + s->trow_off[pyz];
-        const mf_entry_t *eyz = s->tentries + s->ent_off[pyz];
-        uint32_t a0 = oxz[0];
-        for (uint32_t x = 0; x < LX; ++x) {
-            uint32_t a1 = oxz[x + 1];
-            if (a0 != a1) {
-                float *prow = post + (uint64_t)x * LY;
-                for (uint32_t a = a0; a < a1; ++a) {
-                    float p1 = exz[a].p;
-                    uint32_t z = exz[a].col;
-                    uint32_t b0 = tyz[z], b1 = tyz[z + 1];
-                    for (uint32_t b = b0; b < b1; ++b)
-                        prow[eyz[b].col] = MF_FMAF(p1, eyz[b].p, prow[eyz[b].col]);
-                }
-            }
-            a0 = a1;
+
+        for (uint32_t Z = 0; Z < X; ++Z) {
+            /* ZX^T (CSC: row=x, col=z strictly ascending) and ZY (CSR: row=z, col=y) */
+            const uint64_t pzx = mf_pair_index(N, Z, X);
+            const uint64_t pzy = mf_pair_index(N, Z, Y);
+            MF_SUFFIX(cons_tile_step)(
+                s->toffsets + s->trow_off[pzx], s->tentries + s->ent_off[pzx],
+                s->offsets + s->row_off[pzy], s->entries + s->ent_off[pzy],
+                act_x, ylo, yhi, nact, LY, post);
         }
-    }
-    const uint32_t *off = s->offsets + s->row_off[pxy];
-    const mf_entry_t *ent = s->entries + s->ent_off[pxy];
-    uint64_t outpos = 0;
-    for (uint32_t x = 0; x < LX; ++x) {
-        const float *prow = post + (uint64_t)x * LY;
-        for (uint32_t k = off[x]; k < off[x + 1]; ++k)
-            out[outpos++] = prow[ent[k].col] * inv_n;
+        for (uint32_t Z = X + 1; Z < Y; ++Z) {
+            /* XZ (CSR: row=x, col=z) and ZY (CSR: row=z, col=y) */
+            const uint64_t pxz = mf_pair_index(N, X, Z);
+            const uint64_t pzy = mf_pair_index(N, Z, Y);
+            MF_SUFFIX(cons_tile_step)(
+                s->offsets + s->row_off[pxz], s->entries + s->ent_off[pxz],
+                s->offsets + s->row_off[pzy], s->entries + s->ent_off[pzy],
+                act_x, ylo, yhi, nact, LY, post);
+        }
+        for (uint32_t Z = Y + 1; Z < N; ++Z) {
+            /* XZ (CSR: row=x, col=z) and YZ^T (CSC: row=z, col=y) */
+            const uint64_t pxz = mf_pair_index(N, X, Z);
+            const uint64_t pyz = mf_pair_index(N, Y, Z);
+            MF_SUFFIX(cons_tile_step)(
+                s->offsets + s->row_off[pxz], s->entries + s->ent_off[pxz],
+                s->toffsets + s->trow_off[pyz], s->tentries + s->ent_off[pyz],
+                act_x, ylo, yhi, nact, LY, post);
+        }
+
+        for (uint32_t r = 0; r < nact; ++r) {
+            const uint32_t x = act_x[r];
+            const float *prow = post + (uint64_t)r * LY;
+            for (uint32_t k = off_xy[x]; k < off_xy[x + 1]; ++k)
+                out[k] = prow[ent_xy[k].col] * inv_n;
+        }
     }
 }
 
@@ -490,6 +470,60 @@ void MF_SUFFIX(build_post_slice)(const mf_sparse_store_t *s,
                     const uint32_t col2 = pc2[i];
                     for (uint32_t k = off[i]; k < off[i + 1]; ++k)
                         post[(uint64_t)pc1[ent[k].col] * C2 + col2] += ent[k].p;
+                }
+            }
+        }
+    }
+}
+
+void MF_SUFFIX(build_post_rows)(const mf_sparse_store_t *s,
+                                uint32_t c1_lo, uint32_t c1_hi,
+                                uint32_t n1, const uint32_t *smi1, const uint32_t *p2c1, const uint64_t *p2c1_off,
+                                const uint32_t *pos_lo1, const uint32_t *pos_hi1,
+                                uint32_t n2, const uint32_t *smi2, const uint32_t *p2c2, const uint64_t *p2c2_off,
+                                uint32_t C2, float *post_strip) {
+    const uint32_t N = s->nseq;
+    const uint32_t nrows = c1_hi - c1_lo;
+    memset(post_strip, 0, sizeof(float) * (uint64_t)nrows * C2);
+    const int have_csc = (s->trow_off != NULL && s->toffsets != NULL && s->tentries != NULL);
+    for (uint32_t a = 0; a < n1; ++a) {
+        const uint32_t i0 = pos_lo1[a], i1 = pos_hi1[a];
+        if (i0 >= i1) continue;
+        const uint32_t S1 = smi1[a];
+        const uint32_t *pc1 = p2c1 + p2c1_off[a];
+        for (uint32_t b = 0; b < n2; ++b) {
+            const uint32_t S2 = smi2[b];
+            const uint32_t *pc2 = p2c2 + p2c2_off[b];
+            if (S1 < S2) {
+                uint64_t p = mf_pair_index(N, S1, S2);
+                const uint32_t *off = s->offsets + s->row_off[p];
+                const mf_entry_t *ent = s->entries + s->ent_off[p];
+                for (uint32_t i = i0; i < i1; ++i) {
+                    float *prow = post_strip + (uint64_t)(pc1[i] - c1_lo) * C2;
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k)
+                        prow[pc2[ent[k].col]] += ent[k].p;
+                }
+            } else if (have_csc) {
+                uint64_t p = mf_pair_index(N, S2, S1);
+                const uint32_t *off = s->toffsets + s->trow_off[p];
+                const mf_entry_t *ent = s->tentries + s->ent_off[p];
+                for (uint32_t i = i0; i < i1; ++i) {
+                    float *prow = post_strip + (uint64_t)(pc1[i] - c1_lo) * C2;
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k)
+                        prow[pc2[ent[k].col]] += ent[k].p;
+                }
+            } else {
+                uint64_t p = mf_pair_index(N, S2, S1);
+                const uint32_t LX = s->seq_len[S2];
+                const uint32_t *off = s->offsets + s->row_off[p];
+                const mf_entry_t *ent = s->entries + s->ent_off[p];
+                for (uint32_t i = 0; i < LX; ++i) {
+                    const uint32_t col2 = pc2[i];
+                    for (uint32_t k = off[i]; k < off[i + 1]; ++k) {
+                        uint32_t col1 = pc1[ent[k].col];
+                        if (col1 >= c1_lo && col1 < c1_hi)
+                            post_strip[(uint64_t)(col1 - c1_lo) * C2 + col2] += ent[k].p;
+                    }
                 }
             }
         }

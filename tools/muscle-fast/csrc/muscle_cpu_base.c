@@ -11,6 +11,10 @@ uint32_t mf_avx2_pair_post(const mf_hmm_t *, const uint8_t *, uint32_t, const ui
 void mf_avx2_pair_post_batch(const mf_hmm_t *, mf_pair_task_t *, uint32_t, float *, uint64_t);
 uint64_t mf_avx2_batch_work_floats(const mf_pair_task_t *, uint32_t);
 void mf_avx2_cons_pair(const mf_sparse_store_t *, uint32_t, uint32_t, float, float *, float *);
+void mf_avx2_build_post_rows(const mf_sparse_store_t *, uint32_t, uint32_t, uint32_t, const uint32_t *,
+                             const uint32_t *, const uint64_t *, const uint32_t *, const uint32_t *,
+                             uint32_t, const uint32_t *, const uint32_t *, const uint64_t *, uint32_t, float *);
+uint32_t mf_avx2_ea_dp_traceback_simd(const float *, uint32_t, uint32_t, float *, uint8_t *, uint8_t *, float *);
 uint32_t mf_avx2_align_profiles(const mf_sparse_store_t *, uint32_t, const uint32_t *, const uint32_t *, const uint64_t *,
                                 uint32_t, const uint32_t *, const uint32_t *, const uint64_t *,
                                 uint32_t, uint32_t, float *, float *, uint8_t *, uint8_t *, float *);
@@ -19,6 +23,10 @@ uint32_t mf_avx512_pair_post(const mf_hmm_t *, const uint8_t *, uint32_t, const 
 void mf_avx512_pair_post_batch(const mf_hmm_t *, mf_pair_task_t *, uint32_t, float *, uint64_t);
 uint64_t mf_avx512_batch_work_floats(const mf_pair_task_t *, uint32_t);
 void mf_avx512_cons_pair(const mf_sparse_store_t *, uint32_t, uint32_t, float, float *, float *);
+void mf_avx512_build_post_rows(const mf_sparse_store_t *, uint32_t, uint32_t, uint32_t, const uint32_t *,
+                               const uint32_t *, const uint64_t *, const uint32_t *, const uint32_t *,
+                               uint32_t, const uint32_t *, const uint32_t *, const uint64_t *, uint32_t, float *);
+uint32_t mf_avx512_ea_dp_traceback_simd(const float *, uint32_t, uint32_t, float *, uint8_t *, uint8_t *, float *);
 uint32_t mf_avx512_align_profiles(const mf_sparse_store_t *, uint32_t, const uint32_t *, const uint32_t *, const uint64_t *,
                                   uint32_t, const uint32_t *, const uint32_t *, const uint64_t *,
                                   uint32_t, uint32_t, float *, float *, uint8_t *, uint8_t *, float *);
@@ -122,7 +130,24 @@ void mf_build_post_slice(const mf_sparse_store_t *s,
     mf_base_build_post_slice(s, a_lo, a_hi, smi1, p2c1, p2c1_off, n2, smi2, p2c2, p2c2_off, c1, c2, post);
 }
 
+void mf_build_post_rows(const mf_sparse_store_t *s,
+                        uint32_t c1_lo, uint32_t c1_hi,
+                        uint32_t n1, const uint32_t *smi1, const uint32_t *p2c1, const uint64_t *p2c1_off,
+                        const uint32_t *pos_lo1, const uint32_t *pos_hi1,
+                        uint32_t n2, const uint32_t *smi2, const uint32_t *p2c2, const uint64_t *p2c2_off,
+                        uint32_t c2, float *post_strip) {
+    switch (mf_cpu_isa()) {
+    case 3: mf_avx512_build_post_rows(s, c1_lo, c1_hi, n1, smi1, p2c1, p2c1_off, pos_lo1, pos_hi1, n2, smi2, p2c2, p2c2_off, c2, post_strip); return;
+    case 2: mf_avx2_build_post_rows(s, c1_lo, c1_hi, n1, smi1, p2c1, p2c1_off, pos_lo1, pos_hi1, n2, smi2, p2c2, p2c2_off, c2, post_strip); return;
+    default: mf_base_build_post_rows(s, c1_lo, c1_hi, n1, smi1, p2c1, p2c1_off, pos_lo1, pos_hi1, n2, smi2, p2c2, p2c2_off, c2, post_strip);
+    }
+}
+
 uint32_t mf_ea_dp_traceback(const float *post, uint32_t c1, uint32_t c2,
                             float *dprows, uint8_t *tb, uint8_t *path, float *score) {
-    return mf_base_ea_dp_traceback(post, c1, c2, dprows, tb, path, score);
+    switch (mf_cpu_isa()) {
+    case 3: return mf_avx512_ea_dp_traceback_simd(post, c1, c2, dprows, tb, path, score);
+    case 2: return mf_avx2_ea_dp_traceback_simd(post, c1, c2, dprows, tb, path, score);
+    default: return mf_base_ea_dp_traceback(post, c1, c2, dprows, tb, path, score);
+    }
 }

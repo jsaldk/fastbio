@@ -10,14 +10,13 @@ use std::time::Instant;
 use crate::cuda_loader::CudaBackend;
 use crate::fasta::{derep, SeqRecord};
 use crate::ffi::{
-    mf_align_profiles, mf_build_post_slice, mf_cons_pair, mf_ea_dp_traceback,
-    mf_pair_batch_work_floats, mf_pair_post_batch, mf_pair_work_floats, MfEntry, MfPairTask,
-    MfSparseStore,
+    mf_build_post_rows, mf_cons_pair, mf_ea_dp_traceback, mf_pair_batch_work_floats,
+    mf_pair_post_batch, mf_pair_work_floats, MfEntry, MfPairTask, MfSparseStore,
 };
 use crate::hmm::MfHmm;
-use crate::pool::{effective_threads, parallel_for_chunks};
+use crate::pool::{effective_threads, parallel_for_chunks, parallel_for_chunks_with_init};
 use crate::tree::TreePerm;
-use crate::upgma::build_upgma5_biased;
+use crate::upgma::{build_upgma5_biased, tri_sub};
 
 #[derive(Clone, Debug)]
 pub struct AlignConfig {
@@ -96,8 +95,7 @@ impl SparseMatrices {
         let tent_ptr = tentries.as_mut_ptr() as usize;
         let map_ptr = csr_to_csc.as_mut_ptr() as usize;
 
-        parallel_for_chunks(npairs, 32, threads, |lo, hi| {
-            let mut counts: Vec<u32> = Vec::new();
+        parallel_for_chunks_with_init(npairs, 32, threads, Vec::<u32>::new, |counts, lo, hi| {
             for pidx in lo..hi {
                 let (xi, yi) = pairs[pidx];
                 let lx = self.seq_len[xi as usize] as usize;
@@ -167,6 +165,7 @@ impl SparseMatrices {
     }
 
     pub fn as_ffi(&self) -> MfSparseStore {
+        let have_csc = !self.trow_off.is_empty() && !self.toffsets.is_empty();
         MfSparseStore {
             nseq: self.nseq as u32,
             npairs: self.row_off.len() as u64,
@@ -175,9 +174,9 @@ impl SparseMatrices {
             ent_off: self.ent_off.as_ptr(),
             offsets: self.offsets.as_ptr(),
             entries: self.entries.as_ptr(),
-            trow_off: self.trow_off.as_ptr(),
-            toffsets: self.toffsets.as_ptr(),
-            tentries: self.tentries.as_ptr(),
+            trow_off: if have_csc { self.trow_off.as_ptr() } else { std::ptr::null() },
+            toffsets: if have_csc { self.toffsets.as_ptr() } else { std::ptr::null() },
+            tentries: if have_csc { self.tentries.as_ptr() } else { std::ptr::null() },
         }
     }
 }
@@ -192,13 +191,25 @@ pub fn calc_posteriors_cpu(
     let npairs = (n * (n - 1)) / 2;
     let seq_len: Vec<u32> = unique.iter().map(|s| s.seq.len() as u32).collect();
 
-    // Per-pair results: (offsets, entries, ea)
-    let mut pair_offsets: Vec<Vec<u32>> = vec![Vec::new(); npairs];
-    let mut pair_entries: Vec<Vec<MfEntry>> = vec![Vec::new(); npairs];
-    let mut ea_mat = vec![0.0f32; n * n];
+    // Deterministic CSR row_off and pre-allocated flat offsets (eliminates npairs small Vec allocs).
+    let mut row_off = vec![0u64; npairs];
+    let mut total_off = 0usize;
+    let mut p_idx = 0usize;
+    for i in 0..n {
+        let stride = seq_len[i] as usize + 1;
+        for _ in (i + 1)..n {
+            row_off[p_idx] = total_off as u64;
+            total_off += stride;
+            p_idx += 1;
+        }
+    }
+    let mut offsets = vec![0u32; total_off];
+    let mut ea_tri = vec![0.0f32; npairs];
+    let mut pair_nnz = vec![0u32; npairs];
 
     // Group pairs by row i (same X), sorting partners j > i by descending LY
-    // so SIMD lanes in each batch have nearly identical lengths (minimal padding).
+    // so SIMD lanes have nearly identical lengths, then sort groups by descending
+    // work (LPT) to avoid tail stragglers and process outlier-length batches first.
     let batch_w = if unsafe { crate::ffi::mf_cpu_isa() } >= 3 { 16 } else { 8 };
     let mut row_groups: Vec<(usize, Vec<usize>)> = Vec::with_capacity(n.saturating_sub(1));
     for i in 0..n.saturating_sub(1) {
@@ -208,23 +219,29 @@ pub fn calc_posteriors_cpu(
             row_groups.push((i, chunk.to_vec()));
         }
     }
+    row_groups.sort_unstable_by(|a, b| {
+        let wa = (seq_len[a.0] as u64) * (seq_len[a.1[0]] as u64) * (a.1.len() as u64);
+        let wb = (seq_len[b.0] as u64) * (seq_len[b.1[0]] as u64) * (b.1.len() as u64);
+        wb.cmp(&wa).then_with(|| a.0.cmp(&b.0))
+    });
 
-    let po_ptr = pair_offsets.as_mut_ptr() as usize;
-    let pe_ptr = pair_entries.as_mut_ptr() as usize;
-    let ea_ptr = ea_mat.as_mut_ptr() as usize;
+    let off_ptr = offsets.as_mut_ptr() as usize;
+    let row_off_ref = &row_off;
+    let ea_ptr = ea_tri.as_mut_ptr() as usize;
+    let nnz_ptr = pair_nnz.as_mut_ptr() as usize;
 
     let nt = effective_threads(threads).min(row_groups.len().max(1));
     let next_grp = AtomicUsize::new(0);
     let ngroups = row_groups.len();
+    let mut worker_slabs: Vec<(Vec<MfEntry>, Vec<(usize, u32, u32)>)> =
+        (0..nt).map(|_| (Vec::new(), Vec::new())).collect();
 
     std::thread::scope(|s| {
-        for _ in 0..nt {
+        for (slab, meta) in &mut worker_slabs {
             s.spawn(|| {
                 let mut work: Vec<f32> = Vec::new();
                 let mut tasks: Vec<MfPairTask> = Vec::with_capacity(16);
-                let mut tmp_offs: Vec<u32> = Vec::new();
                 let mut tmp_ents: Vec<MfEntry> = Vec::new();
-                let mut off_starts: [usize; 16] = [0; 16];
                 let mut ent_starts: [usize; 16] = [0; 16];
                 loop {
                     let gidx = next_grp.fetch_add(1, Ordering::Relaxed);
@@ -234,35 +251,28 @@ pub fn calc_posteriors_cpu(
                     let (i, ref js) = row_groups[gidx];
                     let lx = seq_len[i];
                     let lx_usize = lx as usize;
-                    let off_stride = lx_usize + 1;
                     let xptr = unique[i].seq.as_ptr();
 
-                    let mut total_off_need = 0usize;
                     let mut total_ent_need = 0usize;
                     for (k, &j) in js.iter().enumerate() {
-                        off_starts[k] = total_off_need;
                         ent_starts[k] = total_ent_need;
-                        total_off_need += off_stride;
                         total_ent_need += lx_usize * (seq_len[j] as usize);
-                    }
-                    if tmp_offs.len() < total_off_need {
-                        tmp_offs.resize(total_off_need, 0);
                     }
                     // Each lane needs capacity for a dense result, but only
                     // nnz entries are written. Leave the holes uninitialized.
-                    // len stays zero across batches, even when capacity grows.
                     tmp_ents.reserve(total_ent_need);
 
                     tasks.clear();
-                    let offs_base = tmp_offs.as_mut_ptr();
                     let ents_base = tmp_ents.as_mut_ptr();
                     for (k, &j) in js.iter().enumerate() {
+                        let pidx = pair_index(n, i, j);
+                        let ro = row_off_ref[pidx] as usize;
                         tasks.push(MfPairTask {
                             x: xptr,
                             y: unique[j].seq.as_ptr(),
                             lx,
                             ly: seq_len[j],
-                            offsets: unsafe { offs_base.add(off_starts[k]) },
+                            offsets: unsafe { (off_ptr as *mut u32).add(ro) },
                             entries: unsafe { ents_base.add(ent_starts[k]) },
                             nnz: 0,
                             ea: 0.0,
@@ -294,21 +304,21 @@ pub fn calc_posteriors_cpu(
                     for (k, &j) in js.iter().enumerate() {
                         let pidx = pair_index(n, i, j);
                         let nnz = tasks[k].nnz as usize;
-                        let os = off_starts[k];
-                        let off_v = tmp_offs[os..os + off_stride].to_vec();
                         assert!(nnz <= lx_usize * seq_len[j] as usize);
+                        let start = slab.len() as u32;
                         // SAFETY: both scalar and SIMD extraction initialize p
                         // and col for every entry in this lane's [0, nnz).
-                        // The allocation is unchanged until the copy completes.
-                        let ent_v = unsafe {
-                            std::slice::from_raw_parts(tasks[k].entries, nnz).to_vec()
-                        };
+                        let slice = unsafe { std::slice::from_raw_parts(tasks[k].entries, nnz) };
+                        slab.extend_from_slice(slice);
+                        meta.push((pidx, start, nnz as u32));
                         unsafe {
-                            *(po_ptr as *mut Vec<u32>).add(pidx) = off_v;
-                            *(pe_ptr as *mut Vec<MfEntry>).add(pidx) = ent_v;
-                            *(ea_ptr as *mut f32).add(i * n + j) = tasks[k].ea;
-                            *(ea_ptr as *mut f32).add(j * n + i) = tasks[k].ea;
+                            *(nnz_ptr as *mut u32).add(pidx) = nnz as u32;
+                            *(ea_ptr as *mut f32).add(tri_sub(j, i)) = tasks[k].ea;
                         }
+                    }
+                    // Release oversized outlier DP scratch before slabs grow large.
+                    if work.capacity() > 4 * 1024 * 1024 && need * 4 < work.capacity() {
+                        work = Vec::new();
                     }
                 }
             });
@@ -317,28 +327,26 @@ pub fn calc_posteriors_cpu(
 
     drop(row_groups);
 
-    // Concatenate into flat CSR arrays
-    let mut row_off = vec![0u64; npairs];
+    // Build ent_off and scatter worker slabs directly into flat `entries`, dropping
+    // each worker slab immediately after copying (peak overhead +1/T vs +100%).
     let mut ent_off = vec![0u64; npairs];
-    let mut total_off: usize = 0;
     let mut total_ent: usize = 0;
     for p in 0..npairs {
-        row_off[p] = total_off as u64;
         ent_off[p] = total_ent as u64;
-        total_off += pair_offsets[p].len();
-        total_ent += pair_entries[p].len();
+        total_ent += pair_nnz[p] as usize;
     }
-    let mut offsets = Vec::with_capacity(total_off);
-    let mut entries = Vec::with_capacity(total_ent);
-    for p in 0..npairs {
-        offsets.extend_from_slice(&pair_offsets[p]);
-        entries.extend_from_slice(&pair_entries[p]);
-        pair_offsets[p] = Vec::new();
-        pair_entries[p] = Vec::new();
+    drop(pair_nnz);
+    let mut entries = vec![MfEntry { p: 0.0, col: 0 }; total_ent];
+    for (slab, meta) in worker_slabs {
+        for (pidx, start, nnz) in meta {
+            let dst = ent_off[pidx] as usize;
+            let s = start as usize;
+            let len = nnz as usize;
+            entries[dst..dst + len].copy_from_slice(&slab[s..s + len]);
+        }
+        drop(slab);
     }
 
-    drop(pair_offsets);
-    drop(pair_entries);
     let mut sm = SparseMatrices {
         nseq: n,
         seq_len,
@@ -352,7 +360,7 @@ pub fn calc_posteriors_cpu(
         csr_to_csc: Vec::new(),
     };
     sm.build_transposes(threads);
-    (ea_mat, sm)
+    (ea_tri, sm)
 }
 
 /// Run `iters` iterations of ProbCons sparse consistency on CPU.
@@ -380,17 +388,14 @@ pub fn run_consistency_cpu(sm: &mut SparseMatrices, iters: u32, threads: usize) 
         let lengths = &sm.seq_len;
         let store_ptr = &store as *const MfSparseStore as usize;
 
-        parallel_for_chunks(npairs, 8, threads, |lo, hi| {
-            // The C kernel clears exactly LX * LY cells before reading.
-            // A single long outlier should not inflate every worker's scratch.
-            let cells = pairs_ref[lo..hi].iter()
-                .map(|&(x, y)| lengths[x as usize] as usize * lengths[y as usize] as usize)
-                .max()
-                .unwrap_or(0);
-            let mut acc = vec![0.0f32; cells.max(64)];
+        parallel_for_chunks_with_init(npairs, 8, threads, Vec::<f32>::new, |acc, lo, hi| {
             let st = unsafe { &*(store_ptr as *const MfSparseStore) };
             for pidx in lo..hi {
                 let (x, y) = pairs_ref[pidx];
+                let need = (lengths[x as usize].min(16) as usize * lengths[y as usize] as usize).max(64);
+                if acc.len() < need {
+                    acc.resize(need, 0.0);
+                }
                 let eo = ent_off_ref[pidx] as usize;
                 unsafe {
                     let dst = (out_ptr as *mut f32).add(eo);
@@ -441,27 +446,39 @@ impl AlignedGroup {
     fn project(&self, indices: &[usize]) -> Self {
         let m = indices.len();
         let mut smis = Vec::with_capacity(m);
-        let mut rows = vec![Vec::with_capacity(self.ncols); m];
+        let ncols_in = self.ncols;
+        let mut keep = vec![0u8; ncols_in];
         for &idx in indices {
             smis.push(self.smis[idx]);
+            for (dst, &b) in keep.iter_mut().zip(self.rows[idx].iter()) {
+                *dst |= (b != b'-') as u8;
+            }
         }
-        for col in 0..self.ncols {
-            let mut all_gaps = true;
-            for &idx in indices {
-                if self.rows[idx][col] != b'-' {
-                    all_gaps = false;
-                    break;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut kept_cols = 0usize;
+        let mut c = 0usize;
+        while c < ncols_in {
+            if keep[c] != 0 {
+                let start = c;
+                while c < ncols_in && keep[c] != 0 {
+                    c += 1;
                 }
-            }
-            if all_gaps {
-                continue;
-            }
-            for (k, &idx) in indices.iter().enumerate() {
-                rows[k].push(self.rows[idx][col]);
+                kept_cols += c - start;
+                runs.push((start, c));
+            } else {
+                c += 1;
             }
         }
-        let ncols = if m > 0 { rows[0].len() } else { 0 };
-        Self { smis, rows, ncols }
+        let mut rows = Vec::with_capacity(m);
+        for &idx in indices {
+            let src = &self.rows[idx];
+            let mut out = Vec::with_capacity(kept_cols);
+            for &(s, e) in &runs {
+                out.extend_from_slice(&src[s..e]);
+            }
+            rows.push(out);
+        }
+        Self { smis, rows, ncols: kept_cols }
     }
 }
 
@@ -471,7 +488,6 @@ struct AlignScratch {
     p2c2: Vec<u32>,
     p2c2_off: Vec<u64>,
     post: Vec<f32>,
-    partials: Vec<Vec<f32>>,
     dprows: Vec<f32>,
     tb: Vec<u8>,
     path: Vec<u8>,
@@ -485,7 +501,6 @@ impl AlignScratch {
             p2c2: Vec::new(),
             p2c2_off: Vec::new(),
             post: Vec::new(),
-            partials: Vec::new(),
             dprows: Vec::new(),
             tb: Vec::new(),
             path: Vec::new(),
@@ -524,7 +539,7 @@ impl AlignScratch {
 
         let n1 = g1.smis.len();
         let n2 = g2.smis.len();
-        let nt = effective_threads(threads).min(n1).min(16);
+        let nt = effective_threads(threads).min(16);
         let mut score = 0.0f32;
         let gpu_ok = if n1 * n2 >= 256 {
             if let Some(gpu) = cuda {
@@ -545,99 +560,161 @@ impl AlignScratch {
         } else {
             false
         };
-        let path_len = if gpu_ok {
-            unsafe {
-                mf_ea_dp_traceback(
-                    self.post.as_ptr(),
-                    c1 as u32,
-                    c2 as u32,
-                    self.dprows.as_mut_ptr(),
-                    self.tb.as_mut_ptr(),
-                    self.path.as_mut_ptr(),
-                    &mut score,
-                ) as usize
-            }
-        } else if nt > 1 && n1 * n2 >= 512 {
-            let chunk = n1.div_ceil(nt);
-            let active_nt = n1.div_ceil(chunk);
-            if self.partials.len() < active_nt {
-                self.partials.resize_with(active_nt, Vec::new);
-            }
-            for buf in self.partials.iter_mut().take(active_nt) {
-                if buf.len() < need_post {
-                    buf.resize(need_post, 0.0);
+        if !gpu_ok {
+            let total_p2c1 = self.p2c1.len();
+            if nt > 1 && n1 * n2 >= 256 && c1 >= 64 {
+                // Row-partitioned exact BuildPost: disjoint row strips of `self.post`
+                // eliminate per-thread partial copies while preserving exact (a, b) f32 order.
+                let strip_rows = c1.div_ceil(nt).max(16);
+                let store_addr = store as *const MfSparseStore as usize;
+                let smi1_ref = &g1.smis;
+                let p2c1_ref = &self.p2c1;
+                let p2c1_off_ref = &self.p2c1_off;
+                let smi2_ref = &g2.smis;
+                let p2c2_ref = &self.p2c2;
+                let p2c2_off_ref = &self.p2c2_off;
+                std::thread::scope(|s| {
+                    for (tid, strip) in self.post[..need_post]
+                        .chunks_mut(strip_rows * c2)
+                        .enumerate()
+                    {
+                        let c1_lo = tid * strip_rows;
+                        let c1_hi = (c1_lo + strip_rows).min(c1);
+                        s.spawn(move || {
+                            let mut pos_lo1 = Vec::with_capacity(n1);
+                            let mut pos_hi1 = Vec::with_capacity(n1);
+                            for a in 0..n1 {
+                                let off = p2c1_off_ref[a] as usize;
+                                let end = if a + 1 < n1 {
+                                    p2c1_off_ref[a + 1] as usize
+                                } else {
+                                    total_p2c1
+                                };
+                                let slice = &p2c1_ref[off..end];
+                                let lo = slice.partition_point(|&col| (col as usize) < c1_lo);
+                                let hi = lo
+                                    + slice[lo..]
+                                        .partition_point(|&col| (col as usize) < c1_hi);
+                                pos_lo1.push(lo as u32);
+                                pos_hi1.push(hi as u32);
+                            }
+                            unsafe {
+                                mf_build_post_rows(
+                                    store_addr as *const MfSparseStore,
+                                    c1_lo as u32,
+                                    c1_hi as u32,
+                                    n1 as u32,
+                                    smi1_ref.as_ptr(),
+                                    p2c1_ref.as_ptr(),
+                                    p2c1_off_ref.as_ptr(),
+                                    pos_lo1.as_ptr(),
+                                    pos_hi1.as_ptr(),
+                                    n2 as u32,
+                                    smi2_ref.as_ptr(),
+                                    p2c2_ref.as_ptr(),
+                                    p2c2_off_ref.as_ptr(),
+                                    c2 as u32,
+                                    strip.as_mut_ptr(),
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                let pos_lo1 = vec![0u32; n1];
+                let mut pos_hi1 = Vec::with_capacity(n1);
+                for a in 0..n1 {
+                    let off = self.p2c1_off[a] as usize;
+                    let end = if a + 1 < n1 {
+                        self.p2c1_off[a + 1] as usize
+                    } else {
+                        total_p2c1
+                    };
+                    pos_hi1.push((end - off) as u32);
+                }
+                unsafe {
+                    mf_build_post_rows(
+                        store as *const MfSparseStore,
+                        0,
+                        c1 as u32,
+                        n1 as u32,
+                        g1.smis.as_ptr(),
+                        self.p2c1.as_ptr(),
+                        self.p2c1_off.as_ptr(),
+                        pos_lo1.as_ptr(),
+                        pos_hi1.as_ptr(),
+                        n2 as u32,
+                        g2.smis.as_ptr(),
+                        self.p2c2.as_ptr(),
+                        self.p2c2_off.as_ptr(),
+                        c2 as u32,
+                        self.post.as_mut_ptr(),
+                    );
                 }
             }
-            let store_addr = store as *const MfSparseStore as usize;
-            let smi1_ref = &g1.smis;
-            let p2c1_ref = &self.p2c1;
-            let p2c1_off_ref = &self.p2c1_off;
-            let smi2_ref = &g2.smis;
-            let p2c2_ref = &self.p2c2;
-            let p2c2_off_ref = &self.p2c2_off;
-            std::thread::scope(|s| {
-                for (tid, buf) in self.partials.iter_mut().take(active_nt).enumerate() {
-                    let a_lo = tid * chunk;
-                    let a_hi = (a_lo + chunk).min(n1);
-                    s.spawn(move || unsafe {
-                        mf_build_post_slice(
-                            store_addr as *const MfSparseStore,
-                            a_lo as u32,
-                            a_hi as u32,
-                            smi1_ref.as_ptr(),
-                            p2c1_ref.as_ptr(),
-                            p2c1_off_ref.as_ptr(),
-                            n2 as u32,
-                            smi2_ref.as_ptr(),
-                            p2c2_ref.as_ptr(),
-                            p2c2_off_ref.as_ptr(),
-                            c1 as u32,
-                            c2 as u32,
-                            buf.as_mut_ptr(),
-                        );
-                    });
-                }
-            });
-            self.post[..need_post].copy_from_slice(&self.partials[0][..need_post]);
-            for p in self.partials.iter().take(active_nt).skip(1) {
-                for (dst, &src) in self.post[..need_post].iter_mut().zip(p[..need_post].iter()) {
-                    *dst += src;
-                }
-            }
-            unsafe {
-                mf_ea_dp_traceback(
-                    self.post.as_ptr(),
-                    c1 as u32,
-                    c2 as u32,
-                    self.dprows.as_mut_ptr(),
-                    self.tb.as_mut_ptr(),
-                    self.path.as_mut_ptr(),
-                    &mut score,
-                ) as usize
-            }
-        } else {
-            unsafe {
-                mf_align_profiles(
-                    store as *const MfSparseStore,
-                    n1 as u32,
-                    g1.smis.as_ptr(),
-                    self.p2c1.as_ptr(),
-                    self.p2c1_off.as_ptr(),
-                    n2 as u32,
-                    g2.smis.as_ptr(),
-                    self.p2c2.as_ptr(),
-                    self.p2c2_off.as_ptr(),
-                    c1 as u32,
-                    c2 as u32,
-                    self.post.as_mut_ptr(),
-                    self.dprows.as_mut_ptr(),
-                    self.tb.as_mut_ptr(),
-                    self.path.as_mut_ptr(),
-                    &mut score,
-                ) as usize
-            }
+        }
+        let path_len = unsafe {
+            mf_ea_dp_traceback(
+                self.post.as_ptr(),
+                c1 as u32,
+                c2 as u32,
+                self.dprows.as_mut_ptr(),
+                self.tb.as_mut_ptr(),
+                self.path.as_mut_ptr(),
+                &mut score,
+            ) as usize
         };
         let path = &self.path[..path_len];
+
+        // Precompute copy/gap run-length scripts once for g1 and g2.
+        let mut ops1: Vec<(usize, usize)> = Vec::new(); // (src_start, len) if len>0 else gap_len in src_start
+        let mut ops1_is_gap: Vec<bool> = Vec::new();
+        {
+            let mut src_pos = 0usize;
+            let mut p = 0usize;
+            while p < path_len {
+                if path[p] == b'B' || path[p] == b'X' {
+                    let s0 = src_pos;
+                    while p < path_len && (path[p] == b'B' || path[p] == b'X') {
+                        src_pos += 1;
+                        p += 1;
+                    }
+                    ops1.push((s0, src_pos - s0));
+                    ops1_is_gap.push(false);
+                } else {
+                    let p0 = p;
+                    while p < path_len && path[p] == b'Y' {
+                        p += 1;
+                    }
+                    ops1.push((p - p0, 0));
+                    ops1_is_gap.push(true);
+                }
+            }
+        }
+        let mut ops2: Vec<(usize, usize)> = Vec::new();
+        let mut ops2_is_gap: Vec<bool> = Vec::new();
+        {
+            let mut src_pos = 0usize;
+            let mut p = 0usize;
+            while p < path_len {
+                if path[p] == b'B' || path[p] == b'Y' {
+                    let s0 = src_pos;
+                    while p < path_len && (path[p] == b'B' || path[p] == b'Y') {
+                        src_pos += 1;
+                        p += 1;
+                    }
+                    ops2.push((s0, src_pos - s0));
+                    ops2_is_gap.push(false);
+                } else {
+                    let p0 = p;
+                    while p < path_len && path[p] == b'X' {
+                        p += 1;
+                    }
+                    ops2.push((p - p0, 0));
+                    ops2_is_gap.push(true);
+                }
+            }
+        }
 
         let mut smis = Vec::with_capacity(g1.smis.len() + g2.smis.len());
         smis.extend_from_slice(&g1.smis);
@@ -645,26 +722,22 @@ impl AlignScratch {
         let mut rows = Vec::with_capacity(smis.len());
         for r in &g1.rows {
             let mut out = Vec::with_capacity(path_len);
-            let mut idx = 0usize;
-            for &op in path {
-                if op == b'B' || op == b'X' {
-                    out.push(r[idx]);
-                    idx += 1;
+            for (&(a, b), &is_gap) in ops1.iter().zip(ops1_is_gap.iter()) {
+                if is_gap {
+                    out.resize(out.len() + a, b'-');
                 } else {
-                    out.push(b'-');
+                    out.extend_from_slice(&r[a..a + b]);
                 }
             }
             rows.push(out);
         }
         for r in &g2.rows {
             let mut out = Vec::with_capacity(path_len);
-            let mut idx = 0usize;
-            for &op in path {
-                if op == b'B' || op == b'Y' {
-                    out.push(r[idx]);
-                    idx += 1;
+            for (&(a, b), &is_gap) in ops2.iter().zip(ops2_is_gap.iter()) {
+                if is_gap {
+                    out.resize(out.len() + a, b'-');
                 } else {
-                    out.push(b'-');
+                    out.extend_from_slice(&r[a..a + b]);
                 }
             }
             rows.push(out);
@@ -697,9 +770,9 @@ pub fn run_mpc_align(
         label_to_idx.insert(l.clone(), i as u32);
     }
 
-    // 1. Pairwise posteriors + EA matrix
+    // 1. Pairwise posteriors + EA lower triangle
     let t0 = Instant::now();
-    let (ea_mat, mut sm) = if let Some(gpu) = cuda {
+    let (ea_tri, mut sm) = if let Some(gpu) = cuda {
         let mut seqs_flat: Vec<u8> = Vec::new();
         let mut seq_off: Vec<u64> = Vec::with_capacity(n);
         let mut seq_len: Vec<u32> = Vec::with_capacity(n);
@@ -708,8 +781,14 @@ pub fn run_mpc_align(
             seq_len.push(s.seq.len() as u32);
             seqs_flat.extend_from_slice(&s.seq);
         }
-        let (ea, row_off, ent_off, offsets, entries) =
+        let (ea_mat, row_off, ent_off, offsets, entries) =
             gpu.calc_posteriors(hmm, &seqs_flat, &seq_off, &seq_len)?;
+        let mut ea_tri = Vec::with_capacity((n * (n - 1)) / 2);
+        for i in 1..n {
+            for j in 0..i {
+                ea_tri.push(ea_mat[i * n + j]);
+            }
+        }
         let sm = SparseMatrices {
             nseq: n,
             seq_len,
@@ -722,7 +801,7 @@ pub fn run_mpc_align(
             tentries: Vec::new(),
             csr_to_csc: Vec::new(),
         };
-        (ea, sm)
+        (ea_tri, sm)
     } else {
         calc_posteriors_cpu(hmm, &unique, cfg.threads)
     };
@@ -730,8 +809,7 @@ pub fn run_mpc_align(
 
     // 2. Guide tree (UPGMA5 biased + permutation)
     let t0 = Instant::now();
-    let mut guide_tree = build_upgma5_biased(&labels, &ea_mat);
-    drop(ea_mat);
+    let mut guide_tree = build_upgma5_biased(&labels, ea_tri);
     guide_tree.perm(cfg.tree_perm);
     let (join1, join2) = guide_tree.join_order(&label_to_idx);
     timings.tree_s = t0.elapsed().as_secs_f64();
@@ -752,10 +830,8 @@ pub fn run_mpc_align(
         }
     } else {
         run_consistency_cpu(&mut sm, cfg.cons_iters, cfg.threads);
-        // Profile alignment reads only CSR in both sequence orientations.
-        sm.trow_off = Vec::new();
-        sm.toffsets = Vec::new();
-        sm.tentries = Vec::new();
+        // Drop csr_to_csc mapping immediately; retain CSC transposes for exact
+        // row-partitioned sequential BuildPost without per-thread partial copies.
         sm.csr_to_csc = Vec::new();
     }
     timings.consistency_s = t0.elapsed().as_secs_f64();
@@ -805,6 +881,8 @@ pub fn run_mpc_align(
             msa = scratch.align_groups(&store, &g1, &g2, cfg.threads, cuda);
         }
     }
+    drop(scratch);
+    drop(sm);
     timings.refine_s = t0.elapsed().as_secs_f64();
 
     // 6. Sort MSA (guide tree DFS order by default, or input order)

@@ -3,7 +3,7 @@
 use crate::tree::Tree;
 
 #[inline]
-fn tri_sub(i: usize, j: usize) -> usize {
+pub fn tri_sub(i: usize, j: usize) -> usize {
     if i >= j {
         j + (i * (i - 1)) / 2
     } else {
@@ -11,15 +11,16 @@ fn tri_sub(i: usize, j: usize) -> usize {
     }
 }
 
-/// Build the MUSCLE 5.3 biased-UPGMA guide tree from an EA similarity matrix
-/// `ea_mat[i * n + j]` (symmetric, values in [0, 1]).
-pub fn build_upgma5_biased(labels: &[String], ea_mat: &[f32]) -> Tree {
+/// Build the MUSCLE 5.3 biased-UPGMA guide tree from a lower-triangular EA
+/// similarity vector indexed by `tri_sub(i, j)` (values in [0, 1]), converted
+/// to distances in place.
+pub fn build_upgma5_biased(labels: &[String], mut dist: Vec<f32>) -> Tree {
     let n = labels.len();
     assert!(n >= 2);
     let tri_size = (n * (n - 1)) / 2;
+    assert_eq!(dist.len(), tri_size);
     let internal_count = n - 1;
 
-    let mut dist = vec![0.0f32; tri_size];
     let mut node_index: Vec<u32> = (0..n as u32).collect();
     let mut nearest = vec![u32::MAX; n];
     let mut min_dist = vec![f32::MAX; n];
@@ -34,7 +35,7 @@ pub fn build_upgma5_biased(labels: &[String], ea_mat: &[f32]) -> Tree {
     for i in 1..n {
         let mut base = tri_sub(i, 0);
         for j in 0..i {
-            let mut d = 1.0f32 - ea_mat[i * n + j];
+            let mut d = 1.0f32 - dist[base];
             if d < 0.0 {
                 d = 0.0;
             }
