@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{write_fasta_record, write_fastq_record};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input_with_threads, OutputWriter};
 use std::io::{BufRead, BufReader};
 
 pub fn help_text() -> &'static str {
@@ -39,7 +39,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut line = Vec::with_capacity(4096);
 
     for path in &files {
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, parsed.global.threads)?;
         let mut br = BufReader::with_capacity(256 * 1024, reader);
         loop {
             line.clear();

@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, for_each_record_in_chunk, write_record};
-use crate::io::{open_input, OutputWriter};
+use crate::io::{open_input, open_input_with_threads, OutputWriter};
 use crate::pipeline::run_parallel_files;
 use crate::seq_util::{parse_region_str, resolve_region, IdParser};
 use crate::simd::{revcomp_inplace, reverse_inplace};
@@ -437,7 +437,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut ibuf = itoa::Buffer::new();
 
     for path in &files {
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, parsed.global.threads)?;
         for_each_record(reader, |rec| {
             let id = id_parser.parse_id(rec.name);
             if let Some(indices) = by_chr.get(id) {

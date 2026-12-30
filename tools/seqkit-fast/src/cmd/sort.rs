@@ -1,6 +1,6 @@
 use crate::cli::{parse_args, ArgKind, FlagSpec};
 use crate::fastx::{for_each_record, open_mmap_chunks, write_record, Format, Record, DEFAULT_CHUNK_BYTES};
-use crate::io::{is_gzip_path, open_input, OutputWriter};
+use crate::io::{is_gzip_path, open_input_with_threads, OutputWriter};
 use crate::seq_util::{natural_cmp, IdParser};
 use crate::simd::to_lower_inplace;
 use rayon::prelude::*;
@@ -242,7 +242,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let line_width = parsed.global.line_width;
     let threads = parsed.global.threads.max(1);
 
-    if two_pass && files.len() == 1 && files[0] != "-" && !is_gzip_path(&files[0]) {
+    if two_pass
+        && files.len() == 1
+        && files[0] != "-"
+        && !is_gzip_path(&files[0])
+        && std::fs::metadata(&files[0]).map(|m| m.is_file()).unwrap_or(false)
+    {
         // Peek first byte to ensure FASTA
         if let Ok(mut f) = File::open(&files[0]) {
             let mut b = [0u8; 1];
@@ -538,7 +543,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut items: Vec<SortItem> = Vec::new();
     for path in &files {
-        let reader = open_input(path)?;
+        let reader = open_input_with_threads(path, threads)?;
         for_each_record(reader, |rec| {
             let num_key = match mode {
                 SortMode::Length => rec.seq.len(),
