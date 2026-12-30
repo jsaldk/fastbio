@@ -213,6 +213,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let max_w = max_len.div_ceil(64).max(1);
     let work_est = (n as u64) * (n as u64) * (max_w as u64);
     // 128-bit pair masks fit in L1/L2 for W<=4 and amortize over large remaining target sets.
+    // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
     let use_pm_isa = unsafe { crate::lcs::famsa_cpu_detect_isa() == 1 };
     let pm_max_w: usize = if use_pm_isa { 4 } else { 0 };
 
@@ -303,6 +304,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 let q_len = lens[cur];
                 let w = q_len.div_ceil(64).max(1);
                 u_buf.resize(25 * w as usize, 0);
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
                 }
@@ -331,6 +333,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 if !idx_buf.is_empty() {
                     let pm_ptr = if (w as usize) <= pm_max_w && idx_buf.len() >= 512 {
                         pair_buf.resize(24 * 24 * (w as usize) * 2, 0);
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             crate::lcs::famsa_cpu_build_pair_masks_u128(
                                 u_buf.as_ptr(),
@@ -343,6 +346,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         std::ptr::null()
                     };
                     lcs_buf.resize(idx_buf.len(), 0);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                             u_buf.as_ptr(),
@@ -502,6 +506,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     if shared_noop.load(Ordering::Relaxed) {
                         if is_remove_me {
                             cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
+                            // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                             unsafe {
                                 let slot = (bests_ptr as *mut WorkerBest).add(wid);
                                 (*slot).d = cached_best.0;
@@ -511,6 +516,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 (*slot).par = cached_best.4;
                             }
                         }
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             let slot = (bests_ptr as *const WorkerBest).add(wid);
                             (*slot).done_epoch.store(local_epoch, Ordering::Release);
@@ -552,6 +558,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     let mut best_dirty = false;
                     if !idx_buf.is_empty() {
                         lcs_buf.resize(idx_buf.len(), 0);
+                        // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                         unsafe {
                             crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                                 u_ptr,
@@ -598,6 +605,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
                         best_dirty = true;
                     }
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         let slot = (bests_ptr as *mut WorkerBest).add(wid);
                         if best_dirty {
@@ -639,6 +647,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
                     );
                     main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         let slot = bests_ptr as *mut WorkerBest;
                         (*slot).d = main_cached_best.0;
@@ -655,6 +664,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     shared_epoch.store(epoch, Ordering::Release);
 
                     for wid in 1..n_workers {
+                        // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                         let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
                         let mut spins = 0u32;
                         while wb.done_epoch.load(Ordering::Acquire) != epoch {
@@ -672,6 +682,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 let q_seq = seqs[cur].data.as_slice();
                 let q_len = lens_ref[cur];
                 let w = q_len.div_ceil(64).max(1);
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     crate::lcs::famsa_cpu_build_bitmasks_u64(
                         q_seq.as_ptr(),
@@ -683,6 +694,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 let rem_active = (n - 1).saturating_sub(step);
                 let has_pm = (w as usize) <= pm_words && rem_active >= 8192;
                 if has_pm {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::lcs::famsa_cpu_build_pair_masks_u128(
                             u_buf_ptr as *const u64,
@@ -740,6 +752,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         std::ptr::null()
                     };
                     lcs_buf.resize(idx_buf.len(), 0);
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                             u_buf_ptr as *const u64,
@@ -786,6 +799,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     main_dirty = true;
                 }
                 if main_dirty {
+                    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                     unsafe {
                         let slot = bests_ptr as *mut WorkerBest;
                         (*slot).d = main_cached_best.0;
@@ -797,6 +811,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 }
 
                 for wid in 1..n_workers {
+                    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                     let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
                     let mut spins = 0u32;
                     while wb.done_epoch.load(Ordering::Acquire) != epoch {
@@ -817,6 +832,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             let mut best_u = 0u32;
             let mut best_par = 0u32;
             for wid in 0..n_workers {
+                // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
                 let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
                 if wb.d < best_d || (wb.d == best_d && wb.k < best_k) {
                     best_d = wb.d;

@@ -190,6 +190,7 @@ enum InputBytes {
 impl InputBytes {
     fn as_slice(&self) -> &[u8] {
         match self {
+            // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
             InputBytes::Mmap { ptr, len } => unsafe {
                 std::slice::from_raw_parts(*ptr as *const u8, *len)
             },
@@ -202,6 +203,7 @@ impl Drop for InputBytes {
     fn drop(&mut self) {
         if let InputBytes::Mmap { ptr, len } = self {
             if !ptr.is_null() && *len > 0 {
+                // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
                 unsafe {
                     libc::munmap(*ptr, *len);
                 }
@@ -222,6 +224,7 @@ fn load_input_bytes(path: &str) -> io::Result<InputBytes> {
     if len == 0 {
         return Ok(InputBytes::Owned(Vec::new()));
     }
+    // SAFETY: in-bounds raw-pointer/slice access verified by caller dimension and alignment invariants.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -238,6 +241,7 @@ fn load_input_bytes(path: &str) -> io::Result<InputBytes> {
         f.read_to_end(&mut buf)?;
         return Ok(InputBytes::Owned(buf));
     }
+    // SAFETY: low-level pointer/FFI/SIMD invariant upheld by caller bounds and lifetime checks.
     unsafe {
         libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
     }

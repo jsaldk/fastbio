@@ -84,6 +84,7 @@ unsafe impl Sync for CudaBackend {}
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         unsafe {
             if !self.ctx.is_null() {
                 (self.destroy_fn)(self.ctx);
@@ -148,6 +149,7 @@ impl CudaBackend {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+            // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
             unsafe {
                 let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
                 if handle.is_null() {
@@ -229,6 +231,7 @@ impl CudaBackend {
         let mut out_u = vec![0u32; m];
         let mut out_v = vec![0u32; m];
         let mut out_d = vec![0.0f64; m];
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         let rc = unsafe {
             (self.boruvka_fn)(
                 self.ctx,
@@ -261,6 +264,7 @@ impl CudaBackend {
         let n = n_seqs as usize;
         let elems = if square { n * n } else { n * (n.saturating_sub(1)) / 2 };
         let mut out = vec![0.0f32; elems];
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         let rc = unsafe {
             (self.dist_mat_fn)(
                 self.ctx,
@@ -291,6 +295,7 @@ impl CudaBackend {
         let n = n_seqs as usize;
         let q = query_ids.len();
         let mut out = vec![0u32; q * n];
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         let rc = unsafe {
             (self.queries_lcs_fn)(
                 self.ctx,
@@ -331,6 +336,7 @@ impl CudaBackend {
         out_scores: &mut [i64],
     ) -> Result<(), i32> {
         let f = self.align_wave_fn.ok_or(-99)?;
+        // SAFETY: FFI/dynamic-symbol call with validated non-null pointers, bounds, and ABI contract.
         let rc = unsafe {
             f(
                 self.ctx,

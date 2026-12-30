@@ -27,3 +27,15 @@ cc = "1.2"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Opt-in BloodRust release profile (defaults in [profile.release] stay unchanged).
+# Build with: RUSTFLAGS="-C target-cpu=native -C target-feature=-fma" cargo build --profile bloodrust
+# Passes cargo-bloodrust honesty gate (PIE + unwind tables + panic=unwind + C ABI).
+[profile.bloodrust]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+strip = "symbols"
