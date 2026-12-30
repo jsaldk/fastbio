@@ -26,6 +26,75 @@ pub const ML_MIN_REL_BRANCH_LENGTH: f64 = 2.5e-9;
 pub const F_POST_TOTAL_TOLERANCE: f64 = 1.0e-20;
 pub const N_DEFAULT_RATE_CATS: i32 = 20;
 
+pub const INLINE_MASK_WORDS: usize = 24;
+
+/// 64-bit position bitmask: inline for alignments <= 1536 columns (zero heap
+/// allocs in hot quartet/posterior paths), heap-backed for wider alignments.
+#[derive(Clone, Debug)]
+pub enum MaskBits {
+    Inline { len: u16, data: [u64; INLINE_MASK_WORDS] },
+    Heap(Vec<u64>),
+}
+
+impl Default for MaskBits {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl MaskBits {
+    #[inline]
+    pub const fn empty() -> Self {
+        MaskBits::Inline { len: 0, data: [0u64; INLINE_MASK_WORDS] }
+    }
+
+    #[inline]
+    pub fn zeroed(nw: usize) -> Self {
+        if nw <= INLINE_MASK_WORDS {
+            MaskBits::Inline { len: nw as u16, data: [0u64; INLINE_MASK_WORDS] }
+        } else {
+            MaskBits::Heap(vec![0u64; nw])
+        }
+    }
+
+    #[inline]
+    pub fn all_ones(n_pos: usize) -> Self {
+        let nw = Profile::mask_words(n_pos);
+        let mut m = if nw <= INLINE_MASK_WORDS {
+            MaskBits::Inline { len: nw as u16, data: [!0u64; INLINE_MASK_WORDS] }
+        } else {
+            MaskBits::Heap(vec![!0u64; nw])
+        };
+        let rem = n_pos & 63;
+        if rem != 0 && nw > 0 {
+            m[nw - 1] = (1u64 << rem) - 1;
+        }
+        m
+    }
+}
+
+impl std::ops::Deref for MaskBits {
+    type Target = [u64];
+    #[inline(always)]
+    fn deref(&self) -> &[u64] {
+        match self {
+            MaskBits::Inline { len, data } => &data[..*len as usize],
+            MaskBits::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for MaskBits {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [u64] {
+        match self {
+            MaskBits::Inline { len, data } => &mut data[..*len as usize],
+            MaskBits::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
 /// For each position: weight (% non-gapped) and a frequency vector (eigenspace
 /// if a matrix is used). `codes[pos] != NOCODE` means a simple position.
 /// `vectors` holds `n_codes` values for each position with `weight>0 && code==NOCODE`
@@ -41,9 +110,9 @@ pub struct Profile {
     pub n_on: Vec<i32>,
     pub n_off: Vec<i32>,
     /// Bit i = 1 iff !(weights[i] == 0.0 && codes[i] == NOCODE). Tail bits >= n_pos are 0.
-    pub active_mask: Vec<u64>,
+    pub active_mask: MaskBits,
     /// Bit i = 1 iff weights[i] > 0.0 && codes[i] == NOCODE. Tail bits >= n_pos are 0.
-    pub vec_mask: Vec<u64>,
+    pub vec_mask: MaskBits,
 }
 
 impl Profile {
@@ -53,26 +122,16 @@ impl Profile {
     }
 
     pub fn fill_all_ones_masks(&mut self, n_pos: usize) {
-        let nw = Self::mask_words(n_pos);
-        self.active_mask.clear();
-        self.active_mask.resize(nw, !0u64);
-        self.vec_mask.clear();
-        self.vec_mask.resize(nw, !0u64);
-        let rem = n_pos & 63;
-        if rem != 0 && nw > 0 {
-            let tail = (1u64 << rem) - 1;
-            self.active_mask[nw - 1] = tail;
-            self.vec_mask[nw - 1] = tail;
-        }
+        let m = MaskBits::all_ones(n_pos);
+        self.vec_mask = m.clone();
+        self.active_mask = m;
     }
 
     pub fn rebuild_masks(&mut self) {
         let n = self.weights.len();
         let nw = Self::mask_words(n);
-        self.active_mask.clear();
-        self.active_mask.resize(nw, 0);
-        self.vec_mask.clear();
-        self.vec_mask.resize(nw, 0);
+        let mut active = MaskBits::zeroed(nw);
+        let mut vecm = MaskBits::zeroed(nw);
         for w in 0..nw {
             let start = w << 6;
             let end = (start + 64).min(n);
@@ -89,9 +148,11 @@ impl Profile {
                     vm |= bit;
                 }
             }
-            self.active_mask[w] = am;
-            self.vec_mask[w] = vm;
+            active[w] = am;
+            vecm[w] = vm;
         }
+        self.active_mask = active;
+        self.vec_mask = vecm;
     }
 }
 

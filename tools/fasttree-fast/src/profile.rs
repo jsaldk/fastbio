@@ -1047,8 +1047,8 @@ pub fn new_profile(n_pos: i32, n_constraints: i32) -> Profile {
         code_dist: Vec::new(),
         n_on: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
         n_off: if n_constraints == 0 { Vec::new() } else { vec![0; nc] },
-        active_mask: vec![0u64; nw],
-        vec_mask: vec![0u64; nw],
+        active_mask: MaskBits::zeroed(nw),
+        vec_mask: MaskBits::zeroed(nw),
     }
 }
 

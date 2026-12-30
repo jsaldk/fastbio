@@ -7,6 +7,28 @@ use std::os::raw::c_int;
 pub const LD: usize = 24;
 
 #[repr(C)]
+pub struct LkPrepData {
+    pub nc: c_int,
+    pub nr: c_int,
+    pub n_act: c_int,
+    pub used_rates_mask: u32,
+    pub rate_blk_off: [c_int; 21],
+    pub n_same_blks: c_int,
+    pub n_mix_blks: c_int,
+    pub n_tail: c_int,
+    pub ab_same: *mut f64,
+    pub idx_same: *mut c_int,
+    pub ab_mix: *mut f64,
+    pub rate_mix: *mut u8,
+    pub idx_mix: *mut c_int,
+    pub tail_a: [f64; 60],
+    pub tail_b: [f64; 60],
+    pub tail_rate: [u8; 4],
+    pub tail_idx: [c_int; 4],
+    pub lkb: *mut f64,
+}
+
+#[repr(C)]
 pub struct LkArgs {
     pub nc: c_int,
     pub wa: *const f64,
@@ -133,6 +155,10 @@ extern "C" {
     pub fn ft_avg_vectors(g: *const AvgArgs, start: c_int, end: c_int, used: *mut i64);
     pub fn ft_lk_mat_range(g: *const LkArgs, start: c_int, end: c_int, lk_out: *mut f64, site_lk: *mut f64) -> i64;
     pub fn ft_lk_mat_serial(g: *const LkArgs, start: c_int, end: c_int, site_lk: *mut f64, used_out: *mut i64) -> f64;
+    pub fn ft_lk_prep_build(g: *const LkArgs, n_pos: c_int, nr: c_int, out: *mut LkPrepData,
+                            scratch_mix: *mut f64, scratch_ptrs: *mut *const f64,
+                            scratch_meta: *mut c_int) -> i64;
+    pub fn ft_lk_prep_eval(p: *const LkPrepData, expeigen: *const f64) -> f64;
     pub fn ft_post_aa_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
     pub fn ft_post_nt_mat_range(g: *const PostMatArgs, start: c_int, end: c_int, used: *mut i64) -> c_int;
     pub fn ft_post_jc_range(g: *const PostJcArgs, start: c_int, end: c_int, used: *mut i64);

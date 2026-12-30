@@ -119,7 +119,7 @@ pub fn profile_dist_sums(p1: &Profile, p2: &Profile, np: usize, dmat: Option<&Di
             let n_act: usize = p1
                 .active_mask
                 .iter()
-                .zip(&p2.active_mask)
+                .zip(p2.active_mask.iter())
                 .map(|(&a, &b)| (a & b).count_ones() as usize)
                 .sum();
             n_act >= if nc == MAXCODES { 2048 } else { 4096 }

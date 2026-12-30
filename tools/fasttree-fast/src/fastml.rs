@@ -229,7 +229,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
     let mats = aa_mats(tm);
     let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let (mut out_weights, mut out_vectors, out_active, n_act) = if use_mask {
-        let mut am = vec![0u64; nw];
+        let mut am = MaskBits::zeroed(nw);
         let mut n_act = 0usize;
         for w in 0..nw {
             let m = p1.active_mask[w] | p2.active_mask[w];
@@ -240,7 +240,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
         unsafe { v.set_len(n_act * 20) };
         (vec![0.0; np], v, am, n_act)
     } else {
-        (vec![1.0; np], out_buffer(p1, p2, np, 20, not_gapgap), Vec::new(), 0)
+        (vec![1.0; np], out_buffer(p1, p2, np, 20, not_gapgap), MaskBits::empty(), 0)
     };
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
@@ -307,7 +307,7 @@ pub fn posterior_profile_aa(p1: &Profile, p2: &Profile, len1: f64, len2: f64, tm
         code_dist: Vec::new(),
         n_on,
         n_off,
-        vec_mask: if use_mask { out_active.clone() } else { Vec::new() },
+        vec_mask: if use_mask { out_active.clone() } else { MaskBits::empty() },
         active_mask: out_active,
     };
     if !use_mask {
@@ -521,7 +521,7 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
         && p2.vec_mask.len() == nw;
     let mut out_codes: Vec<u8> = vec![NOCODE; np];
     let (mut out_weights, mut out_vectors, out_active, n_act) = if use_mask {
-        let mut am = vec![0u64; nw];
+        let mut am = MaskBits::zeroed(nw);
         let mut n_act = 0usize;
         for w in 0..nw {
             let m = p1.active_mask[w] | p2.active_mask[w];
@@ -532,7 +532,7 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
         unsafe { v.set_len(n_act * 4) };
         (vec![0.0; np], v, am, n_act)
     } else {
-        (vec![1.0; np], out_buffer(p1, p2, np, 4, not_gapgap), Vec::new(), 0)
+        (vec![1.0; np], out_buffer(p1, p2, np, 4, not_gapgap), MaskBits::empty(), 0)
     };
     let args = kernels::PostMatArgs {
         w1: p1.weights.as_ptr(),
@@ -590,7 +590,7 @@ pub fn posterior_profile_nt_mat(p1: &Profile, p2: &Profile, tm: &TransMat, rates
 }
 
 fn finish_profile(p1: &Profile, p2: &Profile, np: usize, n_constraints: i32, codes: Vec<u8>, weights: Vec<f64>,
-                  vectors: Vec<f64>, n_vec: usize, masks: Option<(Vec<u64>, Vec<u64>)>) -> ProfileRef {
+                  vectors: Vec<f64>, n_vec: usize, masks: Option<(MaskBits, MaskBits)>) -> ProfileRef {
     let mut n_on = Vec::new();
     let mut n_off = Vec::new();
     if n_constraints > 0 {
@@ -602,7 +602,7 @@ fn finish_profile(p1: &Profile, p2: &Profile, np: usize, n_constraints: i32, cod
     counters::inc(&counters::N_POSTERIOR_COMPUTE);
     let (active_mask, vec_mask, need_rebuild) = match masks {
         Some((a, v)) => (a, v, false),
-        None => (Vec::new(), Vec::new(), true),
+        None => (MaskBits::empty(), MaskBits::empty(), true),
     };
     let mut p = Profile {
         weights,
@@ -774,4 +774,177 @@ pub fn posterior_profile_jc(p1: &Profile, p2: &Profile, rates: &Rates, n_pos: i3
     let n_vec_out = drive(p1, p2, np, MIN_PAR_POS_NT, MIN_TASK_POS_NT, out_vec, job);
     let out_vectors = exact(out_vectors, n_vec_out * 4);
     finish_profile(p1, p2, np, n_constraints, out_codes, out_weights, out_vectors, n_vec_out, None)
+}
+
+/* ------------------------------------------------------------------------- */
+/* PreparedPair: pre-transposed 4-site SoA cache for repeated Brent evals    */
+/* ------------------------------------------------------------------------- */
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Align64([f64; 8]);
+
+pub struct PreparedPair {
+    ab_same: Vec<Align64>,
+    idx_same: Vec<i32>,
+    ab_mix: Vec<Align64>,
+    rate_mix: Vec<u8>,
+    idx_mix: Vec<i32>,
+    lkb: Vec<f64>,
+    scratch_mix: Vec<f64>,
+    scratch_ptrs: Vec<*const f64>,
+    scratch_meta: Vec<i32>,
+    data: kernels::LkPrepData,
+}
+
+impl Default for PreparedPair {
+    fn default() -> Self {
+        PreparedPair {
+            ab_same: Vec::new(),
+            idx_same: Vec::new(),
+            ab_mix: Vec::new(),
+            rate_mix: Vec::new(),
+            idx_mix: Vec::new(),
+            lkb: Vec::new(),
+            scratch_mix: Vec::new(),
+            scratch_ptrs: Vec::new(),
+            scratch_meta: Vec::new(),
+            data: kernels::LkPrepData {
+                nc: 0,
+                nr: 0,
+                n_act: 0,
+                used_rates_mask: 0,
+                rate_blk_off: [0; 21],
+                n_same_blks: 0,
+                n_mix_blks: 0,
+                n_tail: 0,
+                ab_same: std::ptr::null_mut(),
+                idx_same: std::ptr::null_mut(),
+                ab_mix: std::ptr::null_mut(),
+                rate_mix: std::ptr::null_mut(),
+                idx_mix: std::ptr::null_mut(),
+                tail_a: [0.0; 60],
+                tail_b: [0.0; 60],
+                tail_rate: [0; 4],
+                tail_idx: [0; 4],
+                lkb: std::ptr::null_mut(),
+            },
+        }
+    }
+}
+
+thread_local! {
+    static PREP_PAIR: RefCell<PreparedPair> = RefCell::new(PreparedPair::default());
+}
+
+impl PreparedPair {
+    #[inline(always)]
+    pub fn used_rates_mask(&self) -> u32 {
+        self.data.used_rates_mask
+    }
+
+    #[inline]
+    pub fn eval(&mut self, expeigen: &[f64]) -> f64 {
+        let r = unsafe { kernels::ft_lk_prep_eval(&self.data, expeigen.as_ptr()) };
+        assert!(!r.is_nan(), "lkAB > 0");
+        counters::inc(&counters::N_LK_COMPUTE);
+        r
+    }
+
+    #[inline]
+    pub fn release(self) {
+        PREP_PAIR.with(|b| *b.borrow_mut() = self);
+    }
+}
+
+/// Prepare a `(p_a, p_b)` pair for repeated Brent evaluations of `pair_log_lk`.
+/// Returns `None` if parallel evaluation or fallback should be used instead.
+pub fn try_prepare_pair_mat(p_a: &Profile, p_b: &Profile, n_pos: i32, tm: &TransMat, rates: &Rates) -> Option<PreparedPair> {
+    let nc = opts().n_codes;
+    let nr = rates.n_rate_categories as usize;
+    if (nc != MAXCODES && nc != 4) || nr == 0 || nr > N_DEFAULT_RATE_CATS as usize {
+        return None;
+    }
+    let np = n_pos as usize;
+    let nw = Profile::mask_words(np);
+    if p_a.active_mask.len() != nw || p_b.active_mask.len() != nw || p_a.vec_mask.len() != nw || p_b.vec_mask.len() != nw {
+        return None;
+    }
+    let min_par = if nc == MAXCODES { MIN_PAR_ACT_LK_AA } else { MIN_PAR_ACT_NT };
+    let mut n_act = 0usize;
+    for w in 0..nw {
+        n_act += (p_a.active_mask[w] | p_b.active_mask[w]).count_ones() as usize;
+    }
+    if n_act >= min_par && pool::avail_threads() > 1 {
+        return None;
+    }
+    let mut prep = PREP_PAIR.with(|b| std::mem::take(&mut *b.borrow_mut()));
+    let max_same_blks = (n_act >> 2).max(1);
+    let need_same = max_same_blks * nc;
+    if prep.ab_same.len() < need_same {
+        prep.ab_same.resize(need_same, Align64([0.0; 8]));
+    }
+    if prep.idx_same.len() < max_same_blks * 4 {
+        prep.idx_same.resize(max_same_blks * 4, 0);
+    }
+    let need_mix = 16 * nc;
+    if prep.ab_mix.len() < need_mix {
+        prep.ab_mix.resize(need_mix, Align64([0.0; 8]));
+    }
+    if prep.rate_mix.len() < 64 {
+        prep.rate_mix.resize(64, 0);
+    }
+    if prep.idx_mix.len() < 64 {
+        prep.idx_mix.resize(64, 0);
+    }
+    if prep.lkb.len() < n_act.max(1) {
+        prep.lkb.resize(n_act.max(1), 0.0);
+    }
+    let need_smix = (2 * n_act * nc).max(1);
+    if prep.scratch_mix.len() < need_smix {
+        prep.scratch_mix.resize(need_smix, 0.0);
+    }
+    let need_ptrs = (2 * np).max(2);
+    if prep.scratch_ptrs.len() < need_ptrs {
+        prep.scratch_ptrs.resize(need_ptrs, std::ptr::null());
+    }
+    if prep.scratch_meta.len() < np.max(1) {
+        prep.scratch_meta.resize(np.max(1), 0);
+    }
+    prep.data.ab_same = prep.ab_same.as_mut_ptr() as *mut f64;
+    prep.data.idx_same = prep.idx_same.as_mut_ptr();
+    prep.data.ab_mix = prep.ab_mix.as_mut_ptr() as *mut f64;
+    prep.data.rate_mix = prep.rate_mix.as_mut_ptr();
+    prep.data.idx_mix = prep.idx_mix.as_mut_ptr();
+    prep.data.lkb = prep.lkb.as_mut_ptr();
+
+    let args = kernels::LkArgs {
+        nc: nc as i32,
+        wa: p_a.weights.as_ptr(),
+        wb: p_b.weights.as_ptr(),
+        ca: p_a.codes.as_ptr(),
+        cb: p_b.codes.as_ptr(),
+        va: p_a.vectors.as_ptr(),
+        vb: p_b.vectors.as_ptr(),
+        code_freq: tm.code_freq.as_ptr() as *const f64,
+        expeigen: std::ptr::null(),
+        ratecat: rates.ratecat.as_ptr(),
+        act_a: p_a.active_mask.as_ptr(),
+        act_b: p_b.active_mask.as_ptr(),
+        vec_a: p_a.vec_mask.as_ptr(),
+        vec_b: p_b.vec_mask.as_ptr(),
+    };
+    let used = unsafe {
+        kernels::ft_lk_prep_build(
+            &args,
+            n_pos,
+            nr as i32,
+            &mut prep.data,
+            prep.scratch_mix.as_mut_ptr(),
+            prep.scratch_ptrs.as_mut_ptr(),
+            prep.scratch_meta.as_mut_ptr(),
+        )
+    };
+    assert!((used & 0xffff_ffff) as i32 == p_a.n_vectors && (used >> 32) as i32 == p_b.n_vectors);
+    debug_assert_eq!(prep.data.n_act as usize, n_act);
+    Some(prep)
 }

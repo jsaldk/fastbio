@@ -684,6 +684,337 @@ double ft_lk_mat_serial(const ft_lk_args *g, int start, int end, double *site_lk
 }
 
 /* ======================================================================== */
+/* PreparedPair: pre-transposed 4-site SoA slab for repeated Brent evals     */
+/* ======================================================================== */
+typedef struct {
+  int nc;
+  int nr;
+  int n_act;
+  uint32_t used_rates_mask;
+  int rate_blk_off[21];
+  int n_same_blks;
+  int n_mix_blks;
+  int n_tail;
+  double *ab_same;        /* [n_same_blks][nc][8]: per j: a0..a3, b0..b3 */
+  int *idx_same;          /* [n_same_blks * 4] */
+  double *ab_mix;         /* [n_mix_blks][nc][8] */
+  unsigned char *rate_mix;/* [n_mix_blks * 4] */
+  int *idx_mix;           /* [n_mix_blks * 4] */
+  double tail_a[60];      /* up to 3 * 20 */
+  double tail_b[60];
+  unsigned char tail_rate[4];
+  int tail_idx[4];
+  double *lkb;            /* [n_act] scratch for sequential exact fold */
+} ft_lk_prep_data;
+
+static inline void pack_block4(int nc, const double *const a[4], const double *const b[4], double *dst) {
+  for (int j = 0; j < nc; j++) {
+    double *row = dst + (size_t)j * 8;
+    row[0] = a[0][j]; row[1] = a[1][j]; row[2] = a[2][j]; row[3] = a[3][j];
+    row[4] = b[0][j]; row[5] = b[1][j]; row[6] = b[2][j]; row[7] = b[3][j];
+  }
+}
+
+/* Build pre-transposed blocks once per optimize_pair_length().
+ * Caller pre-sizes scratch buffers for max n_act <= n_pos:
+ *   scratch_mix:  2 * n_act * nc doubles
+ *   scratch_ptrs: 2 * n_act const double* pointers (a[k], b[k])
+ *   scratch_meta: 2 * n_act ints (next_in_rate[k], orig_idx[k] -- actually head/next linked list!)
+ */
+long long ft_lk_prep_build(const ft_lk_args *g, int n_pos, int nr, ft_lk_prep_data *out,
+                           double *scratch_mix, const double **scratch_ptrs, int *scratch_meta) {
+  const int nc = g->nc;
+  const double *fgap = g->code_freq + 127 * 20;
+  long long iva = 0, ivb = 0;
+  int n_act = 0;
+  int mix_used = 0;
+  int rate_cnt[20] = {0};
+  int rate_head[20], rate_tail[20];
+  for (int r = 0; r < nr; r++) { rate_head[r] = -1; rate_tail[r] = -1; }
+  uint32_t used_mask = 0;
+
+  const double **fa_arr = scratch_ptrs;
+  const double **fb_arr = scratch_ptrs + (size_t)n_pos;
+  int *next_arr = scratch_meta;
+
+  const int nw = (n_pos + 63) >> 6;
+  for (int w = 0; w < nw; w++) {
+    const uint64_t end_mask = (w + 1 == nw && (n_pos & 63)) ? ((1ULL << (n_pos & 63)) - 1ULL) : ~0ULL;
+    uint64_t m = (g->act_a[w] | g->act_b[w]) & end_mask;
+    if (!m) continue;
+    const uint64_t vaw = g->vec_a[w], vbw = g->vec_b[w];
+    const int base = w << 6;
+    while (m) {
+      int bit = __builtin_ctzll(m);
+      m &= m - 1;
+      int i = base + bit;
+      const double wa = g->wa[i], wb = g->wb[i];
+      const double *fa = ((vaw >> bit) & 1ULL) ? (g->va + (iva++) * nc) : (g->code_freq + (size_t)g->ca[i] * 20);
+      if (wa > 0.0 && wa < 1.0) {
+        double *dst = scratch_mix + (size_t)(mix_used++) * nc;
+        const double oma = 1.0 - wa;
+        for (int j = 0; j < nc; j++) dst[j] = wa * fa[j] + oma * fgap[j];
+        fa = dst;
+      }
+      const double *fb = ((vbw >> bit) & 1ULL) ? (g->vb + (ivb++) * nc) : (g->code_freq + (size_t)g->cb[i] * 20);
+      if (wb > 0.0 && wb < 1.0) {
+        double *dst = scratch_mix + (size_t)(mix_used++) * nc;
+        const double omb = 1.0 - wb;
+        for (int j = 0; j < nc; j++) dst[j] = wb * fb[j] + omb * fgap[j];
+        fb = dst;
+      }
+      const int k = n_act++;
+      fa_arr[k] = fa;
+      fb_arr[k] = fb;
+      next_arr[k] = -1;
+      const int r = (int)g->ratecat[i];
+      used_mask |= (1u << r);
+      rate_cnt[r]++;
+      if (rate_head[r] < 0) rate_head[r] = k;
+      else next_arr[rate_tail[r]] = k;
+      rate_tail[r] = k;
+    }
+  }
+
+  out->nc = nc;
+  out->nr = nr;
+  out->n_act = n_act;
+  out->used_rates_mask = used_mask;
+
+  int same_blk = 0;
+  int rem_k[64];
+  unsigned char rem_r[64];
+  int n_rem = 0;
+  const size_t blk_stride = (size_t)nc * 8;
+
+  for (int r = 0; r < nr; r++) {
+    out->rate_blk_off[r] = same_blk;
+    int cur = rate_head[r];
+    int full = rate_cnt[r] >> 2;
+    for (int b = 0; b < full; b++) {
+      const double *pa[4], *pb[4];
+      int *idx = out->idx_same + (size_t)same_blk * 4;
+      for (int q = 0; q < 4; q++) {
+        pa[q] = fa_arr[cur];
+        pb[q] = fb_arr[cur];
+        idx[q] = cur;
+        cur = next_arr[cur];
+      }
+      pack_block4(nc, pa, pb, out->ab_same + (size_t)same_blk * blk_stride);
+      same_blk++;
+    }
+    while (cur >= 0) {
+      rem_k[n_rem] = cur;
+      rem_r[n_rem] = (unsigned char)r;
+      n_rem++;
+      cur = next_arr[cur];
+    }
+  }
+  out->rate_blk_off[nr] = same_blk;
+  out->n_same_blks = same_blk;
+
+  int n_mix = n_rem >> 2;
+  out->n_mix_blks = n_mix;
+  for (int b = 0; b < n_mix; b++) {
+    const double *pa[4], *pb[4];
+    int *idx = out->idx_mix + (size_t)b * 4;
+    unsigned char *rm = out->rate_mix + (size_t)b * 4;
+    for (int q = 0; q < 4; q++) {
+      int k = rem_k[b * 4 + q];
+      pa[q] = fa_arr[k];
+      pb[q] = fb_arr[k];
+      idx[q] = k;
+      rm[q] = rem_r[b * 4 + q];
+    }
+    pack_block4(nc, pa, pb, out->ab_mix + (size_t)b * blk_stride);
+  }
+
+  int n_tail = n_rem & 3;
+  out->n_tail = n_tail;
+  for (int q = 0; q < n_tail; q++) {
+    int k = rem_k[n_mix * 4 + q];
+    out->tail_idx[q] = k;
+    out->tail_rate[q] = rem_r[n_mix * 4 + q];
+    memcpy(out->tail_a + (size_t)q * nc, fa_arr[k], (size_t)nc * sizeof(double));
+    memcpy(out->tail_b + (size_t)q * nc, fb_arr[k], (size_t)nc * sizeof(double));
+  }
+
+  return iva | (ivb << 32);
+}
+
+#if FT_X86
+__attribute__((target("avx2")))
+static double lk_prep_eval_avx2(const ft_lk_prep_data *p, const double *expeigen) {
+  const int nc = p->nc;
+  const int nr = p->nr;
+  const size_t blk_stride = (size_t)nc * 8;
+  double *lkb = p->lkb;
+  const __m256d zero = _mm256_setzero_pd();
+  double v0[4] __attribute__((aligned(32)));
+  double v1[4] __attribute__((aligned(32)));
+
+  if (nc == 20) {
+    for (int r = 0; r < nr; r++) {
+      int b = p->rate_blk_off[r];
+      const int bend = p->rate_blk_off[r + 1];
+      if (b == bend) continue;
+      const double *er = expeigen + (size_t)r * 20;
+      for (; b + 1 < bend; b += 2) {
+        const double *blk0 = p->ab_same + (size_t)b * 160;
+        const double *blk1 = blk0 + 160;
+        __m256d acc0 = zero, acc1 = zero;
+        for (int j = 0; j < 20; j++) {
+          __m256d ej = _mm256_broadcast_sd(er + j);
+          const double *p0 = blk0 + j * 8;
+          const double *p1 = blk1 + j * 8;
+          acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(p0)), _mm256_loadu_pd(p0 + 4)));
+          acc1 = _mm256_add_pd(acc1, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(p1)), _mm256_loadu_pd(p1 + 4)));
+        }
+        _mm256_store_pd(v0, acc0);
+        _mm256_store_pd(v1, acc1);
+        const int *i0 = p->idx_same + (size_t)b * 4;
+        const int *i1 = i0 + 4;
+        lkb[i0[0]] = v0[0]; lkb[i0[1]] = v0[1]; lkb[i0[2]] = v0[2]; lkb[i0[3]] = v0[3];
+        lkb[i1[0]] = v1[0]; lkb[i1[1]] = v1[1]; lkb[i1[2]] = v1[2]; lkb[i1[3]] = v1[3];
+      }
+      if (b < bend) {
+        const double *blk0 = p->ab_same + (size_t)b * 160;
+        __m256d acc0 = zero;
+        for (int j = 0; j < 20; j++) {
+          __m256d ej = _mm256_broadcast_sd(er + j);
+          const double *p0 = blk0 + j * 8;
+          acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(p0)), _mm256_loadu_pd(p0 + 4)));
+        }
+        _mm256_store_pd(v0, acc0);
+        const int *i0 = p->idx_same + (size_t)b * 4;
+        lkb[i0[0]] = v0[0]; lkb[i0[1]] = v0[1]; lkb[i0[2]] = v0[2]; lkb[i0[3]] = v0[3];
+      }
+    }
+    for (int b = 0; b < p->n_mix_blks; b++) {
+      const unsigned char *rm = p->rate_mix + (size_t)b * 4;
+      const double *e0 = expeigen + (size_t)rm[0] * 20;
+      const double *e1 = expeigen + (size_t)rm[1] * 20;
+      const double *e2 = expeigen + (size_t)rm[2] * 20;
+      const double *e3 = expeigen + (size_t)rm[3] * 20;
+      const double *blkm = p->ab_mix + (size_t)b * 160;
+      __m256d acc = zero;
+      for (int j = 0; j < 20; j++) {
+        __m256d ej = _mm256_set_pd(e3[j], e2[j], e1[j], e0[j]);
+        const double *pm = blkm + j * 8;
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(pm)), _mm256_loadu_pd(pm + 4)));
+      }
+      _mm256_store_pd(v0, acc);
+      const int *im = p->idx_mix + (size_t)b * 4;
+      lkb[im[0]] = v0[0]; lkb[im[1]] = v0[1]; lkb[im[2]] = v0[2]; lkb[im[3]] = v0[3];
+    }
+  } else {
+    for (int r = 0; r < nr; r++) {
+      int b = p->rate_blk_off[r];
+      const int bend = p->rate_blk_off[r + 1];
+      if (b == bend) continue;
+      const double *er = expeigen + (size_t)r * nc;
+      for (; b < bend; b++) {
+        const double *blk0 = p->ab_same + (size_t)b * blk_stride;
+        __m256d acc0 = zero;
+        for (int j = 0; j < nc; j++) {
+          __m256d ej = _mm256_broadcast_sd(er + j);
+          const double *p0 = blk0 + j * 8;
+          acc0 = _mm256_add_pd(acc0, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(p0)), _mm256_loadu_pd(p0 + 4)));
+        }
+        _mm256_store_pd(v0, acc0);
+        const int *i0 = p->idx_same + (size_t)b * 4;
+        lkb[i0[0]] = v0[0]; lkb[i0[1]] = v0[1]; lkb[i0[2]] = v0[2]; lkb[i0[3]] = v0[3];
+      }
+    }
+    for (int b = 0; b < p->n_mix_blks; b++) {
+      const unsigned char *rm = p->rate_mix + (size_t)b * 4;
+      const double *e0 = expeigen + (size_t)rm[0] * nc;
+      const double *e1 = expeigen + (size_t)rm[1] * nc;
+      const double *e2 = expeigen + (size_t)rm[2] * nc;
+      const double *e3 = expeigen + (size_t)rm[3] * nc;
+      const double *blkm = p->ab_mix + (size_t)b * blk_stride;
+      __m256d acc = zero;
+      for (int j = 0; j < nc; j++) {
+        __m256d ej = _mm256_set_pd(e3[j], e2[j], e1[j], e0[j]);
+        const double *pm = blkm + j * 8;
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_mul_pd(ej, _mm256_loadu_pd(pm)), _mm256_loadu_pd(pm + 4)));
+      }
+      _mm256_store_pd(v0, acc);
+      const int *im = p->idx_mix + (size_t)b * 4;
+      lkb[im[0]] = v0[0]; lkb[im[1]] = v0[1]; lkb[im[2]] = v0[2]; lkb[im[3]] = v0[3];
+    }
+  }
+
+  for (int q = 0; q < p->n_tail; q++) {
+    lkb[p->tail_idx[q]] = lk_scalar(nc, expeigen + (size_t)p->tail_rate[q] * nc,
+                                    p->tail_a + (size_t)q * nc, p->tail_b + (size_t)q * nc);
+  }
+
+  double lk = 1.0, loglk = 0.0;
+  for (int k = 0; k < p->n_act; k++) {
+    double l = lkb[k];
+    if (!(l > 0.0)) return __builtin_nan("");
+    lk *= l;
+    while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+  }
+  return loglk + __builtin_log(lk);
+}
+#endif
+
+static double lk_prep_eval_scalar(const ft_lk_prep_data *p, const double *expeigen) {
+  const int nc = p->nc;
+  const int nr = p->nr;
+  const size_t blk_stride = (size_t)nc * 8;
+  double *lkb = p->lkb;
+  for (int r = 0; r < nr; r++) {
+    const double *er = expeigen + (size_t)r * nc;
+    for (int b = p->rate_blk_off[r]; b < p->rate_blk_off[r + 1]; b++) {
+      const double *blk = p->ab_same + (size_t)b * blk_stride;
+      double s[4] = {0.0, 0.0, 0.0, 0.0};
+      for (int j = 0; j < nc; j++) {
+        const double ej = er[j];
+        const double *row = blk + (size_t)j * 8;
+        for (int q = 0; q < 4; q++) s[q] += ej * row[q] * row[q + 4];
+      }
+      const int *idx = p->idx_same + (size_t)b * 4;
+      for (int q = 0; q < 4; q++) lkb[idx[q]] = s[q];
+    }
+  }
+  for (int b = 0; b < p->n_mix_blks; b++) {
+    const unsigned char *rm = p->rate_mix + (size_t)b * 4;
+    const double *blk = p->ab_mix + (size_t)b * blk_stride;
+    double s[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int j = 0; j < nc; j++) {
+      const double *row = blk + (size_t)j * 8;
+      for (int q = 0; q < 4; q++) s[q] += expeigen[(size_t)rm[q] * nc + j] * row[q] * row[q + 4];
+    }
+    const int *idx = p->idx_mix + (size_t)b * 4;
+    for (int q = 0; q < 4; q++) lkb[idx[q]] = s[q];
+  }
+  for (int q = 0; q < p->n_tail; q++) {
+    lkb[p->tail_idx[q]] = lk_scalar(nc, expeigen + (size_t)p->tail_rate[q] * nc,
+                                    p->tail_a + (size_t)q * nc, p->tail_b + (size_t)q * nc);
+  }
+  double lk = 1.0, loglk = 0.0;
+  for (int k = 0; k < p->n_act; k++) {
+    double l = lkb[k];
+    if (!(l > 0.0)) return __builtin_nan("");
+    lk *= l;
+    while (lk < 1.0e-4) { lk *= 1.0e4; loglk -= 9.21034037197618; }
+    while (lk > 1.0e4)  { lk *= 1.0e-4; loglk += 9.21034037197618; }
+  }
+  return loglk + __builtin_log(lk);
+}
+
+double ft_lk_prep_eval(const ft_lk_prep_data *p, const double *expeigen) {
+#if FT_X86
+  if (ft_simd_level() >= 1) return lk_prep_eval_avx2(p, expeigen);
+#endif
+  return lk_prep_eval_scalar(p, expeigen);
+}
+
+/* ======================================================================== */
 /* ProfileDist (minimum-evolution profile distance)                           */
 /* ======================================================================== */
 /*
