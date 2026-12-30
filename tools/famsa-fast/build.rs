@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/famsa_cpu_avx2.c");
     println!("cargo:rerun-if-changed=csrc/famsa_cpu_avx512.c");
     println!("cargo:rerun-if-changed=csrc/famsa_cuda.h");
+    println!("cargo:rerun-if-changed=csrc/famsa_prim_cuda.cuh");
     println!("cargo:rerun-if-changed=csrc/famsa_cuda.cu");
 
     // 1. Portable baseline x86-64 C CPU dispatch + scalar kernels

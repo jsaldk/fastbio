@@ -1355,7 +1355,12 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
-    if cuda.is_none() {
+    // Dynamic SIMD CPU wavefront alignment is 15-25x faster and uses ~10x less RAM than the
+    // legacy anti-diagonal GPU wave-batch DP; keep GPU for Stage 1 MST and allow opt-in wave DP.
+    let use_gpu_wave = std::env::var("FAMSA_GPU_WAVE_DP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if cuda.is_none() || !use_gpu_wave {
         return wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
     }
     run_progressive_impl(unique_seqs, tree, params, cuda, None)

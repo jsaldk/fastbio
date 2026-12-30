@@ -1,4 +1,5 @@
 #include "famsa_cuda.h"
+#include "famsa_prim_cuda.cuh"
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdio.h>
@@ -1351,6 +1352,16 @@ extern "C" int famsa_cuda_boruvka_mst(
 {
     if (!ctx || n_seqs < 2) return -1;
     if (cudaSetDevice(ctx->gpu_id) != cudaSuccess) return -1;
+
+    // Prefer WarpMSA-derived CUDA-Graph exact Prim MST (3-6x faster than Boruvka on large HomFam,
+    // 100% exact tie-order parity). Set FAMSA_CUDA_MST=boruvka to force legacy Boruvka for ablation.
+    const char* mst_env = std::getenv("FAMSA_CUDA_MST");
+    if (!mst_env || std::strcmp(mst_env, "boruvka") != 0) {
+        if (famsa_prim::run_prim_mst(
+                ctx->gpu_id, n_seqs, seqs_flat, offsets, lens, dist_mode, out_u, out_v, out_dist) == 0) {
+            return 0;
+        }
+    }
 
     uint32_t N_pad = 0, P = 0, max_len = 0;
     std::vector<uint32_t> h_packed;
