@@ -47,6 +47,42 @@ extern "C" {
         terminate: i32,
         ws: *mut u8,
     ) -> SwEnd;
+
+    fn fs_tb_row_avx2(
+        j_lo: i32,
+        j_hi: i32,
+        u_start: i32,
+        go: i32,
+        ge: i32,
+        cb: i32,
+        rss: *const i16,
+        raa: *const i16,
+        dual: i32,
+        tss: *const u8,
+        taa: *const u8,
+        hp: *const i32,
+        hc: *mut i32,
+        ec: *mut i32,
+        dp_row: *mut u8,
+    );
+
+    fn fs_tb_row_avx512(
+        j_lo: i32,
+        j_hi: i32,
+        u_start: i32,
+        go: i32,
+        ge: i32,
+        cb: i32,
+        rss: *const i16,
+        raa: *const i16,
+        dual: i32,
+        tss: *const u8,
+        taa: *const u8,
+        hp: *const i32,
+        hc: *mut i32,
+        ec: *mut i32,
+        dp_row: *mut u8,
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -529,8 +565,61 @@ pub fn banded_traceback_ops<'a>(
             std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
         }
 
-        // Rows i in 1..ql
-        if dual {
+        // Rows i in 1..ql (dispatch AVX-512 / AVX2 prefix-max horizontal-F kernel when go >= ge)
+        let isa = detect_isa();
+        if go >= ge && !matches!(isa, Isa::Scalar) {
+            let dual_i = dual as i32;
+            let use_512 = matches!(isa, Isa::Avx512);
+            for i in 1..ql {
+                let j_lo = (i as i32 - bw).max(0) as usize;
+                let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;
+                let u_start = (j_lo as i32 - i as i32 + bw) as usize;
+                let rss = &mat_ss[q_ss[i] as usize];
+                let raa = &mat_aa[q_aa[i] as usize];
+                let cb = q_cb[i] as i32;
+                unsafe {
+                    let dp_row = dp.add(i * stride);
+                    if use_512 {
+                        fs_tb_row_avx512(
+                            j_lo as i32,
+                            j_hi as i32,
+                            u_start as i32,
+                            go,
+                            ge,
+                            cb,
+                            rss.as_ptr(),
+                            raa.as_ptr(),
+                            dual_i,
+                            tss_p,
+                            taa_p,
+                            ws.h_prev.as_ptr(),
+                            ws.h_cur.as_mut_ptr(),
+                            ws.e_cur.as_mut_ptr(),
+                            dp_row,
+                        );
+                    } else {
+                        fs_tb_row_avx2(
+                            j_lo as i32,
+                            j_hi as i32,
+                            u_start as i32,
+                            go,
+                            ge,
+                            cb,
+                            rss.as_ptr(),
+                            raa.as_ptr(),
+                            dual_i,
+                            tss_p,
+                            taa_p,
+                            ws.h_prev.as_ptr(),
+                            ws.h_cur.as_mut_ptr(),
+                            ws.e_cur.as_mut_ptr(),
+                            dp_row,
+                        );
+                    }
+                }
+                std::mem::swap(&mut ws.h_prev, &mut ws.h_cur);
+            }
+        } else if dual {
             for i in 1..ql {
                 let j_lo = (i as i32 - bw).max(0) as usize;
                 let j_hi = (i as i32 + bw).min(tl as i32 - 1) as usize;

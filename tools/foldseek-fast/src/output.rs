@@ -27,6 +27,7 @@ pub enum OutCol {
     Tstart,
     Tend,
     Evalue,
+    Raw,
     Bits,
     AlnTmScore,
     QTmScore,
@@ -67,6 +68,7 @@ impl OutCol {
             OutCol::Tstart => "tstart",
             OutCol::Tend => "tend",
             OutCol::Evalue => "evalue",
+            OutCol::Raw => "raw",
             OutCol::Bits => "bits",
             OutCol::AlnTmScore => "alntmscore",
             OutCol::QTmScore => "qtmscore",
@@ -137,6 +139,7 @@ pub fn parse_format_output(spec: &str) -> Result<Vec<OutCol>, String> {
             "tstart" => OutCol::Tstart,
             "tend" => OutCol::Tend,
             "evalue" => OutCol::Evalue,
+            "raw" => OutCol::Raw,
             "bits" => OutCol::Bits,
             "alntmscore" => OutCol::AlnTmScore,
             "qtmscore" => OutCol::QTmScore,
@@ -292,6 +295,9 @@ pub fn write_m8(
                     }
                     OutCol::Evalue => {
                         let _ = write!(line, "{:.3E}", h.evalue);
+                    }
+                    OutCol::Raw => {
+                        let _ = write!(line, "{}", h.raw_score);
                     }
                     OutCol::Bits => {
                         let _ = write!(line, "{}", h.bits);

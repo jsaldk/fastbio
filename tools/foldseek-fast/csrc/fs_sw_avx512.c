@@ -289,3 +289,141 @@ fs_sw_end fs_sw_word_avx512(
     fs_sw_end r = {max, end_ref, end_q};
     return r;
 }
+
+/* ==================== Exact Banded Affine Traceback Row (AVX-512 16 x i32) ====================
+ * Adapted from foldseek-golf (GPL-3.0-only, 23a15c17) prefix-max horizontal F recurrence. */
+void fs_tb_row_avx512(
+    int32_t j_lo,
+    int32_t j_hi,
+    int32_t u_start,
+    int32_t go,
+    int32_t ge,
+    int32_t cb,
+    const int16_t *rss,
+    const int16_t *raa,
+    int32_t dual,
+    const uint8_t *tss,
+    const uint8_t *taa,
+    const int32_t *hp,
+    int32_t *hc,
+    int32_t *ec,
+    uint8_t *dp_row
+) {
+    const int32_t TB_NEG_INF = -500000000;
+    int32_t rss_cb[ALPH];
+    for (int k = 0; k < ALPH; ++k) rss_cb[k] = (int32_t)rss[k] + cb;
+
+    int32_t u = u_start;
+    int32_t f_val = TB_NEG_INF;
+    {
+        int32_t sub = rss_cb[tss[j_lo]];
+        if (dual) sub += (int32_t)raa[taa[j_lo]];
+        int32_t diag = (j_lo == 0) ? TB_NEG_INF : (hp[u] + sub);
+        int32_t open_e = hp[u + 1] - go;
+        int32_t ext_e = ec[u + 1] - ge;
+        int32_t e_val = (ext_e >= open_e) ? ext_e : open_e;
+        uint8_t e_ext = (ext_e >= open_e) ? 1u : 0u;
+        int32_t h_val;
+        uint8_t h_src;
+        if (diag >= e_val && diag >= f_val) { h_val = diag; h_src = 0u; }
+        else if (e_val >= f_val)            { h_val = e_val; h_src = 1u; }
+        else                                { h_val = f_val; h_src = 2u; }
+        hc[u] = h_val;
+        ec[u] = e_val;
+        dp_row[u] = (uint8_t)(h_src | (e_ext << 2));
+        u++;
+    }
+
+    int32_t h_left = hc[u - 1];
+    int32_t j = j_lo + 1;
+
+    if (go >= ge && j + 16 <= j_hi + 1) {
+        const __m512i v_go   = _mm512_set1_epi32(go);
+        const __m512i v_ge   = _mm512_set1_epi32(ge);
+        const __m512i v_kge  = _mm512_setr_epi32(
+            0, ge, 2*ge, 3*ge, 4*ge, 5*ge, 6*ge, 7*ge,
+            8*ge, 9*ge, 10*ge, 11*ge, 12*ge, 13*ge, 14*ge, 15*ge);
+        const __m512i v_min  = _mm512_set1_epi32(-2147483647 - 1);
+        const __m512i v_zero = _mm512_setzero_si512();
+        const __m512i v_1    = _mm512_set1_epi32(1);
+        const __m512i v_2    = _mm512_set1_epi32(2);
+        const __m512i v_4    = _mm512_set1_epi32(4);
+        const __m512i v_8    = _mm512_set1_epi32(8);
+
+        for (; j + 16 <= j_hi + 1; j += 16, u += 16) {
+            int32_t sb[16];
+            if (dual) {
+                for (int k = 0; k < 16; ++k) sb[k] = rss_cb[tss[j + k]] + (int32_t)raa[taa[j + k]];
+            } else {
+                for (int k = 0; k < 16; ++k) sb[k] = rss_cb[tss[j + k]];
+            }
+            __m512i v_sub   = _mm512_loadu_si512((const void *)sb);
+            __m512i v_hp0   = _mm512_loadu_si512((const void *)(hp + u));
+            __m512i v_hp1   = _mm512_loadu_si512((const void *)(hp + u + 1));
+            __m512i v_ec1   = _mm512_loadu_si512((const void *)(ec + u + 1));
+            __m512i v_diag  = _mm512_add_epi32(v_hp0, v_sub);
+            __m512i v_opene = _mm512_sub_epi32(v_hp1, v_go);
+            __m512i v_exte  = _mm512_sub_epi32(v_ec1, v_ge);
+            __m512i v_e     = _mm512_max_epi32(v_opene, v_exte);
+            __mmask16 m_eext = _mm512_cmpge_epi32_mask(v_exte, v_opene);
+            _mm512_storeu_si512((void *)(ec + u), v_e);
+
+            __m512i v_m0 = _mm512_max_epi32(v_diag, v_e);
+
+            int32_t open_f0 = h_left - go;
+            int32_t ext_f0  = f_val - ge;
+            int32_t f0      = (ext_f0 >= open_f0) ? ext_f0 : open_f0;
+            __mmask16 m_f0  = (ext_f0 >= open_f0) ? 1u : 0u;
+
+            __m512i v_m0s  = _mm512_alignr_epi32(v_m0, v_zero, 15);
+            __m512i v_cand = _mm512_add_epi32(_mm512_sub_epi32(v_m0s, v_go), v_kge);
+            v_cand = _mm512_mask_blend_epi32(0x0001u, v_cand, _mm512_set1_epi32(f0));
+
+            __m512i p = _mm512_max_epi32(v_cand, _mm512_alignr_epi32(v_cand, v_min, 15));
+            p = _mm512_max_epi32(p, _mm512_alignr_epi32(p, v_min, 14));
+            p = _mm512_max_epi32(p, _mm512_alignr_epi32(p, v_min, 12));
+            p = _mm512_max_epi32(p, _mm512_alignr_epi32(p, v_min, 8));
+
+            __m512i v_f     = _mm512_sub_epi32(p, v_kge);
+            __m512i v_prior = _mm512_alignr_epi32(p, v_min, 15);
+            __mmask16 m_fext = (_mm512_cmpge_epi32_mask(v_prior, v_cand) & 0xFFFEu) | m_f0;
+
+            __m512i v_h = _mm512_max_epi32(v_m0, v_f);
+            _mm512_storeu_si512((void *)(hc + u), v_h);
+
+            __m512i v_ef   = _mm512_mask_blend_epi32(_mm512_cmpgt_epi32_mask(v_f, v_e), v_1, v_2);
+            __m512i v_code = _mm512_maskz_mov_epi32(_mm512_cmpgt_epi32_mask(v_h, v_diag), v_ef);
+            v_code = _mm512_or_si512(v_code, _mm512_maskz_mov_epi32(m_eext, v_4));
+            v_code = _mm512_or_si512(v_code, _mm512_maskz_mov_epi32(m_fext, v_8));
+            _mm_storeu_si128((__m128i *)(dp_row + u), _mm512_cvtepi32_epi8(v_code));
+
+            h_left = hc[u + 15];
+            int32_t f_tail[16];
+            _mm512_storeu_si512((void *)f_tail, v_f);
+            f_val = f_tail[15];
+        }
+    }
+
+    for (; j <= j_hi; ++j, ++u) {
+        int32_t sub = rss_cb[tss[j]];
+        if (dual) sub += (int32_t)raa[taa[j]];
+        int32_t diag = hp[u] + sub;
+        int32_t open_e = hp[u + 1] - go;
+        int32_t ext_e = ec[u + 1] - ge;
+        int32_t e_val = (ext_e >= open_e) ? ext_e : open_e;
+        uint8_t e_ext = (ext_e >= open_e) ? 1u : 0u;
+        int32_t open_f = h_left - go;
+        int32_t ext_f = f_val - ge;
+        f_val = (ext_f >= open_f) ? ext_f : open_f;
+        uint8_t f_ext = (ext_f >= open_f) ? 1u : 0u;
+        int32_t h_val;
+        uint8_t h_src;
+        if (diag >= e_val && diag >= f_val) { h_val = diag; h_src = 0u; }
+        else if (e_val >= f_val)            { h_val = e_val; h_src = 1u; }
+        else                                { h_val = f_val; h_src = 2u; }
+        hc[u] = h_val;
+        ec[u] = e_val;
+        dp_row[u] = (uint8_t)(h_src | (e_ext << 2) | (f_ext << 3));
+        h_left = h_val;
+    }
+}
