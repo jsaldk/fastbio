@@ -440,8 +440,11 @@ fn find_next_record_start(f: &File, file_len: u64, from: u64) -> Result<u64, Str
         let want = (file_len - cursor).min(buf.len() as u64) as usize;
         let n = pread_exact_at(f, &mut buf[..want], cursor)
             .map_err(|e| format!("failed to scan FASTA boundary: {e}"))?;
-        if n == 0 {
-            return Ok(file_len);
+        if n < want {
+            return Err(format!(
+                "unexpected EOF while scanning FASTA boundary at offset {} (file truncated during read)",
+                cursor + n as u64
+            ));
         }
         for i in 0..n {
             let b = buf[i];
@@ -451,9 +454,6 @@ fn find_next_record_start(f: &File, file_len: u64, from: u64) -> Result<u64, Str
             prev_nl = b == b'\n';
         }
         cursor += n as u64;
-        if n < want {
-            return Ok(file_len);
-        }
     }
     Ok(file_len)
 }
@@ -539,8 +539,12 @@ fn parse_fasta_chunk_from_file(
         let want = (end - cursor).min(io_buf.len() as u64) as usize;
         let got = pread_exact_at(f, &mut io_buf[..want], cursor)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if got == 0 {
-            break;
+        if got < want {
+            return Err(format!(
+                "unexpected EOF while reading {} at offset {} (file truncated during read)",
+                path.display(),
+                cursor + got as u64
+            ));
         }
         cursor += got as u64;
         let data = &io_buf[..got];
@@ -678,8 +682,11 @@ fn find_first_record_start(f: &File, file_len: u64) -> Result<u64, String> {
         let want = (file_len - cursor).min(buf.len() as u64) as usize;
         let n = pread_exact_at(f, &mut buf[..want], cursor)
             .map_err(|e| format!("failed to scan FASTA start: {e}"))?;
-        if n == 0 {
-            break;
+        if n < want {
+            return Err(format!(
+                "unexpected EOF while scanning FASTA start at offset {} (file truncated during read)",
+                cursor + n as u64
+            ));
         }
         let mut p = 0usize;
         if !bom_checked {
@@ -698,11 +705,21 @@ fn find_first_record_start(f: &File, file_len: u64) -> Result<u64, String> {
             return Ok(cursor + p as u64);
         }
         cursor += n as u64;
-        if n < want {
-            break;
-        }
     }
     Err("empty FASTA input".into())
+}
+
+/// Exposed for deterministic truncation-handling regression testing on Unix.
+#[cfg(unix)]
+pub fn load_plain_fasta_parallel_with_len(
+    path: &Path,
+    expected_len: u64,
+    threads: usize,
+    mask: bool,
+) -> Result<SeqSet, String> {
+    let f = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let chunks = parse_plain_fasta_chunks_parallel(&f, path, expected_len, threads, mask)?;
+    merge_chunks_to_seqset(chunks)
 }
 
 #[cfg(unix)]

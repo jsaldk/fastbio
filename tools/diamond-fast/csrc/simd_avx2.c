@@ -196,6 +196,10 @@ typedef struct {
     uint16_t pad;
 } DfBatchMatchAvx2;
 
+/* Strict per-worker match buffer cap (65,536 * 16 B = 1 MiB; <= 2 MiB with count-sort scratch).
+ * Dense batches exceeding this cap fall back cleanly to zero-buffer exact scalar scanning. */
+enum { DF_AVX2_MAX_BATCH_MATCHES = 65536 };
+
 static inline int df_collect_bloom_hit_avx2(
     uint16_t          tid_rel,
     uint32_t          qpos_t,
@@ -225,8 +229,14 @@ static inline int df_collect_bloom_hit_avx2(
         if (qpos > 0 && prev_tred < 13u && q_red[qoff + qpos - 1] == prev_tred) {
             continue;
         }
+        if (__builtin_expect(*n_matches >= (size_t)DF_AVX2_MAX_BATCH_MATCHES, 0)) {
+            return -2; /* dense-batch cap reached: fall back to zero-buffer scalar for this batch */
+        }
         if (__builtin_expect(*n_matches == *cap_matches, 0)) {
             size_t ncap = (*cap_matches == 0) ? 1024 : (*cap_matches * 2);
+            if (ncap > (size_t)DF_AVX2_MAX_BATCH_MATCHES) {
+                ncap = (size_t)DF_AVX2_MAX_BATCH_MATCHES;
+            }
             DfBatchMatchAvx2* np = (DfBatchMatchAvx2*)realloc(
                 *matches_ptr, ncap * sizeof(DfBatchMatchAvx2));
             if (!np) return -1;
@@ -329,6 +339,7 @@ void df_scan_targets_avx2(
         if (nb == 0) break;
 
         size_t n_matches = 0;
+        int batch_dense_cap = 0;
 
 #define DF_FLUSH_PREV_4_AVX2()                                                               \
     do {                                                                                     \
@@ -342,13 +353,18 @@ void df_scan_targets_avx2(
             if (__builtin_expect(hit_mask != 0, 0)) {                                        \
                 for (int lane = 0; lane < 4; lane++) {                                       \
                     if (hit_mask & (1 << lane)) {                                            \
-                        if (df_collect_bloom_hit_avx2(                                       \
-                                (uint16_t)bi, pf_pos + (uint32_t)lane, tred,                 \
-                                pf_key[lane], pf_h[lane],                                    \
-                                bstarts, ekeys, evals, ctx->q_offsets, ctx->q_red,           \
-                                bucket_mask, &matches, &n_matches, &cap_matches) != 0) {     \
+                        int rc = df_collect_bloom_hit_avx2(                                  \
+                            (uint16_t)bi, pf_pos + (uint32_t)lane, tred,                     \
+                            pf_key[lane], pf_h[lane],                                        \
+                            bstarts, ekeys, evals, ctx->q_offsets, ctx->q_red,               \
+                            bucket_mask, &matches, &n_matches, &cap_matches);                \
+                        if (rc == -2) {                                                      \
+                            batch_dense_cap = 1;                                             \
+                            break;                                                           \
+                        } else if (rc != 0) {                                                \
                             oom_fallback = 1;                                                \
                             fallback_tid = batch_start_tid;                                  \
+                            break;                                                           \
                         }                                                                    \
                     }                                                                        \
                 }                                                                            \
@@ -520,22 +536,34 @@ void df_scan_targets_avx2(
                                 | (1ULL << ((h >> 6) & 63u))
                                 | (1ULL << ((h >> 12) & 63u));
                     if ((bloom[widx] & bm) != bm) continue;
-                    if (df_collect_bloom_hit_avx2(
-                            (uint16_t)bi, pos, tred, key, h,
-                            bstarts, ekeys, evals, ctx->q_offsets, ctx->q_red, bucket_mask,
-                            &matches, &n_matches, &cap_matches) != 0) {
+                    int rc = df_collect_bloom_hit_avx2(
+                        (uint16_t)bi, pos, tred, key, h,
+                        bstarts, ekeys, evals, ctx->q_offsets, ctx->q_red, bucket_mask,
+                        &matches, &n_matches, &cap_matches);
+                    if (rc == -2) {
+                        batch_dense_cap = 1;
+                        break;
+                    } else if (rc != 0) {
                         oom_fallback = 1;
                         fallback_tid = batch_start_tid;
+                        break;
                     }
                 }
-                if (oom_fallback) break;
+                if (oom_fallback || batch_dense_cap) break;
             }
-            if (oom_fallback) break;
+            if (oom_fallback || batch_dense_cap) break;
         }
 #undef DF_PIPELINE_4_LANES_AVX2
 #undef DF_FLUSH_PREV_4_AVX2
 
         if (oom_fallback) break;
+        if (batch_dense_cap) {
+            /* Dense batch exceeded DF_AVX2_MAX_BATCH_MATCHES: process this batch with zero-buffer
+             * exact scalar scan to keep per-worker RSS strictly bounded, then continue AVX2. */
+            df_scan_targets_scalar(
+                ctx, t_seqs, t_offsets, t_lengths, batch_start_tid, tid_cur, emit, emit_ctx);
+            continue;
+        }
         if (n_matches == 0) continue;
 
         /* Stable count-sort matches by tid_rel so per-target (s, pos, e) order is preserved bit-for-bit. */

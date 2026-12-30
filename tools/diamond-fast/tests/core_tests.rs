@@ -618,3 +618,98 @@ fn test_parallel_fasta_loader_exact_and_fifo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_parallel_fasta_truncation_and_dense_match_cap() {
+    #[cfg(unix)]
+    {
+        use diamond_fast::fasta::load_plain_fasta_parallel_with_len;
+        let dir = scratch_dir("trunc");
+        let fa_path = dir.join("trunc.faa");
+        let mut data = Vec::with_capacity(1_200_000);
+        let line = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n";
+        for i in 0..500 {
+            data.extend_from_slice(format!(">seq_{i}\n").as_bytes());
+            for _ in 0..40 {
+                data.extend_from_slice(line);
+            }
+        }
+        let actual_len = data.len() as u64;
+        assert!(actual_len > 1_048_576);
+        std::fs::write(&fa_path, &data).unwrap();
+        // Exact length succeeds
+        let ok = load_plain_fasta_parallel_with_len(&fa_path, actual_len, 4, true).unwrap();
+        assert_eq!(ok.len(), 500);
+        // Post-stat truncation (expected_len > actual file bytes) MUST fail closed with unexpected EOF
+        let err = load_plain_fasta_parallel_with_len(&fa_path, actual_len + 4096, 4, true)
+            .expect_err("truncated parallel FASTA must fail closed");
+        assert!(err.contains("unexpected EOF"), "unexpected error message: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Dense match cap (>65,536 raw seed matches in a single <=512 target batch under --more-sensitive):
+    // verifies bounded-RSS fallback stays bit-exact and order-exact vs scalar.
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        let aa = b"ARNDCQEGHILKMFPSTWYV";
+        let mut rng = 0x9988776655443322u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut base = Vec::with_capacity(220);
+        for _ in 0..220 {
+            base.push(aa[(next() % 20) as usize]);
+        }
+        let q_fa = format!(">q0\n{}\n", std::str::from_utf8(&base).unwrap());
+        let qset = parse_fasta_bytes(q_fa.as_bytes()).unwrap();
+
+        // 256 near-identical targets -> ~256 * 16 shapes * ~180 matches = >700k raw matches in one batch
+        // (far above DF_AVX2_MAX_BATCH_MATCHES = 65,536), plus a second batch to verify AVX2 resumes cleanly.
+        let mut t_fa = String::new();
+        for i in 0..600usize {
+            let mut s = base.clone();
+            let slen = s.len();
+            s[i % slen] = aa[(i + 7) % 20];
+            t_fa.push_str(&format!(">t{i}\n{}\n", std::str::from_utf8(&s).unwrap()));
+        }
+        let tset = parse_fasta_bytes(t_fa.as_bytes()).unwrap();
+        let mat32 = blosum62_32x32();
+        let sens = Sensitivity::MoreSensitive;
+        let qidx = QuerySeedIndex::build(&qset, 0, qset.len(), sens.shapes(), &mat32, true, 1);
+        let ctx = TestDfSeedCtx {
+            q_seqs: qidx.q_seqs.as_ptr(),
+            q_red: qidx.q_red.as_ptr(),
+            q_offsets: qidx.q_offsets.as_ptr(),
+            q_lengths: qidx.q_lengths.as_ptr(),
+            num_queries: qidx.q_lengths.len() as u32,
+            shapes: qidx.shapes.as_ptr(),
+            num_shapes: qidx.shapes.len() as u32,
+            bloom_words: qidx.bloom_words.as_ptr(),
+            bucket_starts: qidx.bucket_starts.as_ptr(),
+            entry_keys: qidx.entry_keys.as_ptr(),
+            entry_vals: qidx.entry_vals.as_ptr(),
+            mat32: mat32.as_ptr(),
+            xdrop_ungap: sens.xdrop_ungap(),
+            ungapped_cutoff: sens.ungapped_cutoff(),
+        };
+        let mut hits_scalar = Vec::new();
+        let mut hits_avx2 = Vec::new();
+        unsafe {
+            df_scan_targets_scalar(
+                &ctx, tset.seqs.as_ptr(), tset.offsets.as_ptr(), tset.lengths.as_ptr(),
+                0, tset.len() as u32, push_test_hit,
+                (&mut hits_scalar as *mut Vec<UngappedHit>) as *mut std::ffi::c_void,
+            );
+            df_scan_targets_avx2(
+                &ctx, tset.seqs.as_ptr(), tset.offsets.as_ptr(), tset.lengths.as_ptr(),
+                0, tset.len() as u32, push_test_hit,
+                (&mut hits_avx2 as *mut Vec<UngappedHit>) as *mut std::ffi::c_void,
+            );
+        }
+        assert_eq!(hits_scalar.len(), 600);
+        assert_eq!(hits_scalar, hits_avx2, "dense-cap fallback must be bit-exact and order-exact vs scalar");
+    }
+}
