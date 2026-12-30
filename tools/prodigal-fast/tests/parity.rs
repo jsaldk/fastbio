@@ -350,3 +350,55 @@ fn upstream_parity() {
     let o = run(Path::new(BIN), "pf_stdin", &["-p", "meta", "-f", "sco", "-q"], Some(&d.meta), &[]);
     assert_eq!(o, u, "stdin differs");
 }
+
+#[test]
+fn batch_ramp_over_65_batches_never_wraps_or_drops_records() {
+    // Regression for Astra P1: doubling cap *= 2 wrapped to 0 after batch 59 on 64-bit release,
+    // silently dropping all remaining sequences. Force 75 batches via PF_BATCH_BASES=100.
+    let d = data();
+    let p = d.dir.join("many_batches.fna");
+    let mut fa = Vec::new();
+    // 75 tiny contigs with valid ORFs (>120bp each) -> 75 batches at PF_BATCH_BASES=100
+    let seq = "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGACGCGTACAGGAAACACAGAAAAAAGCCCGCACCTGACAGTGCGGGCTTTTTTTTTCGACCAAAGGTAACGAGGTAACAACCATGCGAGTGTTGAAGTTCGGCGGTACATCAGTGGCAAATGCAGAACGTTTTCTGCGTGTTGCCGATATTCTGGAAAGCAATGCCAGGCAGGGGCAGGTGGCCACCTAA";
+    for i in 0..75 {
+        use std::io::Write as _;
+        writeln!(fa, ">contig_{i}").unwrap();
+        writeln!(fa, "{seq}").unwrap();
+    }
+    std::fs::write(&p, &fa).unwrap();
+
+    let ref_o = run(Path::new(BIN), "mb_ref", &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&p), "-o", "@o", "-q"], None, &[]);
+    assert_eq!(ref_o.code, Some(0));
+    let ramped_o = run(
+        Path::new(BIN),
+        "mb_75batches",
+        &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&p), "-o", "@o", "-q"],
+        None,
+        &[("PF_BATCH_BASES", "100")],
+    );
+    assert_eq!(ramped_o.code, Some(0));
+    assert_eq!(ramped_o.files[0].1, ref_o.files[0].1, "batch ramp >59 batches dropped or altered records");
+}
+
+#[test]
+fn corrupt_gzip_after_valid_record_exits_fatal_5() {
+    // Regression for Astra P1: read error (e.g. corrupt/truncated gzip) after valid FASTA records
+    // must fail fatally with exit code 5 rather than returning exit 0 with a silent partial prefix.
+    use std::io::Write as _;
+    let d = data();
+    let raw = std::fs::read(&d.meta).unwrap();
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw).unwrap();
+    let mut gz = enc.finish().unwrap();
+    // Corrupt CRC32/trailer bytes after full valid records so earlier records parse before error.
+    let len = gz.len();
+    gz[len - 6] ^= 0xFF;
+    let bad_gz = d.dir.join("corrupt_after_valid.fna.gz");
+    std::fs::write(&bad_gz, &gz).unwrap();
+
+    let o_file = run(Path::new(BIN), "eio_file", &["-p", "meta", "--threads", "1", "-f", "gff", "-i", s(&bad_gz), "-o", "@o", "-q"], None, &[]);
+    assert_eq!(o_file.code, Some(5), "corrupt gzip file after valid records must exit 5, got {:?}", o_file.code);
+
+    let o_stdin = run(Path::new(BIN), "eio_stdin", &["-p", "meta", "--threads", "1", "-f", "gff", "-o", "@o", "-q"], Some(&bad_gz), &[]);
+    assert_eq!(o_stdin.code, Some(5), "corrupt gzip stdin after valid records must exit 5, got {:?}", o_stdin.code);
+}

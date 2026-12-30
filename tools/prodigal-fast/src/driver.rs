@@ -304,6 +304,10 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
             let _t = crate::pool::prof::t("train: parse+encode");
             read_seq_training(&mut rd, opt.do_mask)
         };
+        if let Some(msg) = rd.read_err() {
+            eprint!("\nError:  failed reading input sequence ({}).\n\n", msg);
+            exit(5);
+        }
         let slen = ts.enc.slen;
         tinf.gc = ts.gc;
         if slen == 0 {
@@ -381,8 +385,18 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
     } else {
         2
     };
-    let batch_bases: usize =
-        std::env::var("PF_BATCH_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(default_mb) * 1_000_000;
+    let batch_bases: usize = std::env::var("PF_BATCH_BASES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            std::env::var("PF_BATCH_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_mb)
+                * 1_000_000
+        });
     let batch_recs: usize = 65_536;
     let mut nseq_total = 0;
     // compute batch k+1 while a writer thread emits batch k (in order)
@@ -416,15 +430,16 @@ pub fn main_entry(argv: Vec<String>) -> i32 {
         let (btx, brx) = std::sync::mpsc::sync_channel::<Vec<Record>>(1);
         let mr_ref = &mut mr;
         let reader = sc.spawn(move || {
-            // ramp batch sizes (500 kbp, 1, 2, 4 Mbp) so workers start at once
+            // ramp batch sizes (500 kbp, 1, 2, 4 Mbp) so workers start at once;
+            // saturate at batch_bases so >59 batches never wrap cap to 0 in release mode.
             let mut cap = 500_000usize;
             loop {
-                let batch_bases = cap.min(batch_bases);
-                cap *= 2;
+                let cur_limit = cap.min(batch_bases);
+                cap = cap.saturating_mul(2).min(batch_bases);
                 let _t = crate::pool::prof::t("batch: parse");
                 let mut batch: Vec<Record> = Vec::new();
                 let mut bases = 0usize;
-                while bases < batch_bases && batch.len() < batch_recs {
+                while bases < cur_limit && batch.len() < batch_recs {
                     match mr_ref.next_record() {
                         Some(r) => {
                             bases += r.seq.len();

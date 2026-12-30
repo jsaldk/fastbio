@@ -289,11 +289,16 @@ const STREAM_BUF: usize = 256 * 1024;
 
 pub struct LineReader {
     src: ReaderSrc,
+    read_err: Option<String>,
 }
 
 impl LineReader {
     pub fn new(data: Vec<u8>) -> Self {
-        LineReader { src: ReaderSrc::Mem { data, pos: 0 } }
+        LineReader { src: ReaderSrc::Mem { data, pos: 0 }, read_err: None }
+    }
+
+    pub fn read_err(&self) -> Option<&str> {
+        self.read_err.as_deref()
     }
 
     /// Open a path or stdin for streaming line reads. Plain files and gzipped
@@ -319,6 +324,7 @@ impl LineReader {
                                 pos: 0,
                                 len: 0,
                             },
+                            read_err: None,
                         })
                     } else {
                         Ok(LineReader {
@@ -328,6 +334,7 @@ impl LineReader {
                                 pos: 0,
                                 len: 0,
                             },
+                            read_err: None,
                         })
                     }
                 } else {
@@ -335,7 +342,7 @@ impl LineReader {
                     let mut raw = Vec::new();
                     raw.extend_from_slice(&magic[..n]);
                     if need_rewind {
-                        let _ = f.read_to_end(&mut raw);
+                        f.read_to_end(&mut raw).map_err(|_| ())?;
                         return Ok(LineReader::from_raw_bytes(raw));
                     }
                     let chained = std::io::Cursor::new(raw).chain(f);
@@ -346,24 +353,29 @@ impl LineReader {
                     };
                     Ok(LineReader {
                         src: ReaderSrc::Stream { reader, buf: vec![0u8; STREAM_BUF], pos: 0, len: 0 },
+                        read_err: None,
                     })
                 }
             }
             None => {
                 if need_rewind {
                     let mut raw = Vec::new();
-                    let _ = std::io::stdin().lock().read_to_end(&mut raw);
+                    std::io::stdin().lock().read_to_end(&mut raw).map_err(|_| ())?;
                     return Ok(LineReader::from_raw_bytes(raw));
                 }
                 let mut stdin = std::io::stdin();
                 let mut magic = [0u8; 2];
                 let mut got = 0usize;
+                let mut init_err: Option<String> = None;
                 while got < 2 {
                     match stdin.read(&mut magic[got..]) {
                         Ok(0) => break,
                         Ok(k) => got += k,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(e) => {
+                            init_err = Some(e.to_string());
+                            break;
+                        }
                     }
                 }
                 let is_gz = got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
@@ -375,6 +387,7 @@ impl LineReader {
                 };
                 Ok(LineReader {
                     src: ReaderSrc::Stream { reader, buf: vec![0u8; STREAM_BUF], pos: 0, len: 0 },
+                    read_err: init_err,
                 })
             }
         }
@@ -385,8 +398,8 @@ impl LineReader {
         if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
             let mut out = Vec::new();
             let mut d = flate2::read::MultiGzDecoder::new(&raw[..]);
-            let _ = d.read_to_end(&mut out);
-            return LineReader::new(out);
+            let read_err = d.read_to_end(&mut out).err().map(|e| e.to_string());
+            return LineReader { src: ReaderSrc::Mem { data: out, pos: 0 }, read_err };
         }
         LineReader::new(raw)
     }
@@ -417,7 +430,11 @@ impl LineReader {
         buf: &'a mut [u8],
         pos: &mut usize,
         len: &mut usize,
+        read_err: &mut Option<String>,
     ) -> Option<&'a [u8]> {
+        if read_err.is_some() {
+            return None;
+        }
         let avail = *len - *pos;
         if avail > 0 {
             let lim = avail.min(MAX_LINE - 1);
@@ -457,7 +474,12 @@ impl LineReader {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    *read_err = Some(e.to_string());
+                    *pos = 0;
+                    *len = 0;
+                    return None;
+                }
             }
         }
         if *len == 0 {
@@ -489,9 +511,15 @@ impl LineReader {
                 *pos += n;
                 Some(&data[start..*pos])
             }
-            ReaderSrc::PlainFile { file, buf, pos, len } => Self::gets_buffered(file, buf, pos, len),
-            ReaderSrc::GzFile { dec, buf, pos, len, .. } => Self::gets_buffered(dec, buf, pos, len),
-            ReaderSrc::Stream { reader, buf, pos, len } => Self::gets_buffered(reader, buf, pos, len),
+            ReaderSrc::PlainFile { file, buf, pos, len } => {
+                Self::gets_buffered(file, buf, pos, len, &mut self.read_err)
+            }
+            ReaderSrc::GzFile { dec, buf, pos, len, .. } => {
+                Self::gets_buffered(dec, buf, pos, len, &mut self.read_err)
+            }
+            ReaderSrc::Stream { reader, buf, pos, len } => {
+                Self::gets_buffered(reader, buf, pos, len, &mut self.read_err)
+            }
         }
     }
 }
@@ -854,6 +882,10 @@ impl MultiReader {
                 eprint!("Sequence too long (max {} permitted).\n", MAX_SEQ);
                 return self.fail(56);
             }
+        }
+        if let Some(msg) = self.rd.read_err() {
+            eprint!("\nError:  failed reading input sequence ({}).\n\n", msg);
+            return self.fail(5);
         }
         if acc.seq.is_empty() {
             self.done = true;
