@@ -733,6 +733,7 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
     let window_gate_bg = window_gate.clone();
     let window_gate_cb = window_gate.clone();
     let on_close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _g = window_gate_cb.0.lock().unwrap();
         window_gate_cb.1.notify_all();
     });
 
@@ -773,7 +774,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                         Ok(n) => n,
                         Err(e) => {
                             record_worker_error(wf_f, err_f, e);
-                            wg_f.1.notify_all();
+                            {
+                                let _g = wg_f.0.lock().unwrap();
+                                wg_f.1.notify_all();
+                            }
                             let _ = res_tx_wake.try_send(Err(()));
                             return;
                         }
@@ -784,7 +788,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             err_f,
                             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading BGZF"),
                         );
-                        wg_f.1.notify_all();
+                        {
+                            let _g = wg_f.0.lock().unwrap();
+                            wg_f.1.notify_all();
+                        }
                         let _ = res_tx_wake.try_send(Err(()));
                         return;
                     }
@@ -817,7 +824,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                                             "truncated BGZF block",
                                         ),
                                     );
-                                    wg_f.1.notify_all();
+                                    {
+                                        let _g = wg_f.0.lock().unwrap();
+                                        wg_f.1.notify_all();
+                                    }
                                     let _ = res_tx_wake.try_send(Err(()));
                                     return;
                                 } else {
@@ -831,7 +841,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             }
                             Err(e) => {
                                 record_worker_error(wf_f, err_f, header_err_to_io(e));
-                                wg_f.1.notify_all();
+                                {
+                                    let _g = wg_f.0.lock().unwrap();
+                                    wg_f.1.notify_all();
+                                }
                                 let _ = res_tx_wake.try_send(Err(()));
                                 return;
                             }
@@ -844,7 +857,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             err_f,
                             io::Error::new(io::ErrorKind::InvalidData, "invalid BGZF block framing"),
                         );
-                        wg_f.1.notify_all();
+                        {
+                            let _g = wg_f.0.lock().unwrap();
+                            wg_f.1.notify_all();
+                        }
                         let _ = res_tx_wake.try_send(Err(()));
                         return;
                     }
@@ -920,7 +936,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             }
                             Err(e) => {
                                 record_worker_error(wf_w, err_w, e);
-                                wg_w.1.notify_all();
+                                {
+                                    let _g = wg_w.0.lock().unwrap();
+                                    wg_w.1.notify_all();
+                                }
                                 let _ = rtx.try_send(Err(()));
                                 break;
                             }
@@ -955,9 +974,8 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
                             advanced = true;
                         }
                         if advanced {
-                            if let Ok(mut exp) = window_gate_bg.0.lock() {
-                                *exp = expected;
-                            }
+                            let mut exp = window_gate_bg.0.lock().unwrap();
+                            *exp = expected;
                             window_gate_bg.1.notify_all();
                         }
                     }
@@ -968,7 +986,10 @@ fn spawn_parallel_bgzf(file: Arc<File>, file_len: u64, threads: usize) -> Parall
             }
             drop(pending);
             drop(res_rx);
-            window_gate_bg.1.notify_all();
+            {
+                let _g = window_gate_bg.0.lock().unwrap();
+                window_gate_bg.1.notify_all();
+            }
         });
 
         // All feeder and worker threads have now joined.
@@ -1730,6 +1751,7 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
         queue_cb.close();
         if let Ok(g) = active_front_cb.lock() {
             if let Some(slot) = g.as_ref() {
+                let _s = slot.mu.lock().unwrap();
                 slot.cvar.notify_all();
             }
         }
@@ -1768,6 +1790,7 @@ fn spawn_parallel_multimember(file: Arc<File>, file_len: u64, threads: usize) ->
                                 queue_w.close();
                                 if let Ok(g) = active_front_w.lock() {
                                     if let Some(front_slot) = g.as_ref() {
+                                        let _s = front_slot.mu.lock().unwrap();
                                         front_slot.cvar.notify_all();
                                     }
                                 }
@@ -2369,5 +2392,55 @@ mod tests {
         let mut out = Vec::new();
         let err = r.read_to_end(&mut out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multimember_partial_read_early_drop_with_parked_front_worker_never_deadlocks() {
+        // Real partial-read + early in-process drop regression:
+        // Front member inflates > 3 MiB (> FRONT_MAX_CHUNKS * 256 KiB = 2 MiB) so the front worker
+        // parks in slot.cvar.wait; consumer reads only 1 KiB, waits 50ms, and drops reader under 5s watchdog.
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let mut big = Vec::with_capacity(4 * 1024 * 1024);
+        for i in 0..45_000 {
+            let _ = write!(&mut big, ">r{i}\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n");
+        }
+        assert!(big.len() > 3 * 1024 * 1024);
+        let mut mm = Vec::new();
+        for _ in 0..3 {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&big).unwrap();
+            mm.extend_from_slice(&enc.finish().unwrap());
+        }
+        assert!(mm.len() > 128 * 1024);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("seqkit_fastgz_early_drop_{nanos}.fa.gz"));
+        std::fs::write(&path, &mm).unwrap();
+
+        let (done_tx, done_rx) = chan::bounded::<()>(1);
+        let path_t = path.clone();
+        let h = thread::spawn(move || {
+            for _ in 0..3 {
+                let f = File::open(&path_t).unwrap();
+                let mut r = open_fastgz_file(f, 4).unwrap();
+                let mut first = [0u8; 1024];
+                let n = r.read(&mut first).unwrap();
+                assert!(n > 0);
+                // Allow front worker to fill FRONT_MAX_CHUNKS and park on slot.cvar.wait.
+                thread::sleep(Duration::from_millis(40));
+                drop(r);
+            }
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "ParallelGzReader early partial-read drop deadlocked!"
+        );
+        h.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -5,7 +5,9 @@
 //! maintaining byte-for-byte parity with the general parser.
 
 use crate::fastx::Format;
-use crate::io::{is_gzip_path, OutputWriter};
+#[cfg(not(unix))]
+use crate::io::OutputWriter;
+use crate::io::is_gzip_path;
 use crate::seq_util::{guess_seq_type, SeqType};
 use crate::simd::{fasta_fx2tab_stream, fasta_stats_scan, SkFastaFx2TabState, SkFastaStatsState};
 use memchr::{memchr, memmem};
@@ -809,71 +811,118 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
     no_qual: bool,
     threads: usize,
 ) -> Result<bool, String> {
-    if files.len() != 1 || files[0] == "-" || (out_path != "-" && is_gzip_path(out_path)) {
-        return Ok(false);
-    }
-    let path = &files[0];
-
-    // Stat BEFORE opening so FIFOs and process substitutions are never opened twice.
-    let meta = std::fs::metadata(path).map_err(|e| format!("open {}: {}", path, e))?;
-    if !meta.is_file() {
+    if files.is_empty() || (out_path != "-" && is_gzip_path(out_path)) {
         return Ok(false);
     }
 
-    // Open once and rewind on the same descriptor if gzip.
-    let mut file = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-    let mut magic = [0u8; 2];
-    let mut magic_n = 0usize;
-    while magic_n < 2 {
-        match file.read(&mut magic[magic_n..]) {
-            Ok(0) => break,
-            Ok(n) => magic_n += n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("read {}: {}", path, e)),
+    // Pre-validate all inputs (stat BEFORE open so FIFOs/process-substs are never opened twice,
+    // and check first non-whitespace byte is '>' or empty before writing any output).
+    let mut probe_buf = vec![0u8; 4096];
+    let mut opened: Vec<(File, bool)> = Vec::with_capacity(files.len());
+    for path in files {
+        if path == "-" {
+            return Ok(false);
         }
-    }
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return Ok(false);
-    }
-
-    let mut in_buf = vec![0u8; STREAM_BUF_BYTES];
-    let is_gz = magic_n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
-    let (mut reader, first_n): (Box<dyn Read + Send>, usize) = if is_gz {
-        let mut gz_reader = crate::io::open_regular_file_reader(file, true, threads.max(1))?;
-        let n = read_full_block(&mut gz_reader, &mut in_buf)?;
-        (gz_reader, n)
-    } else {
-        let n = read_full_block(&mut file, &mut in_buf)?;
-        (Box::new(file), n)
-    };
-    if first_n == 0 {
-        let mut writer = OutputWriter::create_direct(out_path)?;
-        writer.flush().map_err(|e| format!("flush error: {}", e))?;
-        return Ok(true);
-    }
-    let mut first_pos = 0usize;
-    while first_pos < first_n && matches!(in_buf[first_pos], b'\n' | b'\r' | b' ' | b'\t') {
-        first_pos += 1;
-    }
-    if first_pos >= first_n || in_buf[first_pos] != b'>' {
-        return Ok(false);
+        let meta = std::fs::metadata(path).map_err(|e| format!("open {}: {}", path, e))?;
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let mut file = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+        let mut magic = [0u8; 2];
+        let mut magic_n = 0usize;
+        while magic_n < 2 {
+            match file.read(&mut magic[magic_n..]) {
+                Ok(0) => break,
+                Ok(n) => magic_n += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("read {}: {}", path, e)),
+            }
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return Ok(false);
+        }
+        let is_gz = magic_n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+        let pn = if is_gz {
+            let mut probe_r = crate::fastgz::FastGzStreamReader::new(io::BufReader::with_capacity(64 * 1024, &mut file));
+            let n = read_full_block(&mut probe_r, &mut probe_buf)?;
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return Ok(false);
+            }
+            n
+        } else {
+            let n = read_full_block(&mut file, &mut probe_buf)?;
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return Ok(false);
+            }
+            n
+        };
+        if pn > 0 {
+            let mut fp = 0usize;
+            while fp < pn && matches!(probe_buf[fp], b'\n' | b'\r' | b' ' | b'\t') {
+                fp += 1;
+            }
+            if fp >= pn || probe_buf[fp] != b'>' {
+                return Ok(false);
+            }
+        }
+        opened.push((file, is_gz));
     }
 
     #[cfg(unix)]
     let mut writer = DirectFdWriter::open(out_path)?;
     #[cfg(not(unix))]
     let mut writer = OutputWriter::create_direct(out_path)?;
-    let mut st = SkFastaFx2TabState::new(no_qual);
-    let mut pending_cr = false;
     let mut simd_out = vec![0u8; OUT_BUF_BYTES];
     let mut crlf_out = Vec::new();
-    let mut out_used = 0usize;
+    let mut in_buf = vec![0u8; STREAM_BUF_BYTES];
 
-    let mut process_slice = |slice: &[u8]| -> Result<(), String> {
-        if !pending_cr && memchr(b'\r', slice).is_none() {
-            let mut pos = 0usize;
-            while pos < slice.len() {
-                if simd_out.len() - out_used < 64 {
+    for (mut file, is_gz) in opened {
+        let (mut reader, first_n): (Box<dyn Read + Send>, usize) = if is_gz {
+            let mut gz_reader = crate::io::open_regular_file_reader(file, true, threads.max(1))?;
+            let n = read_full_block(&mut gz_reader, &mut in_buf)?;
+            (gz_reader, n)
+        } else {
+            let n = read_full_block(&mut file, &mut in_buf)?;
+            (Box::new(file), n)
+        };
+        if first_n == 0 {
+            continue;
+        }
+        let mut first_pos = 0usize;
+        while first_pos < first_n && matches!(in_buf[first_pos], b'\n' | b'\r' | b' ' | b'\t') {
+            first_pos += 1;
+        }
+        if first_pos >= first_n {
+            continue;
+        }
+
+        let mut st = SkFastaFx2TabState::new(no_qual);
+        let mut pending_cr = false;
+        let mut out_used = 0usize;
+
+        let mut process_slice = |slice: &[u8]| -> Result<(), String> {
+            if !pending_cr && memchr(b'\r', slice).is_none() {
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    if simd_out.len() - out_used < 64 {
+                        #[cfg(unix)]
+                        writer.write_all_bytes(&simd_out[..out_used])?;
+                        #[cfg(not(unix))]
+                        writer
+                            .write_all(&simd_out[..out_used])
+                            .map_err(|e| format!("write error: {}", e))?;
+                        out_used = 0;
+                    }
+                    let (consumed, written) =
+                        fasta_fx2tab_stream(&slice[pos..], &mut st, &mut simd_out[out_used..])?;
+                    out_used += written;
+                    pos += consumed;
+                    if consumed == 0 && written == 0 {
+                        break;
+                    }
+                }
+            } else {
+                if out_used > 0 {
                     #[cfg(unix)]
                     writer.write_all_bytes(&simd_out[..out_used])?;
                     #[cfg(not(unix))]
@@ -882,140 +931,123 @@ pub fn try_fast_fasta_fx2tab_stream_threads(
                         .map_err(|e| format!("write error: {}", e))?;
                     out_used = 0;
                 }
-                let (consumed, written) =
-                    fasta_fx2tab_stream(&slice[pos..], &mut st, &mut simd_out[out_used..])?;
-                out_used += written;
-                pos += consumed;
-                if consumed == 0 && written == 0 {
+                if crlf_out.capacity() < OUT_BUF_BYTES {
+                    crlf_out.reserve(OUT_BUF_BYTES);
+                }
+                format_fx2tab_crlf_block(slice, &mut st, &mut pending_cr, &mut crlf_out, &mut writer)?;
+                if !crlf_out.is_empty() {
+                    #[cfg(unix)]
+                    writer.write_all_bytes(&crlf_out)?;
+                    #[cfg(not(unix))]
+                    writer
+                        .write_all(&crlf_out)
+                        .map_err(|e| format!("write error: {}", e))?;
+                    crlf_out.clear();
+                }
+            }
+            Ok(())
+        };
+
+        if threads <= 1 {
+            let mut start = first_pos;
+            let mut n = first_n;
+            loop {
+                process_slice(&in_buf[start..n])?;
+                start = 0;
+                n = read_full_block(&mut reader, &mut in_buf)?;
+                if n == 0 {
                     break;
                 }
             }
         } else {
-            if out_used > 0 {
-                #[cfg(unix)]
-                writer.write_all_bytes(&simd_out[..out_used])?;
-                #[cfg(not(unix))]
-                writer
-                    .write_all(&simd_out[..out_used])
-                    .map_err(|e| format!("write error: {}", e))?;
-                out_used = 0;
-            }
-            if crlf_out.capacity() < OUT_BUF_BYTES {
-                crlf_out.reserve(OUT_BUF_BYTES);
-            }
-            format_fx2tab_crlf_block(slice, &mut st, &mut pending_cr, &mut crlf_out, &mut writer)?;
-            if !crlf_out.is_empty() {
-                #[cfg(unix)]
-                writer.write_all_bytes(&crlf_out)?;
-                #[cfg(not(unix))]
-                writer
-                    .write_all(&crlf_out)
-                    .map_err(|e| format!("write error: {}", e))?;
-                crlf_out.clear();
-            }
-        }
-        Ok(())
-    };
+            let (tx_data, rx_data) = crossbeam_channel::bounded::<Result<(Vec<u8>, usize), String>>(2);
+            let (tx_free, rx_free) = crossbeam_channel::bounded::<Vec<u8>>(3);
+            let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
+            let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
 
-    if threads <= 1 {
-        let mut start = first_pos;
-        let mut n = first_n;
-        loop {
-            process_slice(&in_buf[start..n])?;
-            start = 0;
-            n = read_full_block(&mut reader, &mut in_buf)?;
-            if n == 0 {
-                break;
-            }
-        }
-    } else {
-        // Overlap decompression/reading on a dedicated 2-slot double-buffered thread with
-        // streaming SIMD formatting and writes (total extra buffer <= 3 * 512 KiB = 1.5 MiB).
-        let (tx_data, rx_data) = crossbeam_channel::bounded::<Result<(Vec<u8>, usize), String>>(2);
-        let (tx_free, rx_free) = crossbeam_channel::bounded::<Vec<u8>>(3);
-        let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
-        let _ = tx_free.try_send(vec![0u8; STREAM_BUF_BYTES]);
-
-        let loop_res: Result<(), String> = std::thread::scope(|s| {
-            s.spawn(move || {
-                while let Ok(mut buf) = rx_free.recv() {
-                    if buf.len() != STREAM_BUF_BYTES {
-                        buf.resize(STREAM_BUF_BYTES, 0);
-                    }
-                    match read_full_block(&mut reader, &mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx_data.send(Ok((buf, n))).is_err() {
+            let first_buf = std::mem::replace(&mut in_buf, Vec::new());
+            let loop_res: Result<(), String> = std::thread::scope(|s| {
+                s.spawn(move || {
+                    while let Ok(mut buf) = rx_free.recv() {
+                        if buf.len() != STREAM_BUF_BYTES {
+                            buf.resize(STREAM_BUF_BYTES, 0);
+                        }
+                        match read_full_block(&mut reader, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx_data.send(Ok((buf, n))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx_data.send(Err(e));
                                 break;
                             }
                         }
-                        Err(e) => {
-                            let _ = tx_data.send(Err(e));
-                            break;
-                        }
                     }
+                });
+
+                if let Err(e) = process_slice(&first_buf[first_pos..first_n]) {
+                    drop(rx_data);
+                    drop(tx_free);
+                    return Err(e);
                 }
-            });
+                let _ = tx_free.try_send(first_buf);
 
-            if let Err(e) = process_slice(&in_buf[first_pos..first_n]) {
-                drop(rx_data);
-                drop(tx_free);
-                return Err(e);
-            }
-            let _ = tx_free.try_send(in_buf);
-
-            while let Ok(msg) = rx_data.recv() {
-                match msg {
-                    Ok((buf, n)) => {
-                        if let Err(e) = process_slice(&buf[..n]) {
+                while let Ok(msg) = rx_data.recv() {
+                    match msg {
+                        Ok((buf, n)) => {
+                            if let Err(e) = process_slice(&buf[..n]) {
+                                drop(rx_data);
+                                drop(tx_free);
+                                return Err(e);
+                            }
+                            let _ = tx_free.try_send(buf);
+                        }
+                        Err(e) => {
                             drop(rx_data);
                             drop(tx_free);
                             return Err(e);
                         }
-                        let _ = tx_free.try_send(buf);
-                    }
-                    Err(e) => {
-                        drop(rx_data);
-                        drop(tx_free);
-                        return Err(e);
                     }
                 }
+                drop(rx_data);
+                drop(tx_free);
+                Ok(())
+            });
+            in_buf = vec![0u8; STREAM_BUF_BYTES];
+            loop_res?;
+        }
+
+        if out_used > 0 {
+            #[cfg(unix)]
+            writer.write_all_bytes(&simd_out[..out_used])?;
+            #[cfg(not(unix))]
+            writer
+                .write_all(&simd_out[..out_used])
+                .map_err(|e| format!("write error: {}", e))?;
+        }
+
+        if st.have_record != 0 {
+            let mut tail = [0u8; 3];
+            let mut tlen = 0usize;
+            if st.in_header != 0 {
+                tail[tlen] = b'\t';
+                tlen += 1;
             }
-            drop(rx_data);
-            drop(tx_free);
-            Ok(())
-        });
-        loop_res?;
-    }
-
-    if out_used > 0 {
-        #[cfg(unix)]
-        writer.write_all_bytes(&simd_out[..out_used])?;
-        #[cfg(not(unix))]
-        writer
-            .write_all(&simd_out[..out_used])
-            .map_err(|e| format!("write error: {}", e))?;
-    }
-
-    if st.have_record != 0 {
-        let mut tail = [0u8; 3];
-        let mut tlen = 0usize;
-        if st.in_header != 0 {
-            tail[tlen] = b'\t';
+            if !no_qual {
+                tail[tlen] = b'\t';
+                tlen += 1;
+            }
+            tail[tlen] = b'\n';
             tlen += 1;
+            #[cfg(unix)]
+            writer.write_all_bytes(&tail[..tlen])?;
+            #[cfg(not(unix))]
+            writer
+                .write_all(&tail[..tlen])
+                .map_err(|e| format!("write error: {}", e))?;
         }
-        if !no_qual {
-            tail[tlen] = b'\t';
-            tlen += 1;
-        }
-        tail[tlen] = b'\n';
-        tlen += 1;
-        #[cfg(unix)]
-        writer.write_all_bytes(&tail[..tlen])?;
-        #[cfg(not(unix))]
-        writer
-            .write_all(&tail[..tlen])
-            .map_err(|e| format!("write error: {}", e))?;
     }
     writer.flush().map_err(|e| format!("flush error: {}", e))?;
     Ok(true)

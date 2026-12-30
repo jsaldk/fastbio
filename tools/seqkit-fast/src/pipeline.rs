@@ -176,6 +176,7 @@ where
                     Ok(None) => {}
                     Err(e) => {
                         set_err(cancel_r, err_r, e);
+                        let _g = wg_r.0.lock().unwrap();
                         wg_r.1.notify_all();
                         break;
                     }
@@ -184,6 +185,7 @@ where
                     Ok(r) => r,
                     Err(e) => {
                         set_err(cancel_r, err_r, e);
+                        let _g = wg_r.0.lock().unwrap();
                         wg_r.1.notify_all();
                         break;
                     }
@@ -205,6 +207,7 @@ where
                         Ok(None) => break,
                         Err(e) => {
                             set_err(cancel_r, err_r, e);
+                            let _g = wg_r.0.lock().unwrap();
                             wg_r.1.notify_all();
                             break 'files;
                         }
@@ -240,6 +243,7 @@ where
                     }
                     if let Err(e) = res {
                         set_err(cancel_w, err_w, e);
+                        let _g = wg_w.0.lock().unwrap();
                         wg_w.1.notify_all();
                         break;
                     }
@@ -248,6 +252,7 @@ where
                             Ok(gz) => gz,
                             Err(e) => {
                                 set_err(cancel_w, err_w, e);
+                                let _g = wg_w.0.lock().unwrap();
                                 wg_w.1.notify_all();
                                 break;
                             }
@@ -278,6 +283,7 @@ where
                 if !payload.is_empty() {
                     if let Err(e) = raw_out.write_all(&payload) {
                         set_err(&cancel, &first_err, format!("write error: {}", e));
+                        let _g = win_gate.0.lock().unwrap();
                         win_gate.1.notify_all();
                         break;
                     }
@@ -291,6 +297,7 @@ where
                     if !buf.is_empty() {
                         if let Err(e) = raw_out.write_all(&buf) {
                             set_err(&cancel, &first_err, format!("write error: {}", e));
+                            let _g = win_gate.0.lock().unwrap();
                             win_gate.1.notify_all();
                             break;
                         }
@@ -301,10 +308,11 @@ where
                     }
                     next_id += 1;
                 }
-                if let Ok(mut g) = win_gate.0.lock() {
+                {
+                    let mut g = win_gate.0.lock().unwrap();
                     *g = next_id;
+                    win_gate.1.notify_all();
                 }
-                win_gate.1.notify_all();
             } else {
                 pending.insert(id, payload);
             }
@@ -312,7 +320,11 @@ where
         // Drop rx_out explicitly BEFORE scope joins workers, unblocking any blocked tx_out.send()
         drop(rx_out);
         drop(tx_out_free);
-        win_gate.1.notify_all();
+        cancel.store(true, Ordering::Release);
+        {
+            let _g = win_gate.0.lock().unwrap();
+            win_gate.1.notify_all();
+        }
     });
 
     if let Some(err) = first_err.into_inner().unwrap() {

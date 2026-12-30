@@ -1012,5 +1012,19 @@ fn fx2tab_large_single_record_streams_exact_at_1t_and_4t() {
     assert!(so4.status.success(), "4t stats on >16 MiB single record failed/hung: {}", String::from_utf8_lossy(&so4.stderr));
     assert_eq!(so1.stdout, so4.stdout, "4t stats must match 1t byte-for-byte on >16 MiB single record");
 
+    // Multi-file simple streaming fx2tab across 2 large single-record FASTAs (Astra P1)
+    let fa_path2 = dir.join("chr2.fa");
+    fs::write(&fa_path2, &raw).unwrap();
+    let mut m1 = Command::new(bin_path());
+    m1.args(["fx2tab", "-j", "1", fa_path.to_str().unwrap(), fa_path2.to_str().unwrap()]);
+    let mo1 = run_with_timeout(m1, Duration::from_secs(20));
+    assert!(mo1.status.success(), "1t 2-file fx2tab failed: {}", String::from_utf8_lossy(&mo1.stderr));
+    let mut m4 = Command::new(bin_path());
+    m4.args(["fx2tab", "-j", "4", fa_path.to_str().unwrap(), fa_path2.to_str().unwrap()]);
+    let mo4 = run_with_timeout(m4, Duration::from_secs(20));
+    assert!(mo4.status.success(), "4t 2-file fx2tab failed: {}", String::from_utf8_lossy(&mo4.stderr));
+    assert_eq!(mo1.stdout.len(), o1.stdout.len() * 2);
+    assert_eq!(mo1.stdout, mo4.stdout, "4t 2-file streaming fx2tab must match 1t byte-for-byte");
+
     let _ = fs::remove_dir_all(&dir);
 }
