@@ -18,6 +18,9 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "experimental-stock-guide")]
+pub mod stock_guide;
+
 pub const GAP: u8 = 255;
 const PAD: usize = 24;
 const NEG_INF: f32 = -1.0e30;
@@ -1415,6 +1418,22 @@ fn refine_profile(
     Ok((prof, best_lddt))
 }
 
+fn experimental_or_standard_tree(db: &StructDb, opts: &MsaOpts) -> Result<GuideTree, String> {
+    #[cfg(feature = "experimental-stock-guide")]
+    if opts.guide_tree.is_none() {
+        if opts.device == DeviceMode::Gpu {
+            return Err("experimental stock guide requires CPU".into());
+        }
+        let (_, _, scores) = stock_guide::scores(db, opts)?;
+        return Ok(stock_guide::tree(&scores));
+    }
+    let dist = pairwise_distance_matrix(db, opts)?;
+    if opts.verbosity >= 3 {
+        eprintln!("Generating guide tree");
+    }
+    Ok(build_upgma_tree(dist))
+}
+
 pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, String> {
     let n = db.n();
     if n == 0 {
@@ -1450,11 +1469,7 @@ pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, Stri
         if opts.verbosity >= 3 {
             eprintln!("Performing initial all vs all alignments");
         }
-        let dist = pairwise_distance_matrix(db, opts)?;
-        if opts.verbosity >= 3 {
-            eprintln!("Generating guide tree");
-        }
-        build_upgma_tree(dist)
+        experimental_or_standard_tree(db, opts)?
     };
 
     let newick = tree.to_newick(&names);
@@ -1467,6 +1482,13 @@ pub fn run_structuremsa(db: &StructDb, opts: &MsaOpts) -> Result<MsaResult, Stri
         (p, Some(score))
     } else {
         (prof, None)
+    };
+
+    #[cfg(feature = "experimental-stock-guide")]
+    let prof = {
+        let mut p = prof;
+        stock_guide::order_rows(&tree, &mut p, n);
+        p
     };
 
     let aln_len = if prof.aa_rows.is_empty() {
@@ -1530,7 +1552,13 @@ pub fn write_msa_outputs(out_prefix: &str, db: &StructDb, res: &MsaResult) -> Re
         .map_err(|e| format!("failed to create '{}': {}", nw_path, e))?;
     nw_file
         .write_all(res.newick.as_bytes())
-        .and_then(|_| nw_file.write_all(b"\n"))
+        .and_then(|_| {
+            if cfg!(feature = "experimental-stock-guide") {
+                Ok(())
+            } else {
+                nw_file.write_all(b"\n")
+            }
+        })
         .map_err(|e| format!("write failed '{}': {}", nw_path, e))?;
     Ok(())
 }

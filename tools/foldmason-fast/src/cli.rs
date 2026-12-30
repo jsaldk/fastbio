@@ -337,6 +337,8 @@ fn cmd_createdb(args: &[String]) -> Result<(), String> {
 
     let inputs = &parsed.pos[..parsed.pos.len() - 1];
     let out_db = &parsed.pos[parsed.pos.len() - 1];
+    #[cfg(feature = "experimental-stock-ca")]
+    let parse_opts = ParseOpts { stock_diff16: coord_mode == 2, ..parse_opts };
     let db = load_structures(inputs, parse_opts, threads)?;
     write_foldseek_db(out_db, &db, coord_mode, write_lookup)?;
     Ok(())

@@ -98,6 +98,8 @@ pub struct EncodedChain {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseOpts {
+    #[cfg(feature = "experimental-stock-ca")]
+    pub stock_diff16: bool,
     pub chain_name_mode: u8,
     pub model_name_mode: u8,
     pub mask_bfactor_thr: f32,
@@ -106,6 +108,8 @@ pub struct ParseOpts {
 impl Default for ParseOpts {
     fn default() -> Self {
         ParseOpts {
+            #[cfg(feature = "experimental-stock-ca")]
+            stock_diff16: false,
             chain_name_mode: 0,
             model_name_mode: 0,
             mask_bfactor_thr: 0.0,
@@ -679,6 +683,10 @@ pub(crate) fn parse_structure_bytes_opts(
                 format!("{name} {title}")
             };
             let ca = if need_ca {
+                #[cfg(feature = "experimental-stock-ca")]
+                if opts.stock_diff16 {
+                    prepare_diff16(&mut ca64);
+                }
                 ca64.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect()
             } else {
                 Vec::new()
@@ -762,4 +770,45 @@ pub fn collect_input_files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     }
     files.sort();
     Ok(files)
+}
+
+// Stock Coordinate16::convertToDiff16 operates on doubles. Quantize only
+// after 3Di encoding and before the f32 conversion. Keep the unquantized
+// chain for the existing float fallback when any delta overflows.
+#[cfg(feature = "experimental-stock-ca")]
+fn prepare_diff16(ca: &mut [[f64; 3]]) {
+    let mut prev = [0i64; 3];
+    for (i, p) in ca.iter().enumerate() {
+        for a in 0..3 {
+            let q = (p[a] * 1000.).trunc();
+            // The existing writer rounds f32 coordinates to units of 0.001 Å.
+            // Avoid prequantizing if the intermediate representation is lossy.
+            if !q.is_finite()
+                || q < i32::MIN as f64
+                || q > i32::MAX as f64
+                || ((q / 1000.) as f32 as f64 * 1000.).round() != q
+                || (i > 0 && i16::try_from(q as i64 - prev[a]).is_err())
+            {
+                return;
+            }
+            prev[a] = q as i64;
+        }
+    }
+    for p in ca {
+        for x in p {
+            *x = (*x * 1000.).trunc() / 1000.;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "experimental-stock-ca"))]
+#[test]
+fn diff16_truncates_signed_double_before_cast_and_preserves_fallback() {
+    let mut ca = [[-4.023, 4.023, 0.0009]];
+    prepare_diff16(&mut ca);
+    assert_eq!(ca[0], [-4.022, 4.022, 0.0]);
+    let mut wide = [[-4.023, 4.023, 0.0009], [100.0, 0.0, 0.0]];
+    let orig = wide;
+    prepare_diff16(&mut wide);
+    assert_eq!(wide, orig);
 }

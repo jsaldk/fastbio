@@ -10,6 +10,10 @@
 - **Byte-exact determinism:** `CPU 1t == CPU 16t == CUDA 13 == CUDA 12 == CPU fallback` produce bit-identical `_aa.fa`, `_3di.fa`, and `.nw` outputs across GPUs (`L4`, `A5000`, `L40`) and CPUs.
 - **Fail-closed CLI:** unsupported FoldMason commands, invalid device flags, unsupported report modes, and `--device gpu` / `--gpu 1` without a visible CUDA device exit cleanly with status `1`.
 
+## Stock parity experiment
+
+See [CPU stock parity results and regression commands](STOCK_PARITY.md). Both Cargo features are off by default. The experiment reproduces the tested guide trees. Final alignments still differ.
+
 ## Build
 
 ```bash
