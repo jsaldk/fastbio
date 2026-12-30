@@ -193,7 +193,7 @@ pub fn fasta_fx2tab_stream(
     st: &mut SkFastaFx2TabState,
     out: &mut [u8],
 ) -> Result<(usize, usize), String> {
-    debug_assert!(out.len() >= 64);
+    assert!(out.len() >= 64, "fasta_fx2tab_stream requires out.len() >= 64");
     let mut in_consumed = 0usize;
     let mut out_written = 0usize;
     // SAFETY: data and out slices are valid for their lengths; out.len() >= 64 provides AVX2 slack.

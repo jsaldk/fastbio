@@ -1297,7 +1297,10 @@ impl MemberSlot {
         }
         self.cvar.notify_all();
         drop(inner);
-        budget.cvar.notify_all();
+        {
+            let _bg = budget.mu.lock().unwrap();
+            budget.cvar.notify_all();
+        }
     }
 
     fn push_chunk(
