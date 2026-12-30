@@ -90,6 +90,44 @@ fn simd_gapped_matches_scalar_blosum62_and_scaled() {
             }
         }
     }
+
+    // Randomized differential stress across band widths (0..220), internal dead-lane holes,
+    // and gap-cost combinations against the exact scalar reference.
+    let mut rng: u64 = 0x5EED_B1A5_7901_2026;
+    let mut next = || -> usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) as usize
+    };
+    for case in 0..200 {
+        let la = 1 + next() % 180;
+        let lb = 1 + next() % 200;
+        let a: Vec<u8> = (0..la).map(|_| 1 + (next() % 20) as u8).collect();
+        let mut b: Vec<u8> = (0..lb).map(|_| 1 + (next() % 20) as u8).collect();
+        // Inject homologous segments with occasional indels to exercise partial bands & score updates.
+        let copy_n = la.min(lb) / 2;
+        for (i, &aa) in a.iter().enumerate().take(copy_n) {
+            if next() % 3 != 0 {
+                let bi = (i + (case % 5)).min(lb - 1);
+                b[bi] = aa;
+            }
+        }
+        let rev = (case & 1) as i32;
+        let (go, ge) = [(11, 1), (9, 2), (7, 2), (12, 1)][case % 4];
+        let xdrop = [15, 22, 38, 65][case % 4];
+        let g_simd = unsafe {
+            bp_semi_gapped_dispatch(
+                a.as_ptr(), la as i32, b.as_ptr(), lb as i32,
+                rev, m8_ptr, m32_ptr, go, ge, xdrop, db1.as_mut_ptr(), dg1.as_mut_ptr(),
+            )
+        };
+        let g_scal = unsafe {
+            bp_semi_gapped_scalar(
+                a.as_ptr(), la as i32, b.as_ptr(), lb as i32,
+                rev, m8_ptr, m32_ptr, go, ge, xdrop, db2.as_mut_ptr(), dg2.as_mut_ptr(),
+            )
+        };
+        assert_eq!(g_simd, g_scal, "random semi_gapped mismatch case={case} la={la} lb={lb} rev={rev} go={go} ge={ge} xdrop={xdrop}");
+    }
 }
 
 #[test]

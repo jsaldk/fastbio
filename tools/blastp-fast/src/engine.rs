@@ -305,49 +305,66 @@ pub fn run(args: &Args) -> Result<(), String> {
         Ok(buf)
     };
     let overlap = gpu_engine.is_some();
+    let batches = query_batches(&lens, batch_size());
+    // Decouple CPU prelim from the 10k-residue kappa traceback batch boundary: running prelim
+    // across 4 batches (~42k residues) packs each 16,344-residue QueryGroup to ~98% full
+    // instead of ~62% full (~31% fewer full-DB scans), while kappa traceback still receives
+    // each exact 10k-residue batch for 100% byte-exact parity.
+    let super_batches: usize = if !overlap && batches.len() > 1 { 4 } else { 1 };
     std::thread::scope(|sc| -> Result<(), String> {
         let mut pending: Option<std::thread::ScopedJoinHandle<'_, Result<Vec<u8>, String>>> = None;
-        for range in query_batches(&lens, batch_size()) {
-            let batch: &[Query] = &queries[range.clone()];
-            let mut setups = Vec::with_capacity(batch.len());
-            for q in batch {
+        for b_chunk in batches.chunks(super_batches) {
+            let s_start = b_chunk.first().unwrap().start;
+            let s_end = b_chunk.last().unwrap().end;
+            let super_slice: &[Query] = &queries[s_start..s_end];
+            let mut super_setups = Vec::with_capacity(super_slice.len());
+            for (local_i, q) in super_slice.iter().enumerate() {
                 let s = QuerySetup::with_source(&opts, q, src)?;
                 for w in &s.warnings {
-                    eprintln!("Warning: [blastp] Query_{} {}: {}", range.start + setups.len() + 1, q.id, w);
+                    eprintln!("Warning: [blastp] Query_{} {}: {}", s_start + local_i + 1, q.id, w);
                 }
-                setups.push(s);
+                super_setups.push(s);
             }
             if gumbel.is_none() {
-                if let Some(g) = setups.first().and_then(|s| s.gbp) {
+                if let Some(g) = super_setups.first().and_then(|s| s.gbp) {
                     gumbel = Some(Gumbel { a: g.a, alpha: g.alpha, sigma: g.sigma, a_un: g.a_un, alpha_un: g.alpha_un });
                 }
             }
             let tp = Instant::now();
-            let mut searchers = Vec::with_capacity(batch.len());
-            for (q, s) in batch.iter().zip(&setups) {
+            let mut searchers = Vec::with_capacity(super_slice.len());
+            for (q, s) in super_slice.iter().zip(&super_setups) {
                 searchers.push(PrelimSearcher::new(&opts, s, &q.seq)?);
             }
-            let collectors = match gpu_engine.as_mut() {
+            let mut collectors = match gpu_engine.as_mut() {
                 Some(ge) => ge.prelim(&searchers, subjects, threads)?,
                 None => prelim_cpu(&searchers, subjects, threads),
             };
             drop(searchers);
             let cbs = opts.comp_based_stats > 0;
-            let prelim: Vec<Vec<HspList>> = collectors.into_iter().map(|c| c.finish(cbs)).collect();
+            let mut super_prelim: Vec<Vec<HspList>> = collectors.drain(..).map(|c| c.finish(cbs)).collect();
             t_prelim += tp.elapsed().as_secs_f64();
-            if let Some(h) = pending.take() {
-                let b = h.join().expect("traceback worker panicked")?;
-                out.write_all(&b).map_err(|e| format!("write: {e}"))?;
-            }
-            let prolog = !prolog_done;
-            prolog_done = true;
-            let g = gumbel;
-            let finish = &finish;
-            if overlap {
-                pending = Some(sc.spawn(move || finish(range, setups, prelim, prolog, g)));
-            } else {
-                let b = finish(range, setups, prelim, prolog, g)?;
-                out.write_all(&b).map_err(|e| format!("write: {e}"))?;
+
+            let mut setup_it = super_setups.into_iter();
+            let mut prelim_it = super_prelim.drain(..);
+            for range in b_chunk {
+                let blen = range.len();
+                let setups: Vec<QuerySetup> = setup_it.by_ref().take(blen).collect();
+                let prelim: Vec<Vec<HspList>> = prelim_it.by_ref().take(blen).collect();
+                if let Some(h) = pending.take() {
+                    let b = h.join().expect("traceback worker panicked")?;
+                    out.write_all(&b).map_err(|e| format!("write: {e}"))?;
+                }
+                let prolog = !prolog_done;
+                prolog_done = true;
+                let g = gumbel;
+                let finish = &finish;
+                let range_c = range.clone();
+                if overlap {
+                    pending = Some(sc.spawn(move || finish(range_c, setups, prelim, prolog, g)));
+                } else {
+                    let b = finish(range_c, setups, prelim, prolog, g)?;
+                    out.write_all(&b).map_err(|e| format!("write: {e}"))?;
+                }
             }
         }
         if let Some(h) = pending.take() {

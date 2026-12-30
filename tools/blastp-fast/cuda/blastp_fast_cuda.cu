@@ -29,14 +29,14 @@
 #define RESTRICT_SIZE 10
 #define HSP_MAX_WINDOW 11
 #define LONG_SUBJ_LEN 32000
-#define SMEM_DIAG_MAX 4096
+#define SMEM_DIAG_MAX 8192
 #define DIAG_PENDING 0x7FFFu
 #define SUBJ_CHUNK 64
 #define SUBJ_CHUNK_LONG 2
 #define FULL_MASK 0xffffffffu
 
 #define GAPPED_BLOCK 128
-#define GAPPED_RING 48
+#define GAPPED_RING 64
 #define WIDE_BLOCK 128
 #define WIDE_RING 512
 #define MID_BLOCK 64
@@ -241,12 +241,15 @@ __device__ __forceinline__ int extend_left_t(const MatT* __restrict__ m, const u
   int n = min(s_off, q_off);
   int best_i = n + 1;
   int score = maxscore;
-  const uint8_t* sp = s + s_off - n;
-  const uint8_t* qp = q + q_off - n;
-  for (int i = n; i >= 0; i--) {
-    score += mat_score(m, qp[i], sp[i]);
-    if (score > maxscore) { maxscore = score; best_i = i; }
-    if ((maxscore - score) >= dropoff) break;
+  int limit = maxscore - dropoff;
+  if (n >= 0) {
+    const uint8_t* sp = s + s_off - n;
+    const uint8_t* qp = q + q_off - n;
+    for (int i = n; i >= 0; i--) {
+      score += mat_score(m, __ldg(qp + i), __ldg(sp + i));
+      if (score > maxscore) { maxscore = score; limit = score - dropoff; best_i = i; }
+      else if (score <= limit) break;
+    }
   }
   *length = n - best_i + 1;
   return maxscore;
@@ -260,13 +263,17 @@ __device__ __forceinline__ int extend_right_t(const MatT* __restrict__ m, const 
   int n = min(slen - s_off, qlen - q_off);
   int best_i = -1;
   int score = maxscore;
-  const uint8_t* sp = s + s_off;
-  const uint8_t* qp = q + q_off;
-  int i;
-  for (i = 0; i < n; i++) {
-    score += mat_score(m, qp[i], sp[i]);
-    if (score > maxscore) { maxscore = score; best_i = i; }
-    if (score <= 0 || (maxscore - score) >= dropoff) break;
+  int limit = maxscore - dropoff;
+  if (limit < 0) limit = 0;
+  int i = 0;
+  if (n > 0) {
+    const uint8_t* sp = s + s_off;
+    const uint8_t* qp = q + q_off;
+    for (; i < n; i++) {
+      score += mat_score(m, __ldg(qp + i), __ldg(sp + i));
+      if (score > maxscore) { maxscore = score; limit = score - dropoff; if (limit < 0) limit = 0; best_i = i; }
+      else if (score <= limit) break;
+    }
   }
   *length = best_i + 1;
   *s_last_off = s_off + i;
@@ -280,9 +287,20 @@ __device__ __forceinline__ int extend_two_hit_t(const MatT* __restrict__ m, cons
                                                 int dropoff, int* hsp_q, int* hsp_s, int* hsp_len,
                                                 int word_size, bool* right_extend, int* s_last_off) {
   int left_d = 0, right_d = 0, left_score = 0, right_score = 0, score = 0;
-  for (int i = 0; i < word_size; i++) {
-    score += mat_score(m, q[q_right_off + i], s[s_right_off + i]);
-    if (score > left_score) { left_score = score; right_d = i + 1; }
+  if (word_size == 3) {
+    const uint8_t* qp = q + q_right_off;
+    const uint8_t* sp = s + s_right_off;
+    score = mat_score(m, __ldg(qp), __ldg(sp));
+    if (score > 0) { left_score = score; right_d = 1; }
+    score += mat_score(m, __ldg(qp + 1), __ldg(sp + 1));
+    if (score > left_score) { left_score = score; right_d = 2; }
+    score += mat_score(m, __ldg(qp + 2), __ldg(sp + 2));
+    if (score > left_score) { right_d = 3; }
+  } else {
+    for (int i = 0; i < word_size; i++) {
+      score += mat_score(m, __ldg(q + q_right_off + i), __ldg(s + s_right_off + i));
+      if (score > left_score) { left_score = score; right_d = i + 1; }
+    }
   }
   q_right_off += right_d;
   s_right_off += right_d;
@@ -308,8 +326,9 @@ __device__ __forceinline__ int extend_two_hit_t(const MatT* __restrict__ m, cons
 struct WarpExtQ {
   int32_t oid[32];
   int32_t seq[32];
+  int32_t qi[32];
   uint16_t so[32];
-  uint16_t qc[32];
+  uint16_t qo[32];
   uint16_t dc[32];
   uint16_t lh[32];
   uint16_t diag_off[32];
@@ -319,9 +338,6 @@ struct WarpExtQ {
 struct FlushEnv {
   const QueryDesc* qd;
   const uint8_t* qbytes;
-  const uint16_t* qc2m16;
-  const int32_t* qc2m32;
-  const int32_t* minfo;
   const uint8_t* res;
   const int64_t* starts;
   const int32_t* lens;
@@ -330,7 +346,6 @@ struct FlushEnv {
   int* overflow;
   int max_out;
   int ws;
-  int use16;
 };
 
 // Taking only 6 scalar/pointer args (all loop-invariant ptrs live in sm_env) keeps
@@ -344,20 +359,17 @@ __device__ __noinline__ void flush_warp_ext_q(
   if (lane < q_cnt) {
     const int oid = wq->oid[lane];
     const int so = (int)wq->so[lane];
-    const int qc = (int)wq->qc[lane];
+    const int qo = (int)wq->qo[lane];
     const int dc = (int)wq->dc[lane];
     const int lh = (int)wq->lh[lane];
     const int doff = (int)wq->diag_off[lane];
     const int sid = (int)wq->sub_id[lane];
     const int seq = wq->seq[lane];
+    const int qi = wq->qi[lane];
     const int ws = env->ws;
-    const int mem = env->use16 ? (int)__ldg(env->qc2m16 + qc) : __ldg(env->qc2m32 + qc);
-    const int q0 = __ldg(env->minfo + 2 * mem);
-    const int qi = __ldg(env->minfo + 2 * mem + 1);
     const QueryDesc d = env->qd[qi];
-    const int qo = qc - q0;
-    const uint8_t* s = env->res + env->starts[oid];
-    const int slen = env->lens[oid];
+    const uint8_t* s = env->res + __ldg(env->starts + oid);
+    const int slen = __ldg(env->lens + oid);
     int hq, hs, hl, slast;
     bool rext;
     const int score = extend_two_hit_t(sm_matrix, s, slen, env->qbytes + d.query_off, d.qlen,
@@ -455,12 +467,6 @@ __global__ void k_word_hits_subwarp(
       uint32_t* wdiag32 = reinterpret_cast<uint32_t*>(warp_diag);
       const int total_w = NSUB * half_w;
       for (int k = lane; k < total_w; k += 32) wdiag32[k] = 0;
-      if (lane == 0) {
-        env->qc2m16 = reinterpret_cast<const uint16_t*>(lblob + G.qc2m_off);
-        env->qc2m32 = lblob + G.qc2m_off;
-        env->minfo = lblob + G.minfo_off;
-        env->use16 = G.use_u16;
-      }
       diag_offset = window;
       cur_g = g;
       __syncwarp();
@@ -521,11 +527,29 @@ __global__ void k_word_hits_subwarp(
 
       const int p = base + sub_lane;
       int a_l = 0, b_l = 0;
-      if (oid >= 0 && p <= last) {
-        int index = ((int)s[p] << 10) | ((int)s[p + 1] << 5) | (int)s[p + 2];
-        if (__ldg(pv + (index >> 5)) & (1u << (index & 31))) {
-          a_l = __ldg(cstart + index);
-          b_l = __ldg(cstart + index + 1);
+      if constexpr (SUBW == 32) {
+        int c0 = (oid >= 0 && p < slen) ? (int)__ldg(s + p) : 0;
+        int c1 = __shfl_down_sync(FULL_MASK, c0, 1);
+        int c2 = __shfl_down_sync(FULL_MASK, c0, 2);
+        if (lane == 30 && oid >= 0 && p + 2 < slen) c2 = (int)__ldg(s + p + 2);
+        if (lane == 31 && oid >= 0 && p + 2 < slen) {
+          c1 = (int)__ldg(s + p + 1);
+          c2 = (int)__ldg(s + p + 2);
+        }
+        if (oid >= 0 && p <= last) {
+          int index = (c0 << 10) | (c1 << 5) | c2;
+          if (__ldg(pv + (index >> 5)) & (1u << (index & 31))) {
+            a_l = __ldg(cstart + index);
+            b_l = __ldg(cstart + index + 1);
+          }
+        }
+      } else {
+        if (oid >= 0 && p <= last) {
+          int index = ((int)__ldg(s + p) << 10) | ((int)__ldg(s + p + 1) << 5) | (int)__ldg(s + p + 2);
+          if (__ldg(pv + (index >> 5)) & (1u << (index & 31))) {
+            a_l = __ldg(cstart + index);
+            b_l = __ldg(cstart + index + 1);
+          }
         }
       }
       unsigned m_all = __ballot_sync(FULL_MASK, a_l < b_l);
@@ -554,13 +578,13 @@ __global__ void k_word_hits_subwarp(
             dc = (qc - so) & G.diag_mask;
             v = diag[dc];
           }
-          if (__any_sync(FULL_MASK, active && v == DIAG_PENDING)) {
+          if (q_cnt > 0 && __any_sync(FULL_MASK, active && v == DIAG_PENDING)) {
             flush_warp_ext_q(wq, q_cnt, sm_matrix, env, warp_diag, diag_words);
             q_cnt = 0;
             if (active) v = diag[dc];
           }
           bool is_trig = false;
-          int last_hit = 0;
+          int last_hit = 0, trig_qi = 0, trig_qo = 0;
           if (active) {
             if (v <= thresh) {
               diag[dc] = s_abs16;
@@ -575,6 +599,8 @@ __global__ void k_word_hits_subwarp(
                 diag[dc] = s_abs16;
               } else if (diff >= ws) {
                 is_trig = true;
+                trig_qi = __ldg(minfo + 2 * mem + 1);
+                trig_qo = qc - q0;
               }
             }
           }
@@ -589,8 +615,9 @@ __global__ void k_word_hits_subwarp(
               int pos = q_cnt + __popc(tmask & ((1u << lane) - 1u));
               wq->oid[pos] = oid;
               wq->seq[pos] = e - a;
+              wq->qi[pos] = trig_qi;
               wq->so[pos] = (uint16_t)so;
-              wq->qc[pos] = (uint16_t)qc;
+              wq->qo[pos] = (uint16_t)trig_qo;
               wq->dc[pos] = (uint16_t)dc;
               wq->lh[pos] = (uint16_t)last_hit;
               wq->diag_off[pos] = (uint16_t)diag_offset;
@@ -843,7 +870,7 @@ static int launch_subwarp_stage1(
   };
   if (calc_smem(1) > optin) return 1;
   int best_warps = 1, best_active = 0, best_blocks = 1;
-  const int candidates[] = {8, 6, 4, 3, 2, 1};
+  const int candidates[] = {16, 12, 10, 8, 6, 4, 3, 2, 1};
   for (int w : candidates) {
     size_t sm = calc_smem(w);
     if (sm > optin) continue;
@@ -889,10 +916,10 @@ EXPORT int bp_cuda_word_hits(int g_lo, int g_hi, int oid_lo, int oid_hi, InitHit
   const GroupDesc* d_gd = (const GroupDesc*)(qbase + g_gd_off);
   const int32_t* d_lblob = (const int32_t*)s_lookup.p;
 
-  int req_subw = 8;
+  int req_subw = (diag_words >= 2048) ? 32 : 8;
   if (const char* ev = getenv("BLASTP_FAST_GPU_SUBW")) {
     int v = atoi(ev);
-    if (v == 4 || v == 8 || v == 32) req_subw = v;
+    if (v == 4 || v == 8 || v == 16 || v == 32) req_subw = v;
   }
 
   int launched_smem = 0;
@@ -907,7 +934,7 @@ EXPORT int bp_cuda_word_hits(int g_lo, int g_hi, int oid_lo, int oid_hi, InitHit
                                               oid_hi, diag_words, d_work, (InitHit*)s_out.p,
                                               max_out, d_nout, d_ovf);
     }
-    if (rc == 1 && req_subw != 32) {
+    if (rc == 1 && req_subw <= 8) {
       rc = g_mat_fits_i8
           ? launch_subwarp_stage1<int8_t, 8>(d_qd, d_qblob, d_gd, g_lo, g_hi, d_lblob, oid_lo,
                                              oid_hi, diag_words, d_work, (InitHit*)s_out.p, max_out,
@@ -915,6 +942,15 @@ EXPORT int bp_cuda_word_hits(int g_lo, int g_hi, int oid_lo, int oid_hi, InitHit
           : launch_subwarp_stage1<int32_t, 8>(d_qd, d_qblob, d_gd, g_lo, g_hi, d_lblob, oid_lo,
                                               oid_hi, diag_words, d_work, (InitHit*)s_out.p,
                                               max_out, d_nout, d_ovf);
+    }
+    if (rc == 1 && req_subw <= 16) {
+      rc = g_mat_fits_i8
+          ? launch_subwarp_stage1<int8_t, 16>(d_qd, d_qblob, d_gd, g_lo, g_hi, d_lblob, oid_lo,
+                                              oid_hi, diag_words, d_work, (InitHit*)s_out.p, max_out,
+                                              d_nout, d_ovf)
+          : launch_subwarp_stage1<int32_t, 16>(d_qd, d_qblob, d_gd, g_lo, g_hi, d_lblob, oid_lo,
+                                               oid_hi, diag_words, d_work, (InitHit*)s_out.p,
+                                               max_out, d_nout, d_ovf);
     }
     if (rc == 1) {
       rc = g_mat_fits_i8
@@ -1006,7 +1042,6 @@ EXPORT int bp_cuda_word_hits(int g_lo, int g_hi, int oid_lo, int oid_hi, InitHit
     }
   }
 
-  CK(cudaDeviceSynchronize(), "word_hits sync");
   int host_n = 0, host_ovf = 0;
   CK(cudaMemcpy(&host_n, d_nout, 4, cudaMemcpyDeviceToHost), "read n_out");
   CK(cudaMemcpy(&host_ovf, d_ovf, 4, cudaMemcpyDeviceToHost), "read overflow");
@@ -1054,7 +1089,7 @@ struct SmemShortRing {
   short2* buf;
   int tid;
   __device__ __forceinline__ int slot(int idx) const {
-    return (idx % GAPPED_RING) * GAPPED_BLOCK + tid;
+    return (idx & (GAPPED_RING - 1)) * GAPPED_BLOCK + tid;
   }
   __device__ __forceinline__ int2 load(int idx) const {
     short2 c = buf[slot(idx)];
@@ -1134,11 +1169,12 @@ __device__ bool semi_gapped_t(const MatT* __restrict__ m, const uint8_t* __restr
   }
   int b_size = i;
   int best_score = 0;
+  int cutoff = -x_dropoff;
   int first_b_index = 0;
   const int b_increment = reverse_sequence ? -1 : 1;
 
   for (int a_index = 1; a_index <= M; a_index++) {
-    const uint8_t ac = reverse_sequence ? A[M - a_index] : A[a_index];
+    const uint8_t ac = reverse_sequence ? __ldg(A + M - a_index) : __ldg(A + a_index);
     const MatT* matrix_row = m + ((unsigned)ac << 5);
     const uint8_t* b_ptr = reverse_sequence ? &B[N - first_b_index] : &B[first_b_index];
     score = MININT_DP;
@@ -1148,16 +1184,17 @@ __device__ bool semi_gapped_t(const MatT* __restrict__ m, const uint8_t* __restr
       b_ptr += b_increment;
       int2 cell = ring.load(b_index);
       int score_gap_col = cell.y;
-      int next_score = cell.x + (int)matrix_row[*b_ptr];
+      int next_score = cell.x + (int)matrix_row[__ldg(b_ptr)];
       if (score < score_gap_col) score = score_gap_col;
       if (score < score_gap_row) score = score_gap_row;
-      if (best_score - score > x_dropoff) {
+      if (score < cutoff) {
         if (b_index == first_b_index) first_b_index++;
         else ring.store_best(b_index, MININT_DP);
       } else {
         last_b_index = b_index;
         if (score > best_score) {
           best_score = score;
+          cutoff = score - x_dropoff;
           *a_offset = a_index;
           *b_offset = b_index;
           if (!ring.check_score(best_score)) return false;
@@ -1174,7 +1211,7 @@ __device__ bool semi_gapped_t(const MatT* __restrict__ m, const uint8_t* __restr
     if (last_b_index < b_size - 1) {
       b_size = last_b_index + 1;
     } else {
-      while (score_gap_row >= (best_score - x_dropoff) && b_size <= N) {
+      while (score_gap_row >= cutoff && b_size <= N) {
         if (!ring.check_width(first_b_index, b_size)) return false;
         ring.store(b_size, score_gap_row, score_gap_row - gap_open_extend);
         score_gap_row -= gap_extend;
@@ -1215,29 +1252,32 @@ __device__ bool restricted_gapped_t(const MatT* __restrict__ m, const uint8_t* _
   }
   int b_size = i;
   int best_score = 0;
+  int cutoff = -x_dropoff;
   int first_b_index = 0;
   int b_gap = 0;
   const int b_increment = reverse_sequence ? -1 : 1;
+  int a_mod = 0;
 
   for (int a_index = 1; a_index <= M; a_index++) {
-    const uint8_t ac = reverse_sequence ? A[M - a_index] : A[a_index];
+    if (++a_mod == RESTRICT_SIZE) a_mod = 0;
+    const uint8_t ac = reverse_sequence ? __ldg(A + M - a_index) : __ldg(A + a_index);
     const MatT* matrix_row = m + ((unsigned)ac << 5);
     const uint8_t* b_ptr = reverse_sequence ? &B[N - first_b_index] : &B[first_b_index];
     score = MININT_DP;
     int score_gap_row = MININT_DP;
     int last_b_index = first_b_index;
-    if (a_index % RESTRICT_SIZE != 0) {
+    if (a_mod != 0) {
       for (int b_index = first_b_index; b_index < b_size; b_index++) {
         b_ptr += b_increment;
-        int next_score = ring.load_best(b_index) + (int)matrix_row[*b_ptr];
+        int next_score = ring.load_best(b_index) + (int)matrix_row[__ldg(b_ptr)];
         if (b_index != b_gap) {
-          if (best_score - score > x_dropoff) {
+          if (score < cutoff) {
             ring.store_best(b_index, MININT_DP);
             if (b_index == first_b_index) first_b_index++;
           } else {
             last_b_index = b_index;
             if (score > best_score) {
-              best_score = score; *a_offset = a_index; *b_offset = b_index;
+              best_score = score; cutoff = score - x_dropoff; *a_offset = a_index; *b_offset = b_index;
               if (!ring.check_score(best_score)) return false;
             }
             ring.store_best(b_index, score);
@@ -1246,13 +1286,13 @@ __device__ bool restricted_gapped_t(const MatT* __restrict__ m, const uint8_t* _
           b_gap += RESTRICT_SIZE;
           int score_gap_col = ring.load_gap(b_index);
           if (score < score_gap_col) score = score_gap_col;
-          if (best_score - score > x_dropoff) {
+          if (score < cutoff) {
             ring.store_best(b_index, MININT_DP);
             if (b_index == first_b_index) first_b_index++;
           } else {
             last_b_index = b_index;
             if (score > best_score) {
-              best_score = score; *a_offset = a_index; *b_offset = b_index;
+              best_score = score; cutoff = score - x_dropoff; *a_offset = a_index; *b_offset = b_index;
               if (!ring.check_score(best_score)) return false;
             }
             score_gap_col -= gap_extend;
@@ -1265,16 +1305,16 @@ __device__ bool restricted_gapped_t(const MatT* __restrict__ m, const uint8_t* _
     } else {
       for (int b_index = first_b_index; b_index < b_size; b_index++) {
         b_ptr += b_increment;
-        int next_score = ring.load_best(b_index) + (int)matrix_row[*b_ptr];
+        int next_score = ring.load_best(b_index) + (int)matrix_row[__ldg(b_ptr)];
         if (b_index != b_gap) {
           if (score < score_gap_row) score = score_gap_row;
-          if (best_score - score > x_dropoff) {
+          if (score < cutoff) {
             ring.store_best(b_index, MININT_DP);
             if (b_index == first_b_index) first_b_index++;
           } else {
             last_b_index = b_index;
             if (score > best_score) {
-              best_score = score; *a_offset = a_index; *b_offset = b_index;
+              best_score = score; cutoff = score - x_dropoff; *a_offset = a_index; *b_offset = b_index;
               if (!ring.check_score(best_score)) return false;
             }
             score_gap_row -= gap_extend;
@@ -1286,13 +1326,13 @@ __device__ bool restricted_gapped_t(const MatT* __restrict__ m, const uint8_t* _
           int score_gap_col = ring.load_gap(b_index);
           if (score < score_gap_col) score = score_gap_col;
           if (score < score_gap_row) score = score_gap_row;
-          if (best_score - score > x_dropoff) {
+          if (score < cutoff) {
             ring.store_best(b_index, MININT_DP);
             if (b_index == first_b_index) first_b_index++;
           } else {
             last_b_index = b_index;
             if (score > best_score) {
-              best_score = score; *a_offset = a_index; *b_offset = b_index;
+              best_score = score; cutoff = score - x_dropoff; *a_offset = a_index; *b_offset = b_index;
               if (!ring.check_score(best_score)) return false;
             }
             score_gap_row -= gap_extend;
@@ -1314,7 +1354,7 @@ __device__ bool restricted_gapped_t(const MatT* __restrict__ m, const uint8_t* _
     if (last_b_index < b_size - 1) {
       b_size = last_b_index + 1;
     } else {
-      while (score_gap_row >= (best_score - x_dropoff) && b_size <= N) {
+      while (score_gap_row >= cutoff && b_size <= N) {
         if (!ring.check_width(first_b_index, b_size)) return false;
         ring.store(b_size, score_gap_row, score_gap_row - gap_open_extend);
         score_gap_row -= gap_extend;
