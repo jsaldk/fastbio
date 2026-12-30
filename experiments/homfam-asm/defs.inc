@@ -10,6 +10,7 @@
 .equ SYS_fstat,       5
 .equ SYS_mmap,        9
 .equ SYS_munmap,      11
+.equ SYS_sched_yield, 24
 .equ SYS_mremap,      25
 .equ SYS_madvise,     28
 .equ SYS_clone,       56
