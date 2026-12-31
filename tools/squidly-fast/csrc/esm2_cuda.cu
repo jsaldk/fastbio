@@ -5,6 +5,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
+#ifdef FASTBIO_EXACT_TUNE
+#include <fastbio_probe.cuh>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -673,6 +676,9 @@ struct Esm2GemmPlan {
     cublasLtMatrixLayout_t c_layout = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool has_algo = false;
+#ifdef FASTBIO_EXACT_TUNE
+    mutable fb_probe::Plan probe;
+#endif
 
     void destroy() {
         if (desc) cublasLtMatmulDescDestroy(desc);
@@ -727,6 +733,9 @@ struct Esm2GemmPlan {
             return (s == CUBLAS_STATUS_SUCCESS) ? CUBLAS_STATUS_NOT_SUPPORTED : s;
         }
         algo = results[0].algo;
+#ifdef FASTBIO_EXACT_TUNE
+        int natural = 0;
+#endif
         has_algo = true;
 
         if (returned > 1 && tune_B && tune_A && tune_C && workspace) {
@@ -758,11 +767,20 @@ struct Esm2GemmPlan {
                 if (ms < best_ms) {
                     best_ms = ms;
                     algo = results[i].algo;
+#ifdef FASTBIO_EXACT_TUNE
+                    natural = i;
+#endif
                 }
             }
             cudaEventDestroy(ev0);
             cudaEventDestroy(ev1);
         }
+#ifdef FASTBIO_EXACT_TUNE
+        const bool fixed = fb_probe::flag("FASTBIO_EXACT_FIXED_FIRST");
+        if (fixed) algo = results[0].algo;
+        if (!fb_probe::report_incumbent(algo, natural, M, N, K, fixed))
+            return CUBLAS_STATUS_INTERNAL_ERROR;
+#endif
         return CUBLAS_STATUS_SUCCESS;
     }
 
@@ -774,6 +792,11 @@ struct Esm2GemmPlan {
         void *workspace,
         cudaStream_t stream
     ) const {
+#ifdef FASTBIO_EXACT_TUNE
+        if (probe.pending && !probe.select(*this, handle, B_nk, A_mk, C_mn,
+                                            workspace, ESM2_CUBLAS_WS_BYTES, stream))
+            return CUBLAS_STATUS_EXECUTION_FAILED;
+#endif
         float alpha = 1.0f, beta = 0.0f;
         return cublasLtMatmul(
             handle, desc, &alpha,
@@ -782,6 +805,9 @@ struct Esm2GemmPlan {
             &beta,
             C_mn, c_layout,
             C_mn, c_layout,
+#ifdef FASTBIO_EXACT_TUNE
+            probe.use_winner ? &probe.winner :
+#endif
             has_algo ? &algo : nullptr,
             workspace, ESM2_CUBLAS_WS_BYTES,
             stream
@@ -1050,6 +1076,9 @@ Esm2CudaEngine *esm2_cuda_create(
     ESM2_CUDA_RET_NULL(cudaSetDevice(device_id));
     cudaDeviceProp prop{};
     ESM2_CUDA_RET_NULL(cudaGetDeviceProperties(&prop, device_id));
+#ifdef FASTBIO_EXACT_TUNE
+    if (!fb_probe::report_device(prop, device_id)) return nullptr;
+#endif
 
     int sm_num = prop.major * 10 + prop.minor;
     if (precision == ESM2_PREC_BF16 && sm_num < 80) {
@@ -1216,6 +1245,16 @@ Esm2CudaEngine *esm2_cuda_create(
     return eng;
 }
 
+#ifdef FASTBIO_EXACT_TUNE
+static cublasStatus_t probe_body(Esm2CudaEngine *eng, const Esm2BucketPlan &bp) {
+    if (eng->precision == ESM2_PREC_FP16)
+        return record_esm2_body<__half>(eng, bp, eng->stream);
+    if (eng->precision == ESM2_PREC_BF16)
+        return record_esm2_body<__nv_bfloat16>(eng, bp, eng->stream);
+    return record_esm2_body<float>(eng, bp, eng->stream);
+}
+#endif
+
 static int ensure_esm2_bucket(Esm2CudaEngine *eng, Esm2BucketPlan &bp) {
     if (bp.initialized) return 0;
     const int T_b = bp.T_bucket;
@@ -1240,6 +1279,19 @@ static int ensure_esm2_bucket(Esm2CudaEngine *eng, Esm2BucketPlan &bp) {
     s = bp.fc2.init(eng->lt, ct, dt, T_b, eng->d_model, eng->d_ff,
                     eng->layers[0].d_fc2_w, eng->d_ffn, eng->d_delta, ws, eng->stream);
     if (s != CUBLAS_STATUS_SUCCESS) return (int)s;
+
+#ifdef FASTBIO_EXACT_TUNE
+    // Metadata and real inputs have already been submitted on this stream.
+    // The first layer tunes each plan once, before any graph is captured.
+    if (!fb_probe::flag("FASTBIO_EXACT_CONTROL")) {
+        bp.qkv.probe.arm("squidly_qkv", T_b, 3 * eng->d_model, eng->d_model, dt, false);
+        bp.o_proj.probe.arm("squidly_o", T_b, eng->d_model, eng->d_model, dt, false);
+        bp.fc1.probe.arm("squidly_fc1", T_b, eng->d_ff, eng->d_model, dt, false);
+        bp.fc2.probe.arm("squidly_fc2", T_b, eng->d_model, eng->d_ff, dt, false);
+        if (probe_body(eng, bp) != CUBLAS_STATUS_SUCCESS ||
+            cudaStreamSynchronize(eng->stream) != cudaSuccess) return -71;
+    }
+#endif
 
     if (eng->use_graphs) {
         cudaStreamSynchronize(eng->stream);
@@ -1371,8 +1423,10 @@ int esm2_cuda_encode_varlen(
         }
     }
     if (!chosen) return -2;
+#ifndef FASTBIO_EXACT_TUNE
     int rc = ensure_esm2_bucket(eng, *chosen);
     if (rc != 0) return rc;
+#endif
 
     eng->h_meta[0] = total_tokens;
     eng->h_meta[1] = total_q_tiles;
@@ -1389,6 +1443,20 @@ int esm2_cuda_encode_varlen(
     ESM2_CUDA_RET_INT(cudaMemcpyAsync(eng->d_q_tile_seq, eng->h_q_tile_seq, (size_t)total_q_tiles * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
     ESM2_CUDA_RET_INT(cudaMemcpyAsync(eng->d_q_tile_pos, eng->h_q_tile_pos, (size_t)total_q_tiles * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream));
 
+#ifdef FASTBIO_EXACT_TUNE
+    int rc = ensure_esm2_bucket(eng, *chosen);
+    if (rc != 0) return rc;
+    const bool audit = !fb_probe::flag("FASTBIO_EXACT_CONTROL");
+    fb_probe::Audit verification;
+    if (eng->use_graphs && !chosen->graph_exec) return -72;
+    if (!verification.reference(
+            {&chosen->qkv.probe, &chosen->o_proj.probe,
+             &chosen->fc1.probe, &chosen->fc2.probe}, audit,
+            [&]() { return probe_body(eng, *chosen); }, eng->stream,
+            eng->d_final_f32, size_t(total_tokens) * eng->d_model)) return -73;
+    if (!verification.begin(eng->stream)) return -75;
+#endif
+
     if (chosen->graph_exec) {
         ESM2_CUDA_RET_INT(cudaGraphLaunch(chosen->graph_exec, eng->stream));
     } else {
@@ -1398,6 +1466,11 @@ int esm2_cuda_encode_varlen(
         else rs = record_esm2_body<float>(eng, *chosen, eng->stream);
         if (rs != CUBLAS_STATUS_SUCCESS) return (int)rs;
     }
+
+#ifdef FASTBIO_EXACT_TUNE
+    if (!verification.check(eng->stream, chosen->graph_exec != nullptr, audit,
+            eng->d_final_f32, size_t(total_tokens) * eng->d_model)) return -74;
+#endif
 
     ESM2_CUDA_RET_INT(cudaMemcpyAsync(per_tok_out, eng->d_final_f32, (size_t)total_tokens * eng->d_model * sizeof(float), cudaMemcpyDeviceToHost, eng->stream));
     ESM2_CUDA_RET_INT(cudaStreamSynchronize(eng->stream));
