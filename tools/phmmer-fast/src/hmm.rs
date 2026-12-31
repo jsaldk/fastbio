@@ -166,17 +166,285 @@ impl HmmModel {
     }
 }
 
-fn parse_hmm_prob(tok: &str) -> f64 {
-    if tok == "*" {
-        f64::INFINITY
-    } else {
-        tok.parse::<f64>().unwrap_or(0.0)
+fn parse_hmm_prob_bytes(tok: &[u8]) -> f64 {
+    if tok == b"*" {
+        return f64::INFINITY;
     }
+    const POW10: [f64; 10] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+    let n = tok.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut i = 0usize;
+    let neg = if tok[0] == b'-' {
+        i = 1;
+        true
+    } else if tok[0] == b'+' {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    let mut mant: u64 = 0;
+    let mut digits = 0usize;
+    let mut seen_dot = false;
+    let mut frac = 0usize;
+    let mut ok = true;
+    while i < n {
+        let c = tok[i];
+        if c.is_ascii_digit() {
+            digits += 1;
+            if digits > 15 { ok = false; break; }
+            mant = mant * 10 + (c - b'0') as u64;
+            if seen_dot {
+                frac += 1;
+                if frac > 9 { ok = false; break; }
+            }
+        } else if c == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            ok = false;
+            break;
+        }
+        i += 1;
+    }
+    if ok && digits > 0 {
+        let v = if frac == 0 { mant as f64 } else { (mant as f64) / POW10[frac] };
+        return if neg { -v } else { v };
+    }
+    std::str::from_utf8(tok).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)
+}
+
+#[inline]
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() { s = &s[1..]; } else { break; }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() { s = &s[..s.len() - 1]; } else { break; }
+    }
+    s
+}
+
+#[inline]
+fn next_ws_tok<'a>(s: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let n = s.len();
+    let mut p = *pos;
+    while p < n && s[p].is_ascii_whitespace() { p += 1; }
+    if p >= n { *pos = p; return None; }
+    let st = p;
+    while p < n && !s[p].is_ascii_whitespace() { p += 1; }
+    *pos = p;
+    Some(&s[st..p])
+}
+
+#[derive(Clone, Debug)]
+pub struct HmmStatSummary {
+    pub name: String,
+    pub acc: String,
+    pub nseq: u64,
+    pub eff_nseq: f64,
+    pub m_len: usize,
+    pub relent: f64,
+    pub comp_kl: f64,
+}
+
+/// Streaming zero-matrix `hmmstat` parser: computes exact `relent` and `compKL`
+/// on-the-fly directly from buffered byte chunks without retaining any emission matrices.
+pub fn stream_hmm_stats<P: AsRef<Path>, F: FnMut(HmmStatSummary) -> io::Result<()>>(
+    path: P,
+    mut on_model: F,
+) -> io::Result<()> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(1 << 18, file);
+
+    let mut aa_ln_bg = [0.0f64; 20];
+    for k in 0..20 { aa_ln_bg[k] = AA_BG[k].ln(); }
+    let mut dna_ln_bg = [0.0f64; 4];
+    for k in 0..4 { dna_ln_bg[k] = DNA_BG[k].ln(); }
+
+    let mut in_hmm = false;
+    let mut line_in_node = 0usize;
+    let mut name = String::new();
+    let mut acc = "-".to_string();
+    let mut m_len = 0usize;
+    let mut k_alpha = 20usize;
+    let mut nseq = 0u64;
+    let mut eff_nseq = 0.0f64;
+    let mut compo: Vec<f64> = Vec::new();
+    let mut n_rows = 0usize;
+    let mut relent_sum = 0.0f64;
+    let mut avg_comp = vec![0.0f64; 20];
+    let inv_ln2 = 1.0 / std::f64::consts::LN_2;
+
+    let mut process_line = |raw_line: &[u8]| -> io::Result<()> {
+        let t = trim_ascii(raw_line);
+        if t.is_empty() {
+            return Ok(());
+        }
+        if t == b"//" {
+            if !name.is_empty() || m_len > 0 {
+                let bg: &[f64] = if k_alpha == 4 { &DNA_BG } else { &AA_BG };
+                let dyn_bg = if k_alpha != 4 && k_alpha != 20 {
+                    Some(vec![1.0 / (k_alpha.max(1) as f64); k_alpha])
+                } else {
+                    None
+                };
+                let bg_s: &[f64] = dyn_bg.as_deref().unwrap_or(bg);
+                let relent = if n_rows > 0 { relent_sum / (n_rows as f64) } else { 0.0 };
+                let mut comp_kl = 0.0f64;
+                if compo.len() >= k_alpha {
+                    for k in 0..k_alpha.min(bg_s.len()) {
+                        let p = (-compo[k]).exp();
+                        if p > 0.0 && bg_s[k] > 0.0 {
+                            comp_kl += p * (p / bg_s[k]).ln() * inv_ln2;
+                        }
+                    }
+                } else if n_rows > 0 {
+                    let inv_r = 1.0 / (n_rows as f64);
+                    for k in 0..k_alpha.min(bg_s.len()) {
+                        let p = avg_comp[k] * inv_r;
+                        if p > 0.0 && bg_s[k] > 0.0 {
+                            comp_kl += p * (p / bg_s[k]).ln() * inv_ln2;
+                        }
+                    }
+                }
+                on_model(HmmStatSummary {
+                    name: std::mem::take(&mut name),
+                    acc: std::mem::replace(&mut acc, "-".to_string()),
+                    nseq,
+                    eff_nseq,
+                    m_len: if m_len > 0 { m_len } else { n_rows },
+                    relent,
+                    comp_kl,
+                })?;
+            }
+            in_hmm = false;
+            line_in_node = 0;
+            m_len = 0;
+            k_alpha = 20;
+            nseq = 0;
+            eff_nseq = 0.0;
+            compo.clear();
+            n_rows = 0;
+            relent_sum = 0.0;
+            for v in &mut avg_comp { *v = 0.0; }
+            return Ok(());
+        }
+
+        if !in_hmm {
+            if let Some(rest) = t.strip_prefix(b"NAME") {
+                name = String::from_utf8_lossy(trim_ascii(rest)).into_owned();
+            } else if let Some(rest) = t.strip_prefix(b"ACC") {
+                let v = trim_ascii(rest);
+                if !v.is_empty() {
+                    acc = String::from_utf8_lossy(v).into_owned();
+                }
+            } else if let Some(rest) = t.strip_prefix(b"LENG") {
+                m_len = std::str::from_utf8(trim_ascii(rest)).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = t.strip_prefix(b"ALPH") {
+                let a = trim_ascii(rest);
+                k_alpha = if a.eq_ignore_ascii_case(b"dna") || a.eq_ignore_ascii_case(b"rna") { 4 } else { 20 };
+                if avg_comp.len() < k_alpha { avg_comp.resize(k_alpha, 0.0); }
+            } else if let Some(rest) = t.strip_prefix(b"NSEQ") {
+                nseq = std::str::from_utf8(trim_ascii(rest)).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = t.strip_prefix(b"EFFN") {
+                eff_nseq = parse_hmm_prob_bytes(trim_ascii(rest));
+            } else if let Some(rest) = t.strip_prefix(b"COMPO") {
+                compo.clear();
+                let mut p = 0usize;
+                while let Some(tok) = next_ws_tok(rest, &mut p) {
+                    compo.push(parse_hmm_prob_bytes(tok));
+                }
+            } else if t.starts_with(b"HMM ") || t == b"HMM" {
+                in_hmm = true;
+                line_in_node = 10;
+            }
+        } else if line_in_node == 1 {
+            line_in_node = 2;
+        } else if line_in_node == 2 {
+            line_in_node = 0;
+        } else {
+            let mut p = 0usize;
+            if let Some(first) = next_ws_tok(t, &mut p) {
+                if !first.is_empty() && first.iter().all(|b| b.is_ascii_digit()) {
+                    let ln_bg: &[f64] = if k_alpha == 4 { &dna_ln_bg } else { &aa_ln_bg };
+                    let need_avg = compo.len() < k_alpha;
+                    let mut cnt = 0usize;
+                    let mut row_rel = 0.0f64;
+                    let mut row_p = [0.0f64; 20];
+                    while cnt < k_alpha {
+                        let Some(tok) = next_ws_tok(t, &mut p) else { break; };
+                        let neg_ln_p = parse_hmm_prob_bytes(tok);
+                        let pv = (-neg_ln_p).exp();
+                        if need_avg && cnt < row_p.len() { row_p[cnt] = pv; }
+                        if pv > 0.0 {
+                            let lbg = if cnt < ln_bg.len() {
+                                ln_bg[cnt]
+                            } else {
+                                -(k_alpha.max(1) as f64).ln()
+                            };
+                            row_rel += pv * (-neg_ln_p - lbg);
+                        }
+                        cnt += 1;
+                    }
+                    if cnt == k_alpha {
+                        n_rows += 1;
+                        relent_sum += row_rel * inv_ln2;
+                        if need_avg {
+                            for k in 0..k_alpha.min(row_p.len()) {
+                                avg_comp[k] += row_p[k];
+                            }
+                        }
+                        line_in_node = 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut carry = Vec::with_capacity(1024);
+    loop {
+        let buf = reader.fill_buf()?;
+        let n = buf.len();
+        if n == 0 {
+            break;
+        }
+        let mut pos = 0usize;
+        if !carry.is_empty() {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&buf[..=nl]);
+                process_line(&carry)?;
+                carry.clear();
+                pos = nl + 1;
+            } else {
+                carry.extend_from_slice(buf);
+                reader.consume(n);
+                continue;
+            }
+        }
+        while pos < n {
+            if let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+                process_line(&buf[pos..pos + rel])?;
+                pos += rel + 1;
+            } else {
+                carry.extend_from_slice(&buf[pos..]);
+                break;
+            }
+        }
+        reader.consume(n);
+    }
+    if !carry.is_empty() {
+        process_line(&carry)?;
+    }
+    Ok(())
 }
 
 pub fn read_hmm_file<P: AsRef<Path>>(path: P) -> io::Result<Vec<HmmModel>> {
     let file = File::open(path)?;
-    let reader = BufReader::with_capacity(1 << 20, file);
+    let mut reader = BufReader::with_capacity(1 << 18, file);
+    let mut line_buf = Vec::with_capacity(1024);
     let mut models = Vec::new();
 
     let mut in_hmm = false;
@@ -200,13 +468,16 @@ pub fn read_hmm_file<P: AsRef<Path>>(path: P) -> io::Result<Vec<HmmModel>> {
     let mut sum_pext = 0.0f64;
     let mut n_trans = 0usize;
 
-    for line in reader.lines() {
-        let line = line?;
-        let t = line.trim();
+    loop {
+        line_buf.clear();
+        if reader.read_until(b'\n', &mut line_buf)? == 0 {
+            break;
+        }
+        let t = trim_ascii(&line_buf);
         if t.is_empty() {
             continue;
         }
-        if t == "//" {
+        if t == b"//" {
             if !name.is_empty() || m_len > 0 {
                 let p_open = if n_trans > 0 { (sum_popen / n_trans as f64).clamp(1e-4, 0.5) } else { 0.02 };
                 let p_ext = if n_trans > 0 { (sum_pext / n_trans as f64).clamp(1e-4, 0.9) } else { 0.4 };
@@ -233,6 +504,7 @@ pub fn read_hmm_file<P: AsRef<Path>>(path: P) -> io::Result<Vec<HmmModel>> {
             in_hmm = false;
             line_in_node = 0;
             m_len = 0;
+            k_alpha = 20;
             nseq = 0;
             eff_nseq = 0.0;
             ga = None;
@@ -247,77 +519,85 @@ pub fn read_hmm_file<P: AsRef<Path>>(path: P) -> io::Result<Vec<HmmModel>> {
         }
 
         if !in_hmm {
-            if let Some(rest) = t.strip_prefix("NAME") {
-                name = rest.trim().to_string();
-            } else if let Some(rest) = t.strip_prefix("ACC") {
-                let v = rest.trim();
+            if let Some(rest) = t.strip_prefix(b"NAME") {
+                name = String::from_utf8_lossy(trim_ascii(rest)).into_owned();
+            } else if let Some(rest) = t.strip_prefix(b"ACC") {
+                let v = trim_ascii(rest);
                 if !v.is_empty() {
-                    acc = v.to_string();
+                    acc = String::from_utf8_lossy(v).into_owned();
                 }
-            } else if let Some(rest) = t.strip_prefix("DESC") {
-                desc = rest.trim().to_string();
-            } else if let Some(rest) = t.strip_prefix("LENG") {
-                m_len = rest.trim().parse().unwrap_or(0);
-            } else if let Some(rest) = t.strip_prefix("ALPH") {
-                alph = rest.trim().to_ascii_lowercase();
+            } else if let Some(rest) = t.strip_prefix(b"DESC") {
+                desc = String::from_utf8_lossy(trim_ascii(rest)).into_owned();
+            } else if let Some(rest) = t.strip_prefix(b"LENG") {
+                m_len = std::str::from_utf8(trim_ascii(rest)).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if m_len > 0 {
+                    match_neg_ln.reserve(m_len);
+                }
+            } else if let Some(rest) = t.strip_prefix(b"ALPH") {
+                alph = String::from_utf8_lossy(trim_ascii(rest)).to_ascii_lowercase();
                 k_alpha = match alph.as_str() {
                     "dna" | "rna" => 4,
                     "amino" => 20,
                     _ => 20,
                 };
-            } else if let Some(rest) = t.strip_prefix("NSEQ") {
-                nseq = rest.trim().parse().unwrap_or(0);
-            } else if let Some(rest) = t.strip_prefix("EFFN") {
-                eff_nseq = rest.trim().parse().unwrap_or(0.0);
-            } else if let Some(rest) = t.strip_prefix("GA") {
-                ga = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            } else if let Some(rest) = t.strip_prefix("NC") {
-                nc = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            } else if let Some(rest) = t.strip_prefix("TC") {
-                tc = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            } else if let Some(rest) = t.strip_prefix("STATS LOCAL VITERBI") {
-                let mut it = rest.split_whitespace();
-                if let (Some(a), Some(b)) = (it.next(), it.next()) {
-                    mu = a.parse().unwrap_or(0.0);
-                    lambda = b.parse().unwrap_or(std::f64::consts::LN_2);
+            } else if let Some(rest) = t.strip_prefix(b"NSEQ") {
+                nseq = std::str::from_utf8(trim_ascii(rest)).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = t.strip_prefix(b"EFFN") {
+                eff_nseq = parse_hmm_prob_bytes(trim_ascii(rest));
+            } else if let Some(rest) = t.strip_prefix(b"GA") {
+                let mut p = 0;
+                ga = next_ws_tok(rest, &mut p).map(parse_hmm_prob_bytes);
+            } else if let Some(rest) = t.strip_prefix(b"NC") {
+                let mut p = 0;
+                nc = next_ws_tok(rest, &mut p).map(parse_hmm_prob_bytes);
+            } else if let Some(rest) = t.strip_prefix(b"TC") {
+                let mut p = 0;
+                tc = next_ws_tok(rest, &mut p).map(parse_hmm_prob_bytes);
+            } else if let Some(rest) = t.strip_prefix(b"STATS LOCAL VITERBI") {
+                let mut p = 0;
+                if let (Some(a), Some(b)) = (next_ws_tok(rest, &mut p), next_ws_tok(rest, &mut p)) {
+                    mu = parse_hmm_prob_bytes(a);
+                    lambda = parse_hmm_prob_bytes(b);
                 }
-            } else if let Some(rest) = t.strip_prefix("COMPO") {
-                compo = rest.split_whitespace().map(parse_hmm_prob).collect();
-            } else if t.starts_with("HMM ") || t == "HMM" {
+            } else if let Some(rest) = t.strip_prefix(b"COMPO") {
+                compo.clear();
+                let mut p = 0;
+                while let Some(tok) = next_ws_tok(rest, &mut p) {
+                    compo.push(parse_hmm_prob_bytes(tok));
+                }
+            } else if t.starts_with(b"HMM ") || t == b"HMM" {
                 in_hmm = true;
-                line_in_node = 10; // skip header/COMPO/insert0/trans0 lines until first numbered node
-            }
-        } else if line_in_node == 10 {
-            let mut toks = t.split_whitespace();
-            if let Some(first) = toks.next() {
-                if first.chars().all(|c| c.is_ascii_digit()) {
-                    let vals: Vec<f64> = toks.take(k_alpha).map(parse_hmm_prob).collect();
-                    if vals.len() == k_alpha {
-                        match_neg_ln.push(vals);
-                        line_in_node = 1;
-                    }
-                }
+                line_in_node = 10;
             }
         } else if line_in_node == 1 {
-            // insert emission line
             line_in_node = 2;
         } else if line_in_node == 2 {
-            // transition line: m->m m->i m->d i->m i->i d->m d->d
-            let vals: Vec<f64> = t.split_whitespace().map(parse_hmm_prob).collect();
-            if vals.len() >= 5 {
-                let p_mi = (-vals[1]).exp();
-                let p_md = (-vals[2]).exp();
-                let p_ii = (-vals[4]).exp();
+            let mut p = 0usize;
+            let mut v = [0.0f64; 5];
+            let mut cnt = 0usize;
+            while cnt < 5 {
+                let Some(tok) = next_ws_tok(t, &mut p) else { break; };
+                v[cnt] = parse_hmm_prob_bytes(tok);
+                cnt += 1;
+            }
+            if cnt >= 5 {
+                let p_mi = (-v[1]).exp();
+                let p_md = (-v[2]).exp();
+                let p_ii = (-v[4]).exp();
                 sum_popen += 0.5 * (p_mi + p_md);
                 sum_pext += p_ii;
                 n_trans += 1;
             }
             line_in_node = 0;
         } else {
-            let mut toks = t.split_whitespace();
-            if let Some(first) = toks.next() {
-                if first.chars().all(|c| c.is_ascii_digit()) {
-                    let vals: Vec<f64> = toks.take(k_alpha).map(parse_hmm_prob).collect();
+            let mut p = 0usize;
+            if let Some(first) = next_ws_tok(t, &mut p) {
+                if !first.is_empty() && first.iter().all(|b| b.is_ascii_digit()) {
+                    let mut vals = Vec::with_capacity(k_alpha);
+                    while vals.len() < k_alpha {
+                        let Some(tok) = next_ws_tok(t, &mut p) else { break; };
+                        vals.push(parse_hmm_prob_bytes(tok));
+                    }
                     if vals.len() == k_alpha {
                         match_neg_ln.push(vals);
                         line_in_node = 1;

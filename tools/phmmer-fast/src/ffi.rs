@@ -55,30 +55,30 @@ extern "C" {
         simd_level: i32,
     ) -> u8;
     fn phmmer_msv_stripe_width(simd_level: i32) -> i32;
-    fn phmmer_msv_pack_striped_u8(
+    fn phmmer_msv_pack_tiled_u8(
         emit_u8: *const u8,
         m_len: i32,
         k_alpha: i32,
         simd_level: i32,
-        striped_out: *mut u8,
+        tiled_out: *mut u8,
     );
-    fn phmmer_msv_striped_u8(
+    fn phmmer_msv_tiled_u8(
         seq: *const u8,
         seq_len: i32,
-        striped_emit: *const u8,
-        q_seg: i32,
+        tiled_emit: *const u8,
+        m_len: i32,
         k_alpha: i32,
         bias_b: u8,
         work: *mut u8,
         simd_level: i32,
     ) -> u8;
-    fn phmmer_msv_striped_batch_u8(
+    fn phmmer_msv_tiled_batch_u8(
         seqs_flat: *const u8,
         offsets: *const u64,
         start_idx: i32,
         end_idx: i32,
-        striped_emit: *const u8,
-        q_seg: i32,
+        tiled_emit: *const u8,
+        m_len: i32,
         k_alpha: i32,
         bias_b: u8,
         out_scores: *mut u8,
@@ -98,6 +98,19 @@ extern "C" {
         out_end_t: *mut i32,
         simd_level: i32,
     ) -> i32;
+    fn phmmer_viterbi_tb_i32(
+        seq: *const u8,
+        t_len: i32,
+        emit_i32: *const i32,
+        m_len: i32,
+        m_win: i32,
+        k_alpha: i32,
+        gap_open: i32,
+        gap_ext: i32,
+        work_i32: *mut i32,
+        tb_packed: *mut u8,
+        simd_level: i32,
+    );
 }
 
 pub fn cpu_simd_level() -> i32 {
@@ -151,6 +164,7 @@ pub fn msv_u8(
 
 pub struct StripedMsvProfile {
     pub data: Vec<u8>,
+    pub m_len: usize,
     pub q_seg: usize,
     pub width: usize,
     pub k_alpha: usize,
@@ -163,6 +177,7 @@ impl StripedMsvProfile {
         if simd == SIMD_SCALAR {
             return Self {
                 data: emit_u8.to_vec(),
+                m_len,
                 q_seg: m_len,
                 width: 1,
                 k_alpha,
@@ -170,10 +185,17 @@ impl StripedMsvProfile {
             };
         }
         let w = unsafe { phmmer_msv_stripe_width(simd) as usize };
-        let q_seg = (m_len + w - 1) / w;
-        let mut data = vec![0u8; (k_alpha + 1) * q_seg * w];
+        let c_max = 8 * w;
+        let q_total = if m_len <= c_max {
+            (m_len + w - 1) / w
+        } else {
+            let n_full = m_len / c_max;
+            let rem = m_len % c_max;
+            n_full * 8 + if rem > 0 { (rem + w - 1) / w } else { 0 }
+        };
+        let mut data = vec![0u8; (k_alpha + 1) * q_total * w];
         unsafe {
-            phmmer_msv_pack_striped_u8(
+            phmmer_msv_pack_tiled_u8(
                 emit_u8.as_ptr(),
                 m_len as i32,
                 k_alpha as i32,
@@ -181,25 +203,28 @@ impl StripedMsvProfile {
                 data.as_mut_ptr(),
             );
         }
-        Self { data, q_seg, width: w, k_alpha, simd }
+        Self { data, m_len, q_seg: q_total, width: w, k_alpha, simd }
     }
 
     pub fn work_bytes(&self) -> usize {
         if self.simd == SIMD_SCALAR {
-            2 * (self.q_seg + 65)
+            2 * (self.m_len + 65)
         } else {
-            self.q_seg * self.width + 64
+            let c_max = 8 * self.width;
+            let n_chunks = (self.m_len + c_max - 1) / c_max.max(1);
+            (self.q_seg + n_chunks + 2) * self.width + n_chunks + 64
         }
     }
 
     #[inline]
     pub fn score(&self, seq: &[u8], bias_b: u8, work: &mut [u8]) -> u8 {
+        assert!(work.len() >= self.work_bytes());
         unsafe {
-            phmmer_msv_striped_u8(
+            phmmer_msv_tiled_u8(
                 seq.as_ptr(),
                 seq.len() as i32,
                 self.data.as_ptr(),
-                self.q_seg as i32,
+                self.m_len as i32,
                 self.k_alpha as i32,
                 bias_b,
                 work.as_mut_ptr(),
@@ -219,14 +244,16 @@ impl StripedMsvProfile {
         out_scores: &mut [u8],
         work: &mut [u8],
     ) {
+        assert!(work.len() >= self.work_bytes());
+        assert!(out_scores.len() >= end_idx.saturating_sub(start_idx));
         unsafe {
-            phmmer_msv_striped_batch_u8(
+            phmmer_msv_tiled_batch_u8(
                 seqs_flat.as_ptr(),
                 offsets.as_ptr(),
                 start_idx as i32,
                 end_idx as i32,
                 self.data.as_ptr(),
-                self.q_seg as i32,
+                self.m_len as i32,
                 self.k_alpha as i32,
                 bias_b,
                 out_scores.as_mut_ptr(),
@@ -248,7 +275,8 @@ pub fn viterbi_i32(
     work_i32: &mut [i32],
     simd_level: i32,
 ) -> (i32, i32, i32) {
-    debug_assert!(work_i32.len() >= 4 * (m_len + 1));
+    assert!(work_i32.len() >= 4 * (m_len + 1));
+    assert!(emit_i32.len() >= (k_alpha + 1) * m_len);
     let mut end_m: i32 = 0;
     let mut end_t: i32 = 0;
     let sc = unsafe {
@@ -267,6 +295,41 @@ pub fn viterbi_i32(
         )
     };
     (sc, end_m, end_t)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn viterbi_tb_i32(
+    seq: &[u8],
+    emit_i32: &[i32],
+    m_len: usize,
+    m_win: usize,
+    k_alpha: usize,
+    gap_open: i32,
+    gap_ext: i32,
+    work_i32: &mut [i32],
+    tb_packed: &mut [u8],
+    simd_level: i32,
+) {
+    assert!(m_win <= m_len);
+    assert!(work_i32.len() >= 4 * (m_win + 1));
+    assert!(emit_i32.len() >= (k_alpha + 1) * m_len);
+    assert!(tb_packed.len() >= (seq.len() + 1) * (m_win + 1));
+    unsafe {
+        phmmer_viterbi_tb_i32(
+            seq.as_ptr(),
+            seq.len() as i32,
+            emit_i32.as_ptr(),
+            m_len as i32,
+            m_win as i32,
+            k_alpha as i32,
+            gap_open,
+            gap_ext,
+            work_i32.as_mut_ptr(),
+            tb_packed.as_mut_ptr(),
+            simd_level,
+        );
+    }
 }
 
 /* ---- Optional runtime-loaded CUDA 13 / CUDA 12 driver-API plugin ---- */

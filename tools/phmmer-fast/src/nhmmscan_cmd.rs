@@ -2,13 +2,13 @@
 /// on both strands (`+` and `-`) with runtime-dispatched AVX-512/AVX2/scalar or CUDA kernels.
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::fasta::{encode_dna, read_fasta, revcomp_dna_encoded, FlatSeqDb};
+use crate::fasta::{append_revcomp_dna_encoded, read_fasta_compact_dna};
 use crate::ffi::{load_cuda_plugin, resolve_simd, viterbi_i32, Device, StripedMsvProfile, SIMD_AUTO};
 use crate::hmm::read_hmm_file;
 use crate::matrix::{evalue_from_bits, msv_threshold_u8, SCORE_SCALE};
-use crate::null2::{compute_null2_bias, Null2Work};
-use crate::pool::parallel_map;
+use crate::null2::{compute_null2_bias_fast, precompute_emit_odds, Null2Work};
 
 #[derive(Clone, Debug)]
 struct Nhit {
@@ -33,6 +33,7 @@ fn build_nhit(
     q_len: usize,
     tseq: &[u8],
     prof: &crate::matrix::SearchProfile,
+    emit_odds: Option<&[f64]>,
     raw_sc_i32: i32,
     end_m: i32,
     end_t: i32,
@@ -41,6 +42,7 @@ fn build_nhit(
     eval_thresh: f64,
     score_thresh: Option<f64>,
     use_null2: bool,
+    simd: i32,
     n2_work: &mut Null2Work,
 ) -> Option<Nhit> {
     let raw_bits = raw_sc_i32 as f64 / SCORE_SCALE;
@@ -56,15 +58,17 @@ fn build_nhit(
         return None;
     }
     let (bias, from_m, from_t) = if use_null2 {
-        let r = compute_null2_bias(
+        let r = compute_null2_bias_fast(
             tseq,
             &prof.emit_i32,
+            emit_odds,
             prof.m_len,
             prof.k_alpha,
             prof.gap_open,
             prof.gap_ext,
             end_m,
             end_t,
+            simd,
             n2_work,
         );
         (r.bias_bits, r.from_m, r.from_t)
@@ -184,54 +188,61 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let models = read_hmm_file(hmm_path).map_err(|e| format!("failed to read HMM DB {hmm_path}: {e}"))?;
     let profiles: Vec<_> = models.iter().map(|m| m.to_search_profile()).collect();
-    let queries = read_fasta(seq_path).map_err(|e| format!("failed to read DNA queries {seq_path}: {e}"))?;
+    drop(models);
 
-    let n_q = queries.len();
+    let mut qdb = read_fasta_compact_dna(seq_path, false, cpu)
+        .map_err(|e| format!("failed to read DNA queries {seq_path}: {e}"))?;
+    let n_q = qdb.len();
     let n_m = profiles.len();
 
-    // Build flat strand DB: indices 0..n_q are '+', n_q..2*n_q are '-'
-    let mut seqs_flat = Vec::new();
-    let mut offsets = Vec::with_capacity(2 * n_q + 1);
-    offsets.push(0u64);
-    let mut hash: u64 = 0xcbf29ce484222325u64;
-    let mut q_enc_fwd: Vec<Vec<u8>> = Vec::with_capacity(n_q);
-    for q in &queries {
-        let enc: Vec<u8> = q.seq.iter().map(|&b| encode_dna(b)).collect();
-        for &e in &enc {
-            seqs_flat.push(e);
+    // Append reverse-complement strands directly into `qdb.seqs_flat` (indices 0..n_q are '+', n_q..2*n_q are '-').
+    let fwd_len = qdb.seqs_flat.len();
+    qdb.seqs_flat.reserve(fwd_len);
+    qdb.offsets.reserve(n_q);
+    for qi in 0..n_q {
+        let s = qdb.offsets[qi] as usize;
+        let e = qdb.offsets[qi + 1] as usize;
+        let cur_len = qdb.seqs_flat.len();
+        qdb.seqs_flat.resize(cur_len + (e - s), 0);
+        // Copy revcomp directly from [s..e] into [cur_len..cur_len+(e-s)] without intermediate Vec.
+        const RC: [u8; 5] = [3, 2, 1, 0, 4];
+        let mut dst = cur_len;
+        let mut src = e;
+        while src > s {
+            src -= 1;
+            let c = qdb.seqs_flat[src] as usize;
+            qdb.seqs_flat[dst] = if c < 5 { RC[c] } else { 4 };
+            dst += 1;
+        }
+        qdb.offsets.push(qdb.seqs_flat.len() as u64);
+    }
+    let _ = append_revcomp_dna_encoded;
+    if device == Device::Gpu {
+        let mut hash: u64 = 0xcbf29ce484222325u64;
+        for &e in &qdb.seqs_flat {
             hash ^= e as u64;
             hash = hash.wrapping_mul(0x100000001b3u64);
         }
-        offsets.push(seqs_flat.len() as u64);
-        q_enc_fwd.push(enc);
+        qdb.tag = hash | 1;
     }
-    for enc in &q_enc_fwd {
-        let rc = revcomp_dna_encoded(enc);
-        for &e in &rc {
-            seqs_flat.push(e);
-            hash ^= e as u64;
-            hash = hash.wrapping_mul(0x100000001b3u64);
-        }
-        offsets.push(seqs_flat.len() as u64);
-    }
-    let strand_db = FlatSeqDb {
-        names: Vec::new(),
-        descs: Vec::new(),
-        seqs_flat,
-        offsets,
-        tag: hash | 1,
-    };
+
     let n_strands = 2 * n_q;
-    let total_bp = strand_db.seqs_flat.len() as u64;
+    let total_bp = qdb.seqs_flat.len() as u64;
 
     let mut per_query_hits: Vec<Vec<Nhit>> = vec![Vec::new(); n_q];
 
     if device == Device::Gpu {
         let gpu = load_cuda_plugin()?;
-        gpu.upload_db(&strand_db.seqs_flat, &strand_db.offsets, n_strands, strand_db.tag)?;
+        gpu.upload_db(&qdb.seqs_flat, &qdb.offsets, n_strands, qdb.tag)?;
         let mut msv_scores = vec![0u8; n_strands];
+        let mut n2_work = Null2Work::default();
         for (mi, prof) in profiles.iter().enumerate() {
             let msv_cut = if max_mode { 0u8 } else { msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b) };
+            let emit_odds = if use_null2 {
+                Some(precompute_emit_odds(&prof.emit_i32, prof.m_len, prof.k_alpha))
+            } else {
+                None
+            };
             gpu.msv_batch(&prof.emit_u8, prof.m_len, prof.k_alpha, prof.bias_b, prof.tbm_b, prof.tec_b, n_strands, &mut msv_scores)?;
             let cands: Vec<i32> = msv_scores
                 .iter()
@@ -245,17 +256,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let mut v_em = vec![0i32; cands.len()];
             let mut v_et = vec![0i32; cands.len()];
             gpu.viterbi_batch(&cands, &prof.emit_i32, prof.m_len, prof.k_alpha, prof.gap_open, prof.gap_ext, &mut v_sc, &mut v_em, &mut v_et)?;
-            let mut n2_work = Null2Work::default();
             for (ci, &si_i32) in cands.iter().enumerate() {
                 let si = si_i32 as usize;
                 let qi = if si < n_q { si } else { si - n_q };
                 let strand = if si < n_q { '+' } else { '-' };
+                let q_len = (qdb.offsets[qi + 1] - qdb.offsets[qi]) as usize;
                 if let Some(h) = build_nhit(
                     mi,
                     strand,
-                    queries[qi].seq.len(),
-                    strand_db.seq(si),
+                    q_len,
+                    qdb.seq(si),
                     prof,
+                    emit_odds.as_deref(),
                     v_sc[ci],
                     v_em[ci],
                     v_et[ci],
@@ -264,65 +276,199 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     eval_thresh,
                     score_thresh,
                     use_null2,
+                    simd,
                     &mut n2_work,
                 ) {
                     per_query_hits[qi].push(h);
                 }
             }
         }
-    } else {
-        let model_hits: Vec<Vec<(usize, Nhit)>> = parallel_map(n_m, cpu, |mi| {
-            let prof = &profiles[mi];
-            let msv_cut = if max_mode { 0u8 } else { msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b) };
-            let striped = StripedMsvProfile::pack(&prof.emit_u8, prof.m_len, prof.k_alpha, simd);
-            let mut work_u8 = vec![0u8; striped.work_bytes()];
-            let mut work_i32 = vec![0i32; 4 * (prof.m_len + 1)];
-            let mut batch_scores = vec![0u8; n_strands];
-            if !max_mode {
-                striped.score_batch(
-                    &strand_db.seqs_flat,
-                    &strand_db.offsets,
-                    0,
-                    n_strands,
-                    prof.bias_b,
-                    &mut batch_scores,
-                    &mut work_u8,
-                );
-            }
-            let mut local = Vec::new();
+    } else if n_m > 0 && n_strands > 0 {
+        let striped_profs: Vec<StripedMsvProfile> = profiles
+            .iter()
+            .map(|p| StripedMsvProfile::pack(&p.emit_u8, p.m_len, p.k_alpha, simd))
+            .collect();
+        let emit_odds_all: Vec<Option<Vec<f64>>> = profiles
+            .iter()
+            .map(|p| {
+                if use_null2 {
+                    Some(precompute_emit_odds(&p.emit_i32, p.m_len, p.k_alpha))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Parallelize across (model, strand) pairs when `n_m < cpu * 2` so single-model
+        // or small-DB searches saturate all CPU cores; otherwise dynamic-steal across models.
+        let total_pairs = n_m * n_strands;
+        let n_workers = cpu.min(total_pairs).max(1);
+        let pair_mode = n_m < cpu.saturating_mul(2);
+
+        if n_workers <= 1 {
+            let mut work_u8 = Vec::new();
+            let mut work_i32 = Vec::new();
             let mut n2_work = Null2Work::default();
-            for si in 0..n_strands {
-                if !max_mode && batch_scores[si] < msv_cut {
-                    continue;
+            let mut batch_scores = if max_mode { Vec::new() } else { vec![0u8; n_strands] };
+            for mi in 0..n_m {
+                let prof = &profiles[mi];
+                let striped = &striped_profs[mi];
+                let msv_cut = if max_mode { 0u8 } else { msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b) };
+                if work_u8.len() < striped.work_bytes() {
+                    work_u8.resize(striped.work_bytes(), 0);
                 }
-                let tseq = strand_db.seq(si);
-                let (sc_i32, end_m, end_t) = viterbi_i32(tseq, &prof.emit_i32, prof.m_len, prof.k_alpha, prof.gap_open, prof.gap_ext, &mut work_i32, simd);
-                let qi = if si < n_q { si } else { si - n_q };
-                let strand = if si < n_q { '+' } else { '-' };
-                if let Some(h) = build_nhit(
-                    mi,
-                    strand,
-                    queries[qi].seq.len(),
-                    tseq,
-                    prof,
-                    sc_i32,
-                    end_m,
-                    end_t,
-                    total_bp,
-                    n_m.max(1),
-                    eval_thresh,
-                    score_thresh,
-                    use_null2,
-                    &mut n2_work,
-                ) {
-                    local.push((qi, h));
+                if work_i32.len() < 4 * (prof.m_len + 1) {
+                    work_i32.resize(4 * (prof.m_len + 1), 0);
+                }
+                if !max_mode {
+                    striped.score_batch(&qdb.seqs_flat, &qdb.offsets, 0, n_strands, prof.bias_b, &mut batch_scores, &mut work_u8);
+                }
+                for si in 0..n_strands {
+                    if !max_mode && batch_scores[si] < msv_cut {
+                        continue;
+                    }
+                    let tseq = qdb.seq(si);
+                    let (sc_i32, end_m, end_t) = viterbi_i32(
+                        tseq, &prof.emit_i32, prof.m_len, prof.k_alpha,
+                        prof.gap_open, prof.gap_ext, &mut work_i32, simd,
+                    );
+                    let qi = if si < n_q { si } else { si - n_q };
+                    let strand = if si < n_q { '+' } else { '-' };
+                    let q_len = (qdb.offsets[qi + 1] - qdb.offsets[qi]) as usize;
+                    if let Some(h) = build_nhit(
+                        mi, strand, q_len, tseq, prof, emit_odds_all[mi].as_deref(),
+                        sc_i32, end_m, end_t, total_bp, n_m.max(1),
+                        eval_thresh, score_thresh, use_null2, simd, &mut n2_work,
+                    ) {
+                        per_query_hits[qi].push(h);
+                    }
                 }
             }
-            local
-        });
-        for batch in model_hits {
-            for (qi, h) in batch {
-                per_query_hits[qi].push(h);
+        } else if pair_mode {
+            // Sort strand indices by descending length (LPT scheduling) so the longest
+            // contigs start first and never form a serial tail at the end of the run.
+            let mut strand_order: Vec<usize> = (0..n_strands).collect();
+            strand_order.sort_by(|&a, &b| {
+                let la = qdb.offsets[a + 1] - qdb.offsets[a];
+                let lb = qdb.offsets[b + 1] - qdb.offsets[b];
+                lb.cmp(&la).then_with(|| a.cmp(&b))
+            });
+            let next_task = AtomicUsize::new(0);
+            let mut worker_hits: Vec<Vec<(usize, Nhit)>> = (0..n_workers).map(|_| Vec::new()).collect();
+            let qdb_ref = &qdb;
+            let profs_ref = &profiles;
+            let striped_ref = &striped_profs;
+            let odds_ref = &emit_odds_all;
+            let order_ref = &strand_order;
+            std::thread::scope(|sc| {
+                for slot in &mut worker_hits {
+                    let nt_ref = &next_task;
+                    sc.spawn(move || {
+                        let mut work_u8 = Vec::new();
+                        let mut work_i32 = Vec::new();
+                        let mut n2_work = Null2Work::default();
+                        loop {
+                            let tid = nt_ref.fetch_add(1, Ordering::Relaxed);
+                            if tid >= total_pairs { break; }
+                            let mi = tid / n_strands;
+                            let si = order_ref[tid % n_strands];
+                            let prof = &profs_ref[mi];
+                            let striped = &striped_ref[mi];
+                            let tseq = qdb_ref.seq(si);
+                            if !max_mode {
+                                let msv_cut = msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b);
+                                if work_u8.len() < striped.work_bytes() {
+                                    work_u8.resize(striped.work_bytes(), 0);
+                                }
+                                let ms = striped.score(tseq, prof.bias_b, &mut work_u8);
+                                if ms < msv_cut {
+                                    continue;
+                                }
+                            }
+                            if work_i32.len() < 4 * (prof.m_len + 1) {
+                                work_i32.resize(4 * (prof.m_len + 1), 0);
+                            }
+                            let (sc_i32, end_m, end_t) = viterbi_i32(
+                                tseq, &prof.emit_i32, prof.m_len, prof.k_alpha,
+                                prof.gap_open, prof.gap_ext, &mut work_i32, simd,
+                            );
+                            let qi = if si < n_q { si } else { si - n_q };
+                            let strand = if si < n_q { '+' } else { '-' };
+                            let q_len = (qdb_ref.offsets[qi + 1] - qdb_ref.offsets[qi]) as usize;
+                            if let Some(h) = build_nhit(
+                                mi, strand, q_len, tseq, prof, odds_ref[mi].as_deref(),
+                                sc_i32, end_m, end_t, total_bp, n_m.max(1),
+                                eval_thresh, score_thresh, use_null2, simd, &mut n2_work,
+                            ) {
+                                slot.push((qi, h));
+                            }
+                        }
+                    });
+                }
+            });
+            for batch in worker_hits {
+                for (qi, h) in batch {
+                    per_query_hits[qi].push(h);
+                }
+            }
+        } else {
+            let next_m = AtomicUsize::new(0);
+            let mut worker_hits: Vec<Vec<(usize, Nhit)>> = (0..n_workers).map(|_| Vec::new()).collect();
+            let qdb_ref = &qdb;
+            let profs_ref = &profiles;
+            let striped_ref = &striped_profs;
+            let odds_ref = &emit_odds_all;
+            std::thread::scope(|sc| {
+                for slot in &mut worker_hits {
+                    let nm_ref = &next_m;
+                    sc.spawn(move || {
+                        let mut work_u8 = Vec::new();
+                        let mut work_i32 = Vec::new();
+                        let mut n2_work = Null2Work::default();
+                        let mut batch_scores = if max_mode { Vec::new() } else { vec![0u8; n_strands] };
+                        loop {
+                            let mi = nm_ref.fetch_add(1, Ordering::Relaxed);
+                            if mi >= n_m { break; }
+                            let prof = &profs_ref[mi];
+                            let striped = &striped_ref[mi];
+                            let msv_cut = if max_mode { 0u8 } else { msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b) };
+                            if work_u8.len() < striped.work_bytes() {
+                                work_u8.resize(striped.work_bytes(), 0);
+                            }
+                            if work_i32.len() < 4 * (prof.m_len + 1) {
+                                work_i32.resize(4 * (prof.m_len + 1), 0);
+                            }
+                            if !max_mode {
+                                striped.score_batch(&qdb_ref.seqs_flat, &qdb_ref.offsets, 0, n_strands, prof.bias_b, &mut batch_scores, &mut work_u8);
+                            }
+                            for si in 0..n_strands {
+                                if !max_mode && batch_scores[si] < msv_cut {
+                                    continue;
+                                }
+                                let tseq = qdb_ref.seq(si);
+                                let (sc_i32, end_m, end_t) = viterbi_i32(
+                                    tseq, &prof.emit_i32, prof.m_len, prof.k_alpha,
+                                    prof.gap_open, prof.gap_ext, &mut work_i32, simd,
+                                );
+                                let qi = if si < n_q { si } else { si - n_q };
+                                let strand = if si < n_q { '+' } else { '-' };
+                                let q_len = (qdb_ref.offsets[qi + 1] - qdb_ref.offsets[qi]) as usize;
+                                if let Some(h) = build_nhit(
+                                    mi, strand, q_len, tseq, prof, odds_ref[mi].as_deref(),
+                                    sc_i32, end_m, end_t, total_bp, n_m.max(1),
+                                    eval_thresh, score_thresh, use_null2, simd, &mut n2_work,
+                                ) {
+                                    slot.push((qi, h));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            for batch in worker_hits {
+                for (qi, h) in batch {
+                    per_query_hits[qi].push(h);
+                }
             }
         }
     }
@@ -348,7 +494,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         writeln!(tw, "#------------------- ---------- -------------------- ---------- ------- ------- ------- ------- ------- ------- ------- ------ --------- ------ ----- ---------------------").map_err(|e| e.to_string())?;
     }
 
-    for (qi, q) in queries.iter().enumerate() {
+    for qi in 0..n_q {
+        let q_name = qdb.name(qi);
+        let q_len = (qdb.offsets[qi + 1] - qdb.offsets[qi]) as usize;
         let hits = &mut per_query_hits[qi];
         // Strict deterministic order: score_i32 desc, model_idx asc, strand asc
         hits.sort_by(|a, b| {
@@ -358,7 +506,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .then_with(|| a.strand.cmp(&b.strand))
         });
 
-        writeln!(out_w, "\nQuery:       {}  [L={}]", q.name, q.seq.len()).map_err(|e| e.to_string())?;
+        writeln!(out_w, "\nQuery:       {}  [L={}]", q_name, q_len).map_err(|e| e.to_string())?;
         writeln!(out_w, "Scores for complete hits:").map_err(|e| e.to_string())?;
         writeln!(out_w, "    E-value  score  bias  Model                strand  Description").map_err(|e| e.to_string())?;
         writeln!(out_w, "    ------- ------ -----  -------------------  ------  -----------").map_err(|e| e.to_string())?;
@@ -377,7 +525,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 writeln!(
                     tw,
                     "{:<20} {:<10} {:<20} {:<10} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:^6} {:>9.2e} {:>6.1} {:>5.1} {}",
-                    prof.name, acc, q.name, "-", h.from_m, h.end_m, h.from_t, h.end_t, h.from_t, h.end_t,
+                    prof.name, acc, q_name, "-", h.from_m, h.end_m, h.from_t, h.end_t, h.from_t, h.end_t,
                     h.q_len, h.strand, h.evalue, h.bits, h.bias, prof.desc
                 )
                 .map_err(|e| e.to_string())?;

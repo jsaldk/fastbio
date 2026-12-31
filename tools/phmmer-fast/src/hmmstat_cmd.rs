@@ -1,7 +1,7 @@
 /// Summary statistics for profile HMM files (`hmmstat`).
 use std::io::{self, BufWriter, Write};
 
-use crate::hmm::read_hmm_file;
+use crate::hmm::stream_hmm_stats;
 
 pub fn print_help() {
     println!(
@@ -40,7 +40,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let hmm_path = &pos[0];
-    let models = read_hmm_file(hmm_path).map_err(|e| format!("failed to read {hmm_path}: {e}"))?;
     let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
 
     writeln!(out, "# hmmstat :: display summary statistics for a profile file")
@@ -54,24 +53,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
     writeln!(out, "# ---- -------------------- ------------ -------- -------- ------ ------ --------")
         .map_err(|e| e.to_string())?;
 
-    for (idx, m) in models.iter().enumerate() {
-        let relent = m.relent();
-        let comp_kl = m.comp_kl();
+    let mut idx = 0usize;
+    stream_hmm_stats(hmm_path, |m| {
+        idx += 1;
         let acc = if m.acc.is_empty() { "-" } else { m.acc.as_str() };
         writeln!(
             out,
             "{:<6} {:<20} {:<12} {:>8} {:>8.2} {:>6} {:>6.2} {:>8.2}",
-            idx + 1,
+            idx,
             m.name,
             acc,
             m.nseq,
             m.eff_nseq,
             m.m_len,
-            relent,
-            comp_kl
+            m.relent,
+            m.comp_kl
         )
-        .map_err(|e| e.to_string())?;
-    }
+    })
+    .map_err(|e| format!("failed to read {hmm_path}: {e}"))?;
     out.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
