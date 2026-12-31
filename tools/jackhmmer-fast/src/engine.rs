@@ -150,10 +150,11 @@ impl Engine {
         }
 
         let _tw = crate::prof::start();
+        let need_per_seq = cfgs.iter().any(|c| c.mode == Mode::Scan);
         let mut res = PairResults {
             hits: Vec::new(),
             per_model: vec![PipelineStats::default(); g_n],
-            per_seq: vec![[0u32; 4]; s_n],
+            per_seq: if need_per_seq { vec![[0u32; 4]; s_n] } else { Vec::new() },
         };
         let mut all_vit: Vec<Vec<VitCand>> = (0..g_n).map(|_| Vec::new()).collect();
         let mut all_surv: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
@@ -169,7 +170,7 @@ impl Engine {
                 sc.spawn(|| {
                     crate::simd::hmmer_fp_init();
                     let mut per_model = vec![PipelineStats::default(); g_n];
-                    let mut per_seq = vec![[0u32; 4]; s_n];
+                    let mut per_seq = if need_per_seq { vec![[0u32; 4]; s_n] } else { Vec::new() };
                     let mut vit_by_g: Vec<Vec<VitCand>> = (0..g_n).map(|_| Vec::new()).collect();
                     let mut surv_by_g: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
                     let mut fws = FilterWorkspace::default();
@@ -216,11 +217,13 @@ impl Engine {
                             &mut vit_local,
                             &mut surv_local,
                         );
-                        for (t, &lv) in fws.level.iter().enumerate() {
-                            let ps = &mut per_seq[a + t];
-                            ps[0] += (lv >= 1) as u32;
-                            ps[1] += (lv >= 2) as u32;
-                            ps[2] += (lv >= 3) as u32;
+                        if need_per_seq {
+                            for (t, &lv) in fws.level.iter().enumerate() {
+                                let ps = &mut per_seq[a + t];
+                                ps[0] += (lv >= 1) as u32;
+                                ps[1] += (lv >= 2) as u32;
+                                ps[2] += (lv >= 3) as u32;
+                            }
                         }
                         let pm = &mut per_model[g];
                         pm.n_past_msv += fst.n_past_msv;
@@ -291,7 +294,7 @@ impl Engine {
                     sc.spawn(|| {
                         crate::simd::hmmer_fp_init();
                         let mut per_model = vec![PipelineStats::default(); g_n];
-                        let mut per_seq = vec![[0u32; 4]; s_n];
+                        let mut per_seq = if need_per_seq { vec![[0u32; 4]; s_n] } else { Vec::new() };
                         let mut surv_by_g: Vec<Vec<Survivor>> = (0..g_n).map(|_| Vec::new()).collect();
                         let mut fws = FilterWorkspace::default();
                         let mut cur_g = usize::MAX;
@@ -323,8 +326,10 @@ impl Engine {
                                 &mut surv_by_g[g],
                             );
                             per_model[g].n_past_vit += fst.n_past_vit;
-                            for sv in &surv_by_g[g][before..] {
-                                per_seq[sv.t][2] += 1;
+                            if need_per_seq {
+                                for sv in &surv_by_g[g][before..] {
+                                    per_seq[sv.t][2] += 1;
+                                }
                             }
                         }
                         p2_outs.lock().unwrap().push((per_model, per_seq, surv_by_g));
@@ -388,7 +393,7 @@ impl Engine {
                         let mut to = ThreadOut {
                             hits: Vec::new(),
                             per_model: vec![PipelineStats::default(); g_n],
-                            per_seq: vec![[0u32; 4]; s_n],
+                            per_seq: if need_per_seq { vec![[0u32; 4]; s_n] } else { Vec::new() },
                         };
                         let mut pws = PostWorkspace::new(cfgs[0].seed);
                         let mut cur_g = usize::MAX;
@@ -407,7 +412,7 @@ impl Engine {
                             let l = batch.len[s];
                             bg.set_length(l);
                             fb.reconfig_length(l);
-                            let desc = &batch.descs[s];
+                            let desc = batch.desc_str(s);
                             let mut zcfg;
                             let pcfg = if cfg.z_set_by_option {
                                 cfg
@@ -425,9 +430,9 @@ impl Engine {
                                 &ctx.gm,
                                 bg,
                                 pcfg,
-                                &batch.names[s],
+                                batch.name_str(s),
                                 None,
-                                if desc.is_empty() { None } else { Some(desc.as_str()) },
+                                if desc.is_empty() { None } else { Some(desc) },
                                 batch.dsq(s),
                                 l,
                                 sv.nullsc,
@@ -435,7 +440,9 @@ impl Engine {
                                 (seq_index_base + s) as i64,
                                 src,
                             );
-                            to.per_seq[s][3] += 1;
+                            if need_per_seq {
+                                to.per_seq[s][3] += 1;
+                            }
                             to.per_model[g].n_past_fwd += 1;
                             if let PostOutcome::Hit(h) = r.outcome {
                                 to.hits.push((g, s, *h));
@@ -506,7 +513,7 @@ impl Engine {
                                 let l = batch.len[s];
                                 bg.set_length(l);
                                 fb.reconfig_length(l);
-                                let desc = &batch.descs[s];
+                                let desc = batch.desc_str(s);
                                 let mut zcfg;
                                 let pcfg = if cfg.z_set_by_option {
                                     cfg
@@ -524,9 +531,9 @@ impl Engine {
                                     &ctx.gm,
                                     &bg,
                                     pcfg,
-                                    &batch.names[s],
+                                    batch.name_str(s),
                                     None,
-                                    if desc.is_empty() { None } else { Some(desc.as_str()) },
+                                    if desc.is_empty() { None } else { Some(desc) },
                                     batch.dsq(s),
                                     l,
                                     sv0.nullsc,
@@ -534,7 +541,9 @@ impl Engine {
                                     (seq_index_base + s) as i64,
                                 );
                                 if !matches!(r.outcome, PostOutcome::FailF3) {
-                                    to.per_seq[s][3] += 1;
+                                    if need_per_seq {
+                                        to.per_seq[s][3] += 1;
+                                    }
                                     to.per_model[g].n_past_fwd += 1;
                                     if let PostOutcome::Hit(h) = r.outcome {
                                         to.hits.push((g, s, *h));
@@ -644,7 +653,7 @@ fn run_post_task(
         let l = batch.len[s];
         bg.set_length(l);
         fb.reconfig_length(l);
-        let desc = &batch.descs[s];
+        let desc = batch.desc_str(s);
         let zcfg;
         let pcfg = if cfg.z_set_by_option { cfg } else { zcfg = running_z(cfg, ctx, seq_index_base + s); &zcfg };
         let ti = if crate::prof::enabled() { Some(std::time::Instant::now()) } else { None };
@@ -654,9 +663,9 @@ fn run_post_task(
             &ctx.gm,
             bg,
             pcfg,
-            &batch.names[s],
+            batch.name_str(s),
             None,
-            if desc.is_empty() { None } else { Some(desc.as_str()) },
+            if desc.is_empty() { None } else { Some(desc) },
             batch.dsq(s),
             l,
             sv.nullsc,

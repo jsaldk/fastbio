@@ -68,6 +68,34 @@ phmmer (8 short seqs x 100k)    --cpu 8    0.410 s    0.400 s   1.03x      67.0 
 phmmer (8 short seqs x 100k)    --cpu 16   0.340 s    0.330 s   1.03x      64.0 MiB ->  63.8 MiB       exact
 ```
 
+## v0.2.1 CPU Release (Before -> After vs v0.2.0)
+
+Key v0.2.1 CPU + RSS improvements (pure CPU default, 0 MiB VRAM, zero `libcuda` loads, 100% public `SeqBatch` API compatibility preserved):
+- **Compact flat UTF-8 `SeqBatch` arenas & direct `pread` parallel plain-FASTA DB reader (`src/seqio.rs`, `src/driver.rs`):** eliminates ~1.15M per-sequence `String` heap allocations on Swiss-Prot (`read_batch_compact`), parses `>= 2 MiB` regular plain-FASTA databases across worker threads with `EINTR` retry and fail-closed EOF/validation, and disables target-DB caching on single-group `phmmer` passes (`-2.3x` to `-5.0x` peak RSS).
+- **2-row speculative fused Viterbi kernel with shared `lookup2` emission loads (`src/vit.rs`):** fuses consecutive rows `i` and `i+1` whenever `xj <= BASE_W`, halving profile transition/emission broadcasts and DP row memory traffic with lossless 1-row fallback on high-scoring hits (`-15%` Viterbi thread time).
+- **2-way AVX2 + multi-threaded deterministic calibration (`src/calibrate.rs`, `src/hmmbuild.rs`, `src/driver.rs`):** scores Forward calibration pairs via `forward_parser_pair` and MSV pairs via `ssv_xe_pair`, parallelizing across idle threads when active queries `< --cpu` (`1.46x–1.76x` faster single-query `jackhmmer`/`phmmer`).
+- **256-bit 2-stripe `decoding_avx2` (`src/decoding.rs`), balanced SSV tile splitting (`src/msv.rs`), and `Mode::Search` `per_seq` elimination (`src/engine.rs`).**
+
+Median of 3 interleaved runs after warmup on an x86-64 AVX2 host (`--device cpu`, 0 MiB VRAM, full UniProtKB/Swiss-Prot 575,748 sequences & 100k slice; 100% SHA-256 byte-exact `--tblout` and `--domtblout` vs v0.2.0):
+
+```text
+Workload (Swiss-Prot)            Threads   v0.2.0(s)  v0.2.1(s)  Speedup   Peak RSS (v0.2.0 -> v0.2.1)   Parity
+--------------------------------+--------+----------+----------+---------+-----------------------------+-------
+phmmer (1 query x 575k full)     --cpu 16     0.950      0.546     1.74x    261.2 MiB ->  55.4 MiB       EXACT
+phmmer (1 query x 575k full)     --cpu 8      0.941      0.596     1.58x    266.0 MiB ->  53.3 MiB       EXACT
+phmmer (1 query x 100k)          --cpu 1      0.475      0.438     1.08x     55.0 MiB ->  50.3 MiB       EXACT
+phmmer (4 queries x 575k full)   --cpu 16     1.159      1.089     1.06x    337.1 MiB -> 118.4 MiB       EXACT
+phmmer (16 queries x 575k full)  --cpu 16     3.543      3.451     1.03x    402.8 MiB -> 177.2 MiB       EXACT
+phmmer (16 queries x 100k)       --cpu 1     16.228     15.950     1.02x     80.2 MiB ->  73.1 MiB       EXACT
+jackhmmer -N 3 (1q x 575k full)  --cpu 16     1.679      0.956     1.76x    270.7 MiB -> 235.6 MiB       EXACT
+jackhmmer -N 3 (1q x 575k full)  --cpu 8      1.661      1.139     1.46x    271.8 MiB -> 237.2 MiB       EXACT
+jackhmmer -N 3 (4q x 100k)       --cpu 1      6.789      6.578     1.03x     68.1 MiB ->  60.2 MiB       EXACT
+jackhmmer -N 3 (4q x 100k)       --cpu 8      1.327      1.157     1.15x    107.8 MiB ->  93.9 MiB       EXACT
+jackhmmer -N 3 (4q x 100k)       --cpu 16     0.998      0.799     1.25x    139.2 MiB -> 122.9 MiB       EXACT
+jackhmmer -N 3 (4q x 100k port.) --cpu 8      1.643      1.539     1.07x    106.7 MiB ->  95.1 MiB       EXACT
+jackhmmer -N 3 (16q x 575k full) --cpu 16    11.056     10.456     1.06x    517.1 MiB -> 480.3 MiB       EXACT
+```
+
 ## Parity with Stock HMMER 3.4
 
 Evaluated head-to-head against untouched stock `phmmer-3.4` and `jackhmmer-3.4`:

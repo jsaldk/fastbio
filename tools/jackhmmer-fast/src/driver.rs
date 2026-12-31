@@ -7,11 +7,11 @@
 //! - Produces 100% deterministic, byte-identical results across thread counts, SIMD ISAs, and GPUs.
 
 use crate::bg::Bg;
-use crate::calibrate::{calibrate_hmm, CalibConfig};
+use crate::calibrate::{calibrate_hmm_mt, CalibConfig};
 use crate::engine::Engine;
 use crate::gpupipe;
 use crate::hmm::Hmm;
-use crate::hmmbuild::{build_hmm_from_msa, write_hmm_ascii, BuildConfig};
+use crate::hmmbuild::{build_hmm_from_msa_mt, write_hmm_ascii, BuildConfig};
 use crate::model::ModelCtx;
 use crate::msa::{build_msa_from_hits, write_stockholm, Msa};
 use crate::output::{self, DisplayOpts, OptEcho, Stopwatch, Timing};
@@ -92,25 +92,51 @@ impl SeqDb {
         SeqDb { path, batch_res, cache_cap, cache: None }
     }
 
-    fn for_each(&mut self, mut f: impl FnMut(Arc<SeqBatch>)) {
+    fn for_each(&mut self, threads: usize, mut f: impl FnMut(Arc<SeqBatch>)) {
         if let Some(c) = &self.cache {
             for b in c {
                 f(b.clone());
             }
             return;
         }
+        let mut cache: Option<Vec<Arc<SeqBatch>>> = if self.cache_cap > 0 { Some(Vec::new()) } else { None };
+        let mut cached_res = 0usize;
+
+        // Fast path: direct `pread` parallel plain-FASTA parsing into compact flat-arena batches.
+        if threads > 1 {
+            let mut handled = false;
+            match seqio::try_read_plain_fasta_parallel(&self.path, self.batch_res, threads, |b| {
+                let b = Arc::new(b);
+                f(b.clone());
+                if let Some(c) = cache.as_mut() {
+                    cached_res += b.residues();
+                    if cached_res <= self.cache_cap {
+                        c.push(b);
+                    } else {
+                        cache = None;
+                    }
+                }
+            }) {
+                Ok(true) => handled = true,
+                Ok(false) => {}
+                Err(e) => die(format!("Parse failed (sequence file {}):\n{}", self.path, e.0)),
+            }
+            if handled {
+                self.cache = cache;
+                return;
+            }
+        }
+
         let path = self.path.clone();
         let batch_res = self.batch_res;
         let (tx, rx) = sync_channel::<SeqBatch>(1);
-        let mut cache: Option<Vec<Arc<SeqBatch>>> = Some(Vec::new());
-        let mut cached_res = 0usize;
         std::thread::scope(|sc| {
             sc.spawn(move || {
                 let mut rdr = FastaReader::open(&path)
                     .unwrap_or_else(|e| die(format!("Failed to open sequence file {path} for reading: {}", e.0)));
                 loop {
                     let mut b = SeqBatch::default();
-                    match rdr.read_batch(&mut b, batch_res, usize::MAX) {
+                    match rdr.read_batch_compact(&mut b, batch_res, usize::MAX) {
                         Ok(true) => {
                             if tx.send(b).is_err() {
                                 break;
@@ -186,7 +212,7 @@ fn search_hmms(
             gpupipe::reset_balance_for_group();
             let grp = gpupipe::upload_group_par(gpu, &models, eng.threads, true);
             let (ghits, gstats) = eng.post_stream(&models, &cfgs, |push| {
-                db.for_each(|batch| {
+                db.for_each(eng.threads, |batch| {
                     nseqs += batch.n() as u64;
                     nres += batch.residues() as u64;
                     let t = Instant::now();
@@ -202,7 +228,7 @@ fn search_hmms(
                 st.merge(pm);
             }
         } else {
-            db.for_each(|batch| {
+            db.for_each(eng.threads, |batch| {
                 nseqs += batch.n() as u64;
                 nres += batch.residues() as u64;
                 let r = eng.run(&models, &cfgs, &batch, batch.first_index);
@@ -238,10 +264,12 @@ fn build_single_seq_hmms(
     let bg = Bg::new();
     let cond_p = matrix.conditional_probs(&bg.f).unwrap_or_else(|e| die(e));
     let n = queries.n();
+    let outer_threads = threads.min(n).max(1);
+    let inner_threads = (threads / outer_threads).max(1);
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<Hmm>>> = (0..n).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
-        for _ in 0..threads.min(n).max(1) {
+        for _ in 0..outer_threads {
             sc.spawn(|| {
                 crate::simd::hmmer_fp_init();
                 loop {
@@ -263,7 +291,7 @@ fn build_single_seq_hmms(
                         pextend,
                         &bg,
                     );
-                    calibrate_hmm(&mut hmm, &bg, isa, calib);
+                    calibrate_hmm_mt(&mut hmm, &bg, isa, calib, inner_threads);
                     *slots[i].lock().unwrap() = Some(hmm);
                 }
             });
@@ -284,7 +312,25 @@ pub fn phmmer(eng: &Engine, mut ro: RunOpts) {
     io(output::write_header(&mut *ro.out, Mode::Search, &ro.opts, &ro.seqfile, &ro.seqdb));
 
     let hmms = build_single_seq_hmms(&queries, &ro.matrix, ro.popen, ro.pextend, &ro.calib, eng.isa, eng.threads);
-    let mut db = SeqDb::new(ro.seqdb.clone(), ro.batch_res, ro.db_cache_res);
+    // Single-pass `phmmer` only needs to cache the target DB when queries split across >1 model group.
+    let mut n_groups = 0usize;
+    let mut pos = 0usize;
+    while pos < hmms.len() {
+        let mut end = pos;
+        let mut bytes = 0usize;
+        while end < hmms.len() {
+            let b = ModelCtx::approx_bytes(hmms[end].m);
+            if end > pos && (bytes + b > ro.model_budget || end - pos >= 32) {
+                break;
+            }
+            bytes += b;
+            end += 1;
+        }
+        n_groups += 1;
+        pos = end;
+    }
+    let cache_cap = if n_groups > 1 { ro.db_cache_res } else { 0 };
+    let mut db = SeqDb::new(ro.seqdb.clone(), ro.batch_res, cache_cap);
     let (ths, stats, nseqs, nres, timing) = search_hmms(eng, &hmms, &ro.pli, &mut db, ro.model_budget);
 
     let g_n = hmms.len();
@@ -478,8 +524,11 @@ pub fn jackhmmer(eng: &Engine, mut ro: RunOpts) {
         let chkali_bufs: Vec<Mutex<Option<Vec<u8>>>> = (0..m).map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
 
+        let outer_threads = eng.threads.min(m).max(1);
+        let inner_threads = (eng.threads / outer_threads).max(1);
+
         std::thread::scope(|sc| {
-            for _ in 0..eng.threads.min(m).max(1) {
+            for _ in 0..outer_threads {
                 sc.spawn(|| {
                     crate::simd::hmmer_fp_init();
                     loop {
@@ -585,13 +634,14 @@ pub fn jackhmmer(eng: &Engine, mut ro: RunOpts) {
                             writeln!(state.out_buf, "@@ Continuing to next round.\n").unwrap();
                             state.prev_inc_targets = cur_inc;
                             state.prev_subseqs = new_subseqs;
-                            let next_hmm = build_hmm_from_msa(
+                            let next_hmm = build_hmm_from_msa_mt(
                                 &msa,
                                 &msa_name,
                                 state.qdesc.as_deref(),
                                 &ro.build,
                                 &bg,
                                 eng.isa,
+                                inner_threads,
                             );
                             state.current_hmm = next_hmm;
                         }

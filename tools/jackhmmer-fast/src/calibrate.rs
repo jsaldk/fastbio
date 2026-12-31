@@ -9,9 +9,9 @@
 use crate::alphabet::{K, SENTINEL};
 use crate::bg::Bg;
 use crate::easel::{Randomness, CONST_LOG2};
-use crate::fwdback::{forward, FbProfile, Omx};
+use crate::fwdback::{forward, forward_parser_pair, FbProfile, Omx};
 use crate::hmm::{Hmm, FLAMBDA, FTAU, MLAMBDA, MMU, VLAMBDA, VMU};
-use crate::msv::{isa_width, MsvProfile};
+use crate::msv::{isa_width, ssv_pair_supported, ssv_xe_pair, tjb_b, MsvProfile, Xe};
 use crate::profile::Profile;
 use crate::simd::Isa;
 use crate::vit::{vit_batch, Target, VitProfile, VitWorkspace};
@@ -183,52 +183,155 @@ fn exp_tail_fit_fixed_lambda(scores: &mut [f64], tail_mass: f64, lambda: f64) ->
 
 /// Calibrate `hmm.evparam` (MMU, MLAMBDA, VMU, VLAMBDA, FTAU, FLAMBDA) deterministically.
 pub fn calibrate_hmm(hmm: &mut Hmm, bg: &Bg, isa: Isa, cfg: &CalibConfig) {
+    calibrate_hmm_mt(hmm, bg, isa, cfg, 1);
+}
+
+/// Multi-threaded deterministic calibration (`calibrate_hmm_mt(..., 1)` == `calibrate_hmm_mt(..., T)`
+/// bit-for-bit): generates all random calibration sequences sequentially from `rng`, then scores
+/// MSV (2-way lockstep when supported), Viterbi (SIMD lane-batched), and Forward (2-way AVX2
+/// `forward_parser_pair`) across up to `threads` workers.
+pub fn calibrate_hmm_mt(hmm: &mut Hmm, bg: &Bg, isa: Isa, cfg: &CalibConfig, threads: usize) {
+    crate::simd::hmmer_fp_init();
     let lam = estimate_lambda(hmm, bg);
     let seed = if cfg.seed == 0 { 42 } else { cfg.seed };
     let mut rng = Randomness::new_fast(seed);
+    let nt = threads.max(1);
 
     let mut bg_l = bg.clone();
     let gm = Profile::config(hmm, &bg_l, cfg.em_l);
     let mut msv = MsvProfile::new(&gm);
     msv.build_tables(isa_width(isa));
 
-    // 1. MSV Gumbel mu
+    // Generate all 3 random sequence sets upfront in exact sequential RNG order.
     bg_l.set_length(cfg.em_l);
     let null_m = bg_l.null_one(cfg.em_l);
     let (mdsq, moff) = gen_random_seqs(&mut rng, &bg_l.f, cfg.em_n, cfg.em_l);
-    let mut mscores = Vec::with_capacity(cfg.em_n);
-    for &o in &moff {
-        let sc = msv.score(isa, &mdsq[o..o + cfg.em_l + 2], cfg.em_l);
-        mscores.push((sc - null_m) as f64 / CONST_LOG2);
+
+    bg_l.set_length(cfg.ev_l);
+    let null_v = bg_l.null_one(cfg.ev_l);
+    let (vdsq, voff) = gen_random_seqs(&mut rng, &bg_l.f, cfg.ev_n, cfg.ev_l);
+
+    bg_l.set_length(cfg.ef_l);
+    let null_f = bg_l.null_one(cfg.ef_l);
+    let (fdsq, foff) = gen_random_seqs(&mut rng, &bg_l.f, cfg.ef_n, cfg.ef_l);
+
+    // 1. MSV Gumbel mu
+    let m_use_pair = ssv_pair_supported(&msv, isa) && msv.ssv_applicable(tjb_b(cfg.em_l));
+    let mut mscores = vec![0.0f64; cfg.em_n];
+    let score_msv_slice = |offs: &[usize], out: &mut [f64]| {
+        let mut idx = 0usize;
+        if m_use_pair {
+            while idx + 1 < offs.len() {
+                let o0 = offs[idx];
+                let o1 = offs[idx + 1];
+                let d0 = &mdsq[o0..o0 + cfg.em_l + 2];
+                let d1 = &mdsq[o1..o1 + cfg.em_l + 2];
+                let (x0, x1) = ssv_xe_pair(&msv, isa, d0, cfg.em_l, d1, cfg.em_l);
+                let sc0 = msv.score_from_xe(isa, Xe::Value(x0), d0, cfg.em_l);
+                let sc1 = msv.score_from_xe(isa, Xe::Value(x1), d1, cfg.em_l);
+                out[idx] = (sc0 - null_m) as f64 / CONST_LOG2;
+                out[idx + 1] = (sc1 - null_m) as f64 / CONST_LOG2;
+                idx += 2;
+            }
+        }
+        while idx < offs.len() {
+            let o = offs[idx];
+            let sc = msv.score(isa, &mdsq[o..o + cfg.em_l + 2], cfg.em_l);
+            out[idx] = (sc - null_m) as f64 / CONST_LOG2;
+            idx += 1;
+        }
+    };
+    if nt <= 1 || cfg.em_n < 32 {
+        score_msv_slice(&moff, &mut mscores);
+    } else {
+        let w = nt.min(cfg.em_n / 16).max(1);
+        let chunk = cfg.em_n.div_ceil(w);
+        std::thread::scope(|sc| {
+            for (offs, out) in moff.chunks(chunk).zip(mscores.chunks_mut(chunk)) {
+                sc.spawn(move || {
+                    crate::simd::hmmer_fp_init();
+                    score_msv_slice(offs, out);
+                });
+            }
+        });
     }
     let mmu = gumbel_fit_fixed_lambda(&mscores, lam);
 
     // 2. Viterbi Gumbel mu
     let vit = VitProfile::new(&gm);
-    bg_l.set_length(cfg.ev_l);
-    let null_v = bg_l.null_one(cfg.ev_l);
-    let (vdsq, voff) = gen_random_seqs(&mut rng, &bg_l.f, cfg.ev_n, cfg.ev_l);
     let vtargets: Vec<Target> = voff
         .iter()
         .map(|&o| Target { dsq: &vdsq[o..o + cfg.ev_l + 2], l: cfg.ev_l })
         .collect();
     let mut vraw = vec![0.0f32; cfg.ev_n];
-    let mut vws = VitWorkspace::default();
-    vit_batch(&vit, isa, &vtargets, &mut vraw, &mut vws);
+    if nt <= 1 || cfg.ev_n < 64 {
+        let mut vws = VitWorkspace::default();
+        vit_batch(&vit, isa, &vtargets, &mut vraw, &mut vws);
+    } else {
+        let w = nt.min(cfg.ev_n / 32).max(1);
+        let chunk = cfg.ev_n.div_ceil(w);
+        std::thread::scope(|sc| {
+            for (vt, vr) in vtargets.chunks(chunk).zip(vraw.chunks_mut(chunk)) {
+                let vit_ref = &vit;
+                sc.spawn(move || {
+                    crate::simd::hmmer_fp_init();
+                    let mut vws = VitWorkspace::default();
+                    vit_batch(vit_ref, isa, vt, vr, &mut vws);
+                });
+            }
+        });
+    }
     let vscores: Vec<f64> = vraw.iter().map(|&sc| (sc - null_v) as f64 / CONST_LOG2).collect();
     let vmu = gumbel_fit_fixed_lambda(&vscores, lam);
 
-    // 3. Forward exponential tail tau
-    let mut om = FbProfile::new(&gm);
-    om.reconfig_length(cfg.ef_l);
-    bg_l.set_length(cfg.ef_l);
-    let null_f = bg_l.null_one(cfg.ef_l);
-    let (fdsq, foff) = gen_random_seqs(&mut rng, &bg_l.f, cfg.ef_n, cfg.ef_l);
-    let mut oxf = Omx::default();
-    let mut fscores = Vec::with_capacity(cfg.ef_n);
-    for &o in &foff {
-        let sc = forward(false, &fdsq[o..o + cfg.ef_l + 2], cfg.ef_l, &om, &mut oxf);
-        fscores.push((sc - null_f) as f64 / CONST_LOG2);
+    // 3. Forward exponential tail tau (2-way AVX2 `forward_parser_pair`)
+    let mut om_base = FbProfile::new(&gm);
+    om_base.reconfig_length(cfg.ef_l);
+    let mut fscores = vec![0.0f64; cfg.ef_n];
+    let score_fwd_slice = |offs: &[usize], out: &mut [f64], om_src: &FbProfile| {
+        let mut om = om_src.clone();
+        let mut oxf0 = Omx::default();
+        let mut oxf1 = Omx::default();
+        let mut dpf2: Vec<[f32; 8]> = Vec::new();
+        let mut idx = 0usize;
+        while idx + 1 < offs.len() {
+            let o0 = offs[idx];
+            let o1 = offs[idx + 1];
+            let (sc0, sc1) = forward_parser_pair(
+                &fdsq[o0..o0 + cfg.ef_l + 2],
+                cfg.ef_l,
+                &fdsq[o1..o1 + cfg.ef_l + 2],
+                cfg.ef_l,
+                &mut om,
+                &mut oxf0,
+                &mut oxf1,
+                &mut dpf2,
+            );
+            out[idx] = (sc0 - null_f) as f64 / CONST_LOG2;
+            out[idx + 1] = (sc1 - null_f) as f64 / CONST_LOG2;
+            idx += 2;
+        }
+        if idx < offs.len() {
+            let o = offs[idx];
+            om.reconfig_length(cfg.ef_l);
+            let sc = forward(false, &fdsq[o..o + cfg.ef_l + 2], cfg.ef_l, &om, &mut oxf0);
+            out[idx] = (sc - null_f) as f64 / CONST_LOG2;
+        }
+    };
+    if nt <= 1 || cfg.ef_n < 16 {
+        score_fwd_slice(&foff, &mut fscores, &om_base);
+    } else {
+        let w = nt.min(cfg.ef_n / 8).max(1);
+        let chunk = (cfg.ef_n.div_ceil(w) + 1) & !1; // keep chunks even for full 2-way pairs
+        std::thread::scope(|sc| {
+            for (offs, out) in foff.chunks(chunk).zip(fscores.chunks_mut(chunk)) {
+                let om_ref = &om_base;
+                sc.spawn(move || {
+                    crate::simd::hmmer_fp_init();
+                    score_fwd_slice(offs, out, om_ref);
+                });
+            }
+        });
     }
     let ftau = exp_tail_fit_fixed_lambda(&mut fscores, cfg.ef_t, lam);
 
