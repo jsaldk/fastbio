@@ -615,3 +615,117 @@ fn test_protein_k9_hybrid_simd_vs_scalar_and_fifo() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_unwrapped_chromosome_streaming_parity_and_bounded_rss() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let dir = temp_dir("unwrapped_chr_rss");
+    let unwrapped_fa = dir.join("chr_unwrapped.fa");
+    let unwrapped_gz = dir.join("chr_unwrapped.fa.gz");
+    let wrapped_fa = dir.join("chr_wrapped.fa");
+
+    // Build a 32 MiB single-record DNA chromosome (unwrapped single line vs 80-bp wrapped).
+    const CHR_LEN: usize = 32 * 1024 * 1024;
+    let bases = b"ACGT";
+    let mut x: u64 = 0x517cc1b727220a95;
+    let mut seq = Vec::with_capacity(CHR_LEN);
+    for _ in 0..CHR_LEN {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seq.push(bases[(x & 3) as usize]);
+    }
+
+    {
+        let mut f = fs::File::create(&unwrapped_fa).unwrap();
+        f.write_all(b">chr1 unwrapped 32MiB test\n").unwrap();
+        f.write_all(&seq).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+    {
+        let f = fs::File::create(&unwrapped_gz).unwrap();
+        let mut gz = GzEncoder::new(f, Compression::fast());
+        gz.write_all(b">chr1 unwrapped 32MiB test\n").unwrap();
+        gz.write_all(&seq).unwrap();
+        gz.write_all(b"\n").unwrap();
+        gz.finish().unwrap();
+    }
+    {
+        let mut f = fs::File::create(&wrapped_fa).unwrap();
+        f.write_all(b">chr1 unwrapped 32MiB test\n").unwrap();
+        for chunk in seq.chunks(80) {
+            f.write_all(chunk).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+    }
+    drop(seq);
+
+    let run_sketch = |tag: &str, inp: &PathBuf, threads: &str| -> Option<u64> {
+        let out = dir.join(tag);
+        let time_bin = PathBuf::from("/usr/bin/time");
+        if time_bin.exists() {
+            let rss_file = dir.join(format!("{tag}.rss"));
+            let st = Command::new(&time_bin)
+                .args(["-f", "%M", "-o"])
+                .arg(&rss_file)
+                .arg(bin_path())
+                .args(["sketch", "-I", "chr1_ref", "-p", threads, "-o"])
+                .arg(&out)
+                .arg(inp)
+                .status()
+                .unwrap();
+            assert!(st.success(), "mash-fast sketch failed for {tag}");
+            let kb: u64 = fs::read_to_string(&rss_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            Some(kb)
+        } else {
+            let st = Command::new(bin_path())
+                .args(["sketch", "-I", "chr1_ref", "-p", threads, "-o"])
+                .arg(&out)
+                .arg(inp)
+                .status()
+                .unwrap();
+            assert!(st.success(), "mash-fast sketch failed for {tag}");
+            None
+        }
+    };
+
+    let _ = run_sketch("wrap_1t", &wrapped_fa, "1");
+    let rss_u1 = run_sketch("unwrap_1t", &unwrapped_fa, "1");
+    let rss_u16 = run_sketch("unwrap_16t", &unwrapped_fa, "16");
+    let rss_gz1 = run_sketch("unwrap_gz_1t", &unwrapped_gz, "1");
+    let rss_gz16 = run_sketch("unwrap_gz_16t", &unwrapped_gz, "16");
+
+    let ref_msh = fs::read(dir.join("wrap_1t.msh")).unwrap();
+    for tag in ["unwrap_1t", "unwrap_16t", "unwrap_gz_1t", "unwrap_gz_16t"] {
+        assert_eq!(
+            ref_msh,
+            fs::read(dir.join(format!("{tag}.msh"))).unwrap(),
+            "unwrapped streaming parity mismatch for {tag}"
+        );
+    }
+
+    // Peak RSS must stay well below the 32 MiB unwrapped chromosome size at both 1t and 16t.
+    for (tag, rss_kb) in [
+        ("unwrap_1t", rss_u1),
+        ("unwrap_16t", rss_u16),
+        ("unwrap_gz_1t", rss_gz1),
+        ("unwrap_gz_16t", rss_gz16),
+    ] {
+        if let Some(kb) = rss_kb {
+            assert!(
+                kb < 24 * 1024,
+                "{tag} peak RSS {} KiB exceeded 24 MiB bound on 32 MiB unwrapped chromosome",
+                kb
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

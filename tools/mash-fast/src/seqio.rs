@@ -59,6 +59,22 @@ impl SeqReader {
     }
 
     #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match &mut self.inner {
+            ReaderInner::Plain(r) => r.fill_buf(),
+            ReaderInner::Gzip(r) => r.fill_buf(),
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        match &mut self.inner {
+            ReaderInner::Plain(r) => r.consume(amt),
+            ReaderInner::Gzip(r) => r.consume(amt),
+        }
+    }
+
+    #[inline]
     fn read_line_raw(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
         dst.clear();
         let n = match &mut self.inner {
@@ -212,8 +228,7 @@ impl SeqReader {
         F: FnMut(SeqEvent<'_>),
     {
         let cap = chunk_cap.max(overlap + 1024);
-        let mut seq_buf: Vec<u8> = Vec::with_capacity(cap + 4096);
-        let mut line = std::mem::take(&mut self.scratch_line);
+        let mut seq_buf: Vec<u8> = Vec::with_capacity(cap);
 
         let flush_chunk = |buf: &mut Vec<u8>, on_event: &mut F, final_flush: bool| {
             if buf.is_empty() {
@@ -240,7 +255,6 @@ impl SeqReader {
                     if n == 0 {
                         self.eof = true;
                         self.line_buf = tmp;
-                        self.scratch_line = line;
                         return Ok(());
                     }
                     if !tmp.is_empty() && (tmp[0] == b'>' || tmp[0] == b'@') {
@@ -264,61 +278,166 @@ impl SeqReader {
             let mut rec_len = 0u64;
 
             if !is_fastq {
+                let mut at_line_start = true;
                 loop {
-                    let n = self.read_line_raw(&mut line)?;
-                    if n == 0 {
-                        self.eof = true;
+                    let mut hit_next_header = false;
+                    let consumed = {
+                        let buf = self.fill_buf()?;
+                        if buf.is_empty() {
+                            self.eof = true;
+                            break;
+                        }
+                        let mut pos = 0usize;
+                        while pos < buf.len() {
+                            if at_line_start {
+                                let b = buf[pos];
+                                if b == b'>' {
+                                    hit_next_header = true;
+                                    break;
+                                }
+                                if b == b'\n' || b == b'\r' {
+                                    pos += 1;
+                                    continue;
+                                }
+                                at_line_start = false;
+                            }
+                            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+                            let end_idx = buf.len().min(pos + avail);
+                            let slice = &buf[pos..end_idx];
+                            if let Some(rel) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                                if rel > 0 {
+                                    seq_buf.extend_from_slice(&slice[..rel]);
+                                    rec_len += rel as u64;
+                                }
+                                if slice[rel] == b'\n' {
+                                    at_line_start = true;
+                                }
+                                pos += rel + 1;
+                            } else {
+                                seq_buf.extend_from_slice(slice);
+                                rec_len += slice.len() as u64;
+                                pos += slice.len();
+                            }
+                            if seq_buf.len() >= cap {
+                                flush_chunk(&mut seq_buf, &mut on_event, false);
+                            }
+                        }
+                        pos
+                    };
+                    self.consume(consumed);
+                    if hit_next_header {
                         break;
-                    }
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if line[0] == b'>' {
-                        let recycled = std::mem::take(&mut self.line_buf);
-                        self.pending_header = Some(line);
-                        line = recycled;
-                        break;
-                    }
-                    rec_len += line.len() as u64;
-                    seq_buf.extend_from_slice(&line);
-                    if seq_buf.len() >= cap {
-                        flush_chunk(&mut seq_buf, &mut on_event, false);
                     }
                 }
                 flush_chunk(&mut seq_buf, &mut on_event, true);
                 on_event(SeqEvent::End(rec_len));
             } else {
+                let mut at_line_start = true;
+                let mut hit_plus = false;
                 loop {
-                    let n = self.read_line_raw(&mut line)?;
-                    if n == 0 {
-                        self.eof = true;
-                        break;
-                    }
-                    if !line.is_empty() && line[0] == b'+' {
-                        break;
-                    }
-                    rec_len += line.len() as u64;
-                    seq_buf.extend_from_slice(&line);
-                    if seq_buf.len() >= cap {
-                        flush_chunk(&mut seq_buf, &mut on_event, false);
-                    }
-                }
-                flush_chunk(&mut seq_buf, &mut on_event, true);
-                if !self.eof {
-                    let mut qual_len = 0u64;
-                    while qual_len < rec_len {
-                        let n = self.read_line_raw(&mut line)?;
-                        if n == 0 {
+                    let consumed = {
+                        let buf = self.fill_buf()?;
+                        if buf.is_empty() {
                             self.eof = true;
                             break;
                         }
-                        qual_len += line.len() as u64;
+                        let mut pos = 0usize;
+                        while pos < buf.len() {
+                            if at_line_start {
+                                let b = buf[pos];
+                                if b == b'+' {
+                                    hit_plus = true;
+                                    break;
+                                }
+                                if b == b'\n' || b == b'\r' {
+                                    pos += 1;
+                                    continue;
+                                }
+                                at_line_start = false;
+                            }
+                            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+                            let end_idx = buf.len().min(pos + avail);
+                            let slice = &buf[pos..end_idx];
+                            if let Some(rel) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                                if rel > 0 {
+                                    seq_buf.extend_from_slice(&slice[..rel]);
+                                    rec_len += rel as u64;
+                                }
+                                if slice[rel] == b'\n' {
+                                    at_line_start = true;
+                                }
+                                pos += rel + 1;
+                            } else {
+                                seq_buf.extend_from_slice(slice);
+                                rec_len += slice.len() as u64;
+                                pos += slice.len();
+                            }
+                            if seq_buf.len() >= cap {
+                                flush_chunk(&mut seq_buf, &mut on_event, false);
+                            }
+                        }
+                        pos
+                    };
+                    self.consume(consumed);
+                    if hit_plus {
+                        break;
+                    }
+                }
+                flush_chunk(&mut seq_buf, &mut on_event, true);
+                if hit_plus && !self.eof {
+                    // Discard the '+' separator line without allocating.
+                    loop {
+                        let (consumed, done) = {
+                            let buf = self.fill_buf()?;
+                            if buf.is_empty() {
+                                self.eof = true;
+                                break;
+                            }
+                            match buf.iter().position(|&b| b == b'\n') {
+                                Some(rel) => (rel + 1, true),
+                                None => (buf.len(), false),
+                            }
+                        };
+                        self.consume(consumed);
+                        if done {
+                            break;
+                        }
+                    }
+                    // Skip quality bytes until total non-newline quality bytes >= rec_len,
+                    // finishing on the trailing newline of the final quality line.
+                    let mut qual_len = 0u64;
+                    while !self.eof {
+                        let (consumed, done) = {
+                            let buf = self.fill_buf()?;
+                            if buf.is_empty() {
+                                self.eof = true;
+                                break;
+                            }
+                            let mut pos = 0usize;
+                            let mut finished = false;
+                            while pos < buf.len() {
+                                let b = buf[pos];
+                                pos += 1;
+                                if b == b'\n' {
+                                    if qual_len >= rec_len {
+                                        finished = true;
+                                        break;
+                                    }
+                                } else if b != b'\r' {
+                                    qual_len += 1;
+                                }
+                            }
+                            (pos, finished)
+                        };
+                        self.consume(consumed);
+                        if done {
+                            break;
+                        }
                     }
                 }
                 on_event(SeqEvent::End(rec_len));
             }
         }
-        self.scratch_line = line;
         Ok(())
     }
 }

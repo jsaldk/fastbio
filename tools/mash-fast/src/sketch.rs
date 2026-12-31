@@ -660,7 +660,7 @@ fn sketch_single_file_reuse(
 ) -> io::Result<Vec<SketchEntry>> {
     let mut reader = SeqReader::open(path)?;
     let overlap = (params.kmer_size as usize).saturating_sub(1);
-    const STREAM_CHUNK_CAP: usize = 128 * 1024;
+    const STREAM_CHUNK_CAP: usize = 64 * 1024;
 
     if params.individual {
         let mut entries = Vec::new();
@@ -944,26 +944,26 @@ where
             }
 
             let seg = &buf[idx..];
-            let (line_end, hit_nl) = match seg.iter().position(|&b| b == b'\n') {
-                Some(rel) => (rel, true),
-                None => (seg.len(), false),
-            };
-            if in_record {
-                let mut line = &seg[..line_end];
-                while line.last() == Some(&b'\r') {
-                    line = &line[..line.len() - 1];
+            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+            let search = &seg[..seg.len().min(avail)];
+            if let Some(rel) = search.iter().position(|&b| b == b'\n' || b == b'\r') {
+                if in_record && rel > 0 {
+                    rec_len += rel as u64;
+                    seq_buf.extend_from_slice(&search[..rel]);
                 }
-                if !line.is_empty() {
-                    rec_len += line.len() as u64;
-                    seq_buf.extend_from_slice(line);
-                    if seq_buf.len() >= cap {
-                        flush_chunk(&mut seq_buf, &mut on_event, false);
-                    }
+                if search[rel] == b'\n' {
+                    line_start = true;
                 }
+                idx += rel + 1;
+            } else {
+                if in_record && !search.is_empty() {
+                    rec_len += search.len() as u64;
+                    seq_buf.extend_from_slice(search);
+                }
+                idx += search.len();
             }
-            idx += if hit_nl { line_end + 1 } else { line_end };
-            if hit_nl {
-                line_start = true;
+            if in_record && seq_buf.len() >= cap {
+                flush_chunk(&mut seq_buf, &mut on_event, false);
             }
         }
     }
@@ -1044,7 +1044,7 @@ fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<
 
     let lut = Arc::new(params.build_alphabet_lut());
     let overlap = (params.kmer_size as usize).saturating_sub(1);
-    const STREAM_CHUNK_CAP: usize = 128 * 1024;
+    const STREAM_CHUNK_CAP: usize = 64 * 1024;
 
     // Fast path: direct `pread` record-boundary parallel sketching for plain regular FASTA files.
     // Use `std::fs::metadata` BEFORE `File::open` so FIFOs/process substitution are never opened twice.
@@ -1074,7 +1074,10 @@ fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<
                                 } else {
                                     find_next_fasta_header(&file, target, file_len)?
                                 };
-                                if next > prev && next < file_len {
+                                if next >= file_len {
+                                    break;
+                                }
+                                if next > prev {
                                     bounds.push(next);
                                 }
                             }
@@ -1414,7 +1417,7 @@ fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<
         data: Vec<u8>,
         offsets: Vec<u32>,
     }
-    let queue: Arc<SketchChunkQueue<SeqChunk>> = Arc::new(SketchChunkQueue::new(threads * 2));
+    let queue: Arc<SketchChunkQueue<SeqChunk>> = Arc::new(SketchChunkQueue::new(threads.min(8) * 2));
     let abort = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::with_capacity(threads);
@@ -1463,6 +1466,17 @@ fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<
                 seq_count += 1;
             }
             SeqEvent::Chunk(chunk) => {
+                if !cur_data.is_empty() && cur_data.len() + chunk.len() > 256 * 1024 {
+                    let send = SeqChunk {
+                        data: std::mem::replace(&mut cur_data, Vec::with_capacity(256 * 1024)),
+                        offsets: std::mem::replace(&mut cur_offsets, {
+                            let mut v = Vec::with_capacity(1024);
+                            v.push(0u32);
+                            v
+                        }),
+                    };
+                    let _ = queue.push(send);
+                }
                 cur_data.extend_from_slice(chunk);
                 cur_offsets.push(cur_data.len() as u32);
                 if cur_data.len() >= 256 * 1024 {
