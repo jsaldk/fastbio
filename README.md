@@ -5,6 +5,42 @@
 
 **AI-accelerated native Rust, C, and CUDA rewrites of widely used bioinformatics and protein ML tools** — inspired by [**colabfold-cuda**](https://github.com/sokrypton/colabfold-cuda) by [Sergey Ovchinnikov](https://github.com/sokrypton), which sparked this effort by showing how far standalone, zero-bloat native ports can push scientific bioinformatics software.
 
+## Check output parity and speed
+
+**Does FastBio give me the same result?** The default parity check compares every byte of output, including headers, record order, spaces and final newlines. A `PASS` means the selected command matched on every file it tested.
+
+### Try it on seven tiny FASTA files
+
+From your FastBio checkout, run `./parity --build` once if you need the CPU tools. This needs Python 3.8+, Cargo, Bash and a C compiler. With the binaries installed, the checks run offline against [saved outputs from the original tools](tests/parity/README.md#references).
+
+```bash
+./parity                   # All six checks on seven files
+./parity seqtk.clean       # One check
+./parity seqkit ufasta     # Two tools
+./parity --list            # See the exact commands
+```
+
+A complete pass reads **42/42 byte-identical · 61,670 bytes matched**. If a byte differs, the report names the file and shows the first difference.
+
+### Check BLASTP, DIAMOND, FAMSA, CD-HIT and FastGZ
+
+With independent originals on PATH, run `./parity extended --build` once, then `./parity extended`. Select a subset with `./parity blastp diamond cdhit`. The [nine additional checks](tests/parity/README.md#qualify-the-five-additional-tools) reuse the public inputs. They report **14 exact comparisons** separately from **7 lossless gzip round trips**. The default suite stays offline.
+
+### Benchmark the FASTA files in your current folder
+
+Install the originals you want to test (`seqtk`, `seqkit` or `ufasta`) on your `PATH`. From the checkout, save the runner's location with `export PARITY="$PWD/parity"`. Then run these one-liners from any data folder.
+
+```bash
+"$PARITY" seqtk --here --bench           # Both seqtk checks on all local FASTA files
+"$PARITY" seqkit ufasta --here --bench   # Multiple tools
+"$PARITY" --here --bench                 # All six checks
+"$PARITY" seqtk --input reads.fa --bench # Just one file
+```
+
+`--here` reads plain FASTA files in the current folder only. `--bench` runs each original and FastBio side by side and checks the output every time. Each passing check shows the median time for each tool and the ratio **original time ÷ FastBio time**. For example, **2×** means FastBio took half the time. Tiny files mostly measure startup, so use representative files for speed tests.
+
+If FastBio aliases hide your originals, add `--stock-dir /path/to/originals`. [See benchmark details, supported files and JSON output](tests/parity/README.md).
+
 ## Speedups
 
 [Peak speedup chart](#peak-speedups) · [Performance guide](PERFORMANCE.md) · [Install a tool](#install-a-single-tool) · [Additional tools](ADDITIONAL.md) · [Licenses](NOTICE.md)
