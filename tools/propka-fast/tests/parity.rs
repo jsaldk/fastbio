@@ -251,3 +251,137 @@ fn cli_flags_and_batch_mode() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn simd_scalar_matches_default_on_large_synthetic_protein() {
+    // Build a >400-atom helix-like chain (exceeds 384-atom cell-span threshold!)
+    // so both cell-span counting sort and AVX2/scalar desolvation are exercised.
+    let mut pdb = String::with_capacity(64 * 1024);
+    let mut atom_id = 1;
+    let res_cycle = ["ASP", "LYS", "GLU", "ARG", "HIS", "TYR", "CYS", "ALA"];
+    for r in 1..=90 {
+        let res = res_cycle[(r - 1) % res_cycle.len()];
+        let ang = (r as f64) * 1.75;
+        let cx = 8.0 * ang.cos() + (r as f64) * 0.2;
+        let cy = 8.0 * ang.sin();
+        let cz = (r as f64) * 1.5;
+        let mut add = |name: &str, dx: f64, dy: f64, dz: f64, elem: &str| {
+            pdb.push_str(&format!(
+                "ATOM  {:5} {:<4} {:3} A{:4}    {:8.3}{:8.3}{:8.3}  1.00 10.00          {:>2}\n",
+                atom_id, name, res, r, cx + dx, cy + dy, cz + dz, elem
+            ));
+            atom_id += 1;
+        };
+        add(" N  ", 0.0, 0.0, 0.0, "N");
+        add(" CA ", 1.45, 0.0, 0.0, "C");
+        add(" C  ", 2.0, 1.42, 0.0, "C");
+        add(" O  ", 1.25, 2.39, 0.0, "O");
+        add(" CB ", 1.98, -0.76, -1.21, "C");
+        match res {
+            "ASP" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" OD1", 4.05, 0.33, -1.21, "O");
+                add(" OD2", 4.05, -1.85, -1.21, "O");
+            }
+            "GLU" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" CD ", 4.20, -1.90, -1.21, "C");
+                add(" OE1", 4.80, -1.80, -0.15, "O");
+                add(" OE2", 4.20, -2.95, -1.85, "O");
+            }
+            "LYS" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" CD ", 4.20, 0.50, -1.21, "C");
+                add(" CE ", 5.65, 0.50, -1.21, "C");
+                add(" NZ ", 6.35, 1.75, -1.21, "N");
+            }
+            "ARG" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" CD ", 4.20, -1.90, -1.21, "C");
+                add(" NE ", 5.60, -1.90, -1.21, "N");
+                add(" CZ ", 6.35, -3.00, -1.21, "C");
+                add(" NH1", 5.80, -4.20, -1.21, "N");
+                add(" NH2", 7.65, -2.90, -1.21, "N");
+            }
+            "HIS" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" ND1", 4.20, 0.38, -1.21, "N");
+                add(" CD2", 4.30, -1.82, -1.21, "C");
+                add(" CE1", 5.45, -0.02, -1.21, "C");
+                add(" NE2", 5.55, -1.36, -1.21, "N");
+            }
+            "TYR" => {
+                add(" CG ", 3.45, -0.76, -1.21, "C");
+                add(" OH ", 7.65, -0.76, -1.21, "O");
+            }
+            "CYS" => {
+                add(" SG ", 3.65, -0.76, -1.21, "S");
+            }
+            _ => {}
+        }
+    }
+    pdb.push_str("END\n");
+
+    let params = Parameters::default_propka35();
+    let opts = Options::default();
+    propka_fast::energy::CpuSimd::set_forced(Some(propka_fast::energy::CpuSimd::Scalar));
+    let res_scalar = run_pdb_str(&pdb, "syn90", &params, &opts).unwrap();
+    propka_fast::energy::CpuSimd::set_forced(None);
+    let res_simd = run_pdb_str(&pdb, "syn90", &params, &opts).unwrap();
+
+    assert_eq!(res_scalar.pka_text, res_simd.pka_text, "SIMD vs scalar .pka mismatch");
+    assert_eq!(res_scalar.average.groups.len(), res_simd.average.groups.len());
+    for (gs, gv) in res_scalar.average.groups.iter().zip(res_simd.average.groups.iter()) {
+        assert!((gs.pka_value - gv.pka_value).abs() < 1e-12);
+        assert!((gs.energy_volume - gv.energy_volume).abs() < 1e-12);
+        assert_eq!(gs.num_volume, gv.num_volume);
+    }
+}
+
+#[test]
+fn flat_grid_matches_spatial_grid_and_falls_back_on_huge_span() {
+    use propka_fast::spatial::{FlatGrid, SpatialGrid};
+    let mut pts = Vec::new();
+    for i in 0..200 {
+        let a = i as f64 * 0.73;
+        pts.push(Vec3::new((a.sin() * 25.0) - 5.0, a.cos() * 20.0, (i as f64) * 0.31 - 15.0));
+    }
+    let sg = SpatialGrid::build(&pts, 6.0);
+    let fg = FlatGrid::try_build(&pts, 6.0).expect("compact cloud must build FlatGrid");
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for p in &pts {
+        sg.query_cube(*p, 1, &mut a);
+        fg.query_cube(*p, 1, &mut b);
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+    }
+    // Pathological huge bounding box must return None (triggering SpatialGrid fallback).
+    let huge = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1e7, 1e7, 1e7)];
+    assert!(FlatGrid::try_build(&huge, 2.51).is_none());
+}
+
+#[test]
+fn folding_and_charge_profiles_match_naive_group_sums() {
+    let params = Parameters::default_propka35();
+    let opts = Options::default();
+    let res = run_pdb_str(MINI_PEPTIDE_PDB, "mini", &params, &opts).unwrap();
+    let fp = propka_fast::profile::get_folding_profile(&res.average, "neutral", [0.0, 14.0, 1.0]);
+    for &(ph, ddg) in &fp.profile {
+        let naive: f64 = res
+            .average
+            .groups
+            .iter()
+            .map(|g| g.calculate_folding_energy(ph, "neutral"))
+            .sum();
+        assert!((ddg - naive).abs() < 1e-10, "ph={ph}: {ddg} vs {naive}");
+    }
+    let (cp, pi) = propka_fast::profile::get_charge_profile_and_pi(&res.average, [0.0, 14.0, 1.0]);
+    assert_eq!(pi, get_pi(&res.average));
+    for (ph, q_u, q_f) in cp {
+        let (nu, nf) = propka_fast::profile::calculate_charge(&res.average.groups, ph);
+        assert!((q_u - nu).abs() < 1e-12);
+        assert!((q_f - nf).abs() < 1e-12);
+    }
+}

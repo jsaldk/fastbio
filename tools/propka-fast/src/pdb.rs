@@ -181,30 +181,59 @@ fn format_res3(raw: &[u8]) -> TinyStr<4> {
     TinyStr::from_str_trunc(std::str::from_utf8(&buf).unwrap_or("   "))
 }
 
-fn parse_atom_line(line: &[u8], terminal: Option<&'static str>) -> Result<Atom, String> {
-    let name_bytes = trim_ascii(slice_bytes(line, 12, 16));
+extern "C" {
+    fn memchr(s: *const std::ffi::c_void, c: std::ffi::c_int, n: usize) -> *const std::ffi::c_void;
+}
+
+struct FastLines<'a> {
+    d: &'a [u8],
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for FastLines<'a> {
+    type Item = &'a [u8];
+    #[inline]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.done {
+            return None;
+        }
+        let s = self.pos;
+        let rest = &self.d[s..];
+        let p = unsafe { memchr(rest.as_ptr() as *const _, b'\n' as _, rest.len()) };
+        if p.is_null() {
+            self.done = true;
+            return Some(rest);
+        }
+        let e = s + (p as usize - rest.as_ptr() as usize);
+        self.pos = e + 1;
+        Some(&self.d[s..e])
+    }
+}
+
+fn parse_atom_line(line: &[u8], terminal: Option<&'static str>, is_hetatm_in: bool) -> Result<Atom, String> {
+    let name_bytes = trim_ascii(&line[12..16]);
     let name = TinyStr::from_str_trunc(std::str::from_utf8(name_bytes).unwrap_or(""));
-    let numb_str = std::str::from_utf8(slice_bytes(line, 6, 11)).unwrap_or("");
-    let numb = match parse_i32_fast(slice_bytes(line, 6, 11)) {
+    let numb = match parse_i32_fast(&line[6..11]) {
         Ok(n) => n,
-        Err(_) => decode_hybrid36(numb_str)?,
+        Err(_) => decode_hybrid36(std::str::from_utf8(&line[6..11]).unwrap_or(""))?,
     };
-    let x = parse_f64_fast(slice_bytes(line, 30, 38))?;
-    let y = parse_f64_fast(slice_bytes(line, 38, 46))?;
-    let z = parse_f64_fast(slice_bytes(line, 46, 54))?;
-    let res_num = parse_i32_fast(slice_bytes(line, 22, 26))?;
-    let res_name = format_res3(slice_bytes(line, 17, 20));
-    let ch_raw = line.get(21).copied().unwrap_or(b' ');
+    let x = parse_f64_fast(&line[30..38])?;
+    let y = parse_f64_fast(&line[38..46])?;
+    let z = parse_f64_fast(&line[46..54])?;
+    let res_num = parse_i32_fast(&line[22..26])?;
+    let res_name = format_res3(&line[17..20]);
+    let ch_raw = line[21];
     let chain_id = if ch_raw == b' ' || ch_raw == b'\t' {
         b'_'
     } else {
         ch_raw
     };
-    let mut is_hetatm = line.starts_with(b"HETATM");
+    let mut is_hetatm = is_hetatm_in;
     if matches!(res_name.as_str(), "DA " | "DC " | "DG " | "DT ") {
         is_hetatm = true;
     }
-    let icode = line.get(26).copied().unwrap_or(b' ') as char;
+    let icode = line[26] as char;
     let element = parse_element_pdb(line, &name);
 
     Ok(Atom {
@@ -260,12 +289,15 @@ pub fn parse_pdb(
 ) -> Result<ParsedMolecule, String> {
     let mut conf_indices: HashMap<(i32, u8), usize> = HashMap::new();
     let mut conformations: Vec<Conformation> = Vec::new();
+    let est_atoms = (content.len() / 82).max(64);
+    let mut last_ck: Option<(i32, u8)> = None;
+    let mut last_ci: usize = 0;
 
     let mut nterm_residue: Option<[u8; 4]> = None;
     let mut old_residue: Option<[u8; 4]> = None;
     let mut model: i32 = 1;
 
-    for raw_line in content.as_bytes().split(|&b| b == b'\n') {
+    for raw_line in (FastLines { d: content.as_bytes(), pos: 0, done: false }) {
         let line = match raw_line.last() {
             Some(&b'\r') => &raw_line[..raw_line.len() - 1],
             _ => raw_line,
@@ -273,28 +305,28 @@ pub fn parse_pdb(
         if line.len() < 6 {
             continue;
         }
-        let tag = &line[..6];
-        if tag == b"MODEL " {
+        let b0 = line[0];
+        let is_atom_rec = if b0 == b'A' && &line[..6] == b"ATOM  " {
+            true
+        } else if b0 == b'H' && &line[..6] == b"HETATM" {
+            false
+        } else if b0 == b'M' && &line[..6] == b"MODEL " {
             if let Ok(m) = parse_i32_fast(&line[6..]) {
                 model = m;
             }
             nterm_residue = None;
             continue;
-        }
-        if tag == b"TER   " {
+        } else if b0 == b'T' && &line[..6] == b"TER   " {
             nterm_residue = None;
             continue;
-        }
-        let is_atom_rec = tag == b"ATOM  ";
-        if !is_atom_rec && tag != b"HETATM" {
+        } else {
             continue;
-        }
+        };
         if line.len() < 54 {
             continue;
         }
 
-        let res3_str = std::str::from_utf8(&line[17..20]).unwrap_or("");
-        if params.ignore_residues.contains(res3_str) {
+        if params.is_ignored_res3(&line[17..20]) {
             continue;
         }
         if let Some(cf) = chains_filter {
@@ -332,20 +364,31 @@ pub fn parse_pdb(
             }
         }
 
-        let atom = parse_atom_line(line, terminal)?;
+        let atom = parse_atom_line(line, terminal, !is_atom_rec)?;
         if atom.element == "H" && !keep_protons {
             continue;
         }
 
         let ck = (model, alt_conf);
-        let ci = match conf_indices.get(&ck) {
-            Some(&i) => i,
-            None => {
-                let i = conformations.len();
-                conf_indices.insert(ck, i);
-                conformations.push(Conformation::new(format!("{model}{}", alt_conf as char)));
-                i
-            }
+        let ci = if last_ck == Some(ck) {
+            last_ci
+        } else {
+            let idx = match conf_indices.get(&ck) {
+                Some(&i) => i,
+                None => {
+                    let i = conformations.len();
+                    conf_indices.insert(ck, i);
+                    let mut c = Conformation::new(format!("{model}{}", alt_conf as char));
+                    if i == 0 {
+                        c.atoms.reserve(est_atoms);
+                    }
+                    conformations.push(c);
+                    i
+                }
+            };
+            last_ck = Some(ck);
+            last_ci = idx;
+            idx
         };
         conformations[ci].add_atom(atom);
     }

@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::energy::{
     backbone_reorganization, calculate_pair_weight, coulomb_energy, electrostatic_interaction,
-    get_smallest_distance, hydrogen_bond_energy, hydrogen_bond_interaction, HeavyAtomSoA,
+    hydrogen_bond_energy, hydrogen_bond_interaction, HeavyAtomSoA,
 };
 use crate::group::{Conformation, Determinant, TinyStr};
 use crate::math::{angle_distance_factors, distance, squared_distance, Vec3};
 use crate::params::{InteractionKind, Parameters};
-use crate::spatial::SpatialGrid;
+use crate::spatial::{FlatGrid, SpatialGrid};
 
 const FANGLE_MIN: f64 = 0.001;
 const UNK_MIN_VALUE: f64 = 0.005;
@@ -77,27 +77,35 @@ fn set_backbone_determinants(conf: &mut Conformation, params: &Parameters) {
         .fold(4.0_f64, f64::max);
 
     let mut max_bb_rad = 0.0_f64;
-    let bb_centers: Vec<Vec3> = bb_ids
-        .iter()
-        .map(|&gi| {
-            let g = &conf.groups[gi];
-            for &ai in g
-                .interaction_atoms_for_acids
-                .iter()
-                .chain(g.interaction_atoms_for_bases.iter())
-            {
-                let r = distance(g.center, conf.atoms[ai].pos);
-                if r > max_bb_rad {
-                    max_bb_rad = r;
-                }
+    let mut bb_centers: Vec<Vec3> = Vec::with_capacity(bb_ids.len());
+    let mut bb_rads: Vec<f64> = Vec::with_capacity(bb_ids.len());
+    let mut bb_kind: Vec<u8> = Vec::with_capacity(bb_ids.len()); // 1=BBC, 2=BBN, 0=other
+    for &gi in &bb_ids {
+        let g = &conf.groups[gi];
+        let mut rad = 0.0_f64;
+        for &ai in g
+            .interaction_atoms_for_acids
+            .iter()
+            .chain(g.interaction_atoms_for_bases.iter())
+        {
+            let r = distance(g.center, conf.atoms[ai].pos);
+            if r > rad {
+                rad = r;
             }
-            g.center
-        })
-        .collect();
-
-    let cell_size = 6.0_f64;
-    let grid = SpatialGrid::build(&bb_centers, cell_size);
-    let mut candidates: Vec<u32> = Vec::with_capacity(64);
+        }
+        if rad > max_bb_rad {
+            max_bb_rad = rad;
+        }
+        bb_centers.push(g.center);
+        bb_rads.push(rad);
+        bb_kind.push(if g.group_type == "BBC" {
+            1
+        } else if g.group_type == "BBN" {
+            2
+        } else {
+            0
+        });
+    }
 
     let titratable_ids: Vec<usize> = conf
         .groups
@@ -105,59 +113,116 @@ fn set_backbone_determinants(conf: &mut Conformation, params: &Parameters) {
         .enumerate()
         .filter_map(|(i, g)| if g.titratable { Some(i) } else { None })
         .collect();
+    if titratable_ids.is_empty() {
+        return;
+    }
 
-    for ti in titratable_ids {
+    let mut max_t_rad = 0.0_f64;
+    let mut t_rads: Vec<f64> = Vec::with_capacity(titratable_ids.len());
+    for &ti in &titratable_ids {
+        let g = &conf.groups[ti];
+        let mut r_max = 0.0_f64;
+        for &ai in &g.interaction_atoms_for_acids {
+            let r = distance(g.center, conf.atoms[ai].pos);
+            if r > r_max {
+                r_max = r;
+            }
+        }
+        if r_max > max_t_rad {
+            max_t_rad = r_max;
+        }
+        t_rads.push(r_max);
+    }
+
+    // Sizing the cell to cover max search radius keeps every query at radius_cells = 1 (27 cells vs 125).
+    let cell_size = (max_bb_cut + max_bb_rad + max_t_rad + 0.1).max(6.0);
+    let flat_grid = FlatGrid::try_build(&bb_centers, cell_size);
+    let hash_grid = if flat_grid.is_none() {
+        Some(SpatialGrid::build(&bb_centers, cell_size))
+    } else {
+        None
+    };
+    let mut candidates: Vec<u32> = Vec::with_capacity(64);
+
+    for (t_pos, &ti) in titratable_ids.iter().enumerate() {
         let t_atoms = &conf.groups[ti].interaction_atoms_for_acids;
         if t_atoms.is_empty() {
             continue;
         }
         let t_center = conf.groups[ti].center;
-        let mut t_rad = 0.0_f64;
-        for &ai in t_atoms {
-            let r = distance(t_center, conf.atoms[ai].pos);
-            if r > t_rad {
-                t_rad = r;
-            }
-        }
+        let t_rad = t_rads[t_pos];
         let search_r = max_bb_cut + max_bb_rad + t_rad + 0.1;
         let radius_cells = (search_r / cell_size).ceil() as i32;
-        grid.query_cube(t_center, radius_cells, &mut candidates);
+        if let Some(fg) = &flat_grid {
+            fg.query_cube(t_center, radius_cells, &mut candidates);
+        } else if let Some(hg) = &hash_grid {
+            hg.query_cube(t_center, radius_cells, &mut candidates);
+        }
         candidates.sort_unstable();
 
         let mut new_dets: Vec<Determinant> = Vec::new();
         let t_group = &conf.groups[ti];
         let t_angular = params.is_angular(t_group.type_id);
+        let t_is_base = params.base_list.contains(t_group.residue_type.as_str());
 
         for &local_bi in &candidates {
-            let bi = bb_ids[local_bi as usize];
+            let lbi = local_bi as usize;
+            let kind = bb_kind[lbi];
+            if kind == 0 {
+                continue;
+            }
+            let max_pair_r = max_bb_cut + bb_rads[lbi] + t_rad + 1e-6;
+            if squared_distance(t_center, bb_centers[lbi]) >= max_pair_r * max_pair_r {
+                continue;
+            }
+            let bi = bb_ids[lbi];
             let b_group = &conf.groups[bi];
-            let b_atoms = b_group.get_interaction_atoms(t_group, params);
+            let b_atoms = if t_is_base {
+                &b_group.interaction_atoms_for_bases
+            } else {
+                &b_group.interaction_atoms_for_acids
+            };
             if b_atoms.is_empty() {
                 continue;
             }
-            let Some((b_atom, dist, t_atom)) =
-                get_smallest_distance(&conf.atoms, b_atoms, t_atoms)
-            else {
+            let mut best_sq = 1e6_f64;
+            let mut best_pair: Option<(usize, usize)> = None;
+            for &a1 in b_atoms {
+                let p1 = conf.atoms[a1].pos;
+                for &a2 in t_atoms {
+                    let sq = squared_distance(p1, conf.atoms[a2].pos);
+                    if sq < best_sq {
+                        best_sq = sq;
+                        best_pair = Some((a1, a2));
+                    }
+                }
+            }
+            let Some((b_atom, t_atom)) = best_pair else {
                 continue;
             };
             let b_tid = conf.atoms[b_atom].group_type_id;
+            if b_tid != b_group.type_id {
+                continue;
+            }
             let t_tid = conf.atoms[t_atom].group_type_id;
-            let hb_params = if b_group.group_type == "BBC" && b_tid == b_group.type_id {
+            let hb_params = if kind == 1 {
                 params.backbone_co_dense.get(t_tid as usize).copied().flatten()
-            } else if b_group.group_type == "BBN" && b_tid == b_group.type_id {
-                params.backbone_nh_dense.get(t_tid as usize).copied().flatten()
             } else {
-                None
+                params.backbone_nh_dense.get(t_tid as usize).copied().flatten()
             };
             let Some([dpka_max, c1, c2]) = hb_params else {
                 continue;
             };
+            if best_sq >= c2 * c2 {
+                continue;
+            }
+            let dist = best_sq.sqrt();
             if dist >= c2 {
                 continue;
             }
 
             let mut f_angle = 1.0;
-            if b_group.group_type == "BBC" {
+            if kind == 1 {
                 if t_angular {
                     if conf.atoms[t_atom].element == "H" && !conf.atoms[t_atom].bonded.is_empty() {
                         let heavy = conf.atoms[t_atom].bonded[0];
@@ -171,18 +236,16 @@ fn set_backbone_determinants(conf: &mut Conformation, params: &Parameters) {
                         f_angle = 0.0;
                     }
                 }
-            } else if b_group.group_type == "BBN" {
-                if conf.atoms[b_atom].element == "H" && !conf.atoms[b_atom].bonded.is_empty() {
-                    let bb_n = conf.atoms[b_atom].bonded[0];
-                    let (_, fa, _) = angle_distance_factors(
-                        conf.atoms[t_atom].pos,
-                        conf.atoms[b_atom].pos,
-                        conf.atoms[bb_n].pos,
-                    );
-                    f_angle = fa;
-                } else {
-                    f_angle = 0.0;
-                }
+            } else if conf.atoms[b_atom].element == "H" && !conf.atoms[b_atom].bonded.is_empty() {
+                let bb_n = conf.atoms[b_atom].bonded[0];
+                let (_, fa, _) = angle_distance_factors(
+                    conf.atoms[t_atom].pos,
+                    conf.atoms[b_atom].pos,
+                    conf.atoms[bb_n].pos,
+                );
+                f_angle = fa;
+            } else {
+                f_angle = 0.0;
             }
 
             if f_angle > FANGLE_MIN {
@@ -261,7 +324,13 @@ fn set_sidechain_and_coulomb_determinants(conf: &mut Conformation, params: &Para
 
     let sc_centers: Vec<Vec3> = sc_ids.iter().map(|&i| conf.groups[i].center).collect();
     let cut2 = params.coulomb_cutoff2;
-    let grid = SpatialGrid::build(&sc_centers, cut2.max(1.0));
+    let cut2_sq = cut2 * cut2;
+    let flat_grid = FlatGrid::try_build(&sc_centers, cut2.max(1.0));
+    let hash_grid = if flat_grid.is_none() {
+        Some(SpatialGrid::build(&sc_centers, cut2.max(1.0)))
+    } else {
+        None
+    };
     let mut candidates: Vec<u32> = Vec::with_capacity(64);
     let mut iter_interactions: Vec<IterInteraction> = Vec::new();
 
@@ -283,13 +352,21 @@ fn set_sidechain_and_coulomb_determinants(conf: &mut Conformation, params: &Para
             min_j
         };
 
-        grid.query_cube(p1, 1, &mut candidates);
+        if let Some(fg) = &flat_grid {
+            fg.query_cube(p1, 1, &mut candidates);
+        } else if let Some(hg) = &hash_grid {
+            hg.query_cube(p1, 1, &mut candidates);
+        }
         candidates.retain(|&lj| (lj as usize) < stop_local_j);
         candidates.sort_unstable();
 
         for &local_j in &candidates {
             let gj = sc_ids[local_j as usize];
-            let dist = distance(conf.groups[gi].center, conf.groups[gj].center);
+            let sq = squared_distance(p1, conf.groups[gj].center);
+            if sq >= cut2_sq {
+                continue;
+            }
+            let dist = sq.sqrt();
             if dist >= cut2 {
                 continue;
             }
