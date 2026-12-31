@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 use std::slice;
 
 const READ_BUF_LEN: usize = 32 * 1024;
@@ -152,7 +153,7 @@ impl<'a> SliceReader<'a> {
 }
 
 fn decompress_into(
-    path: &str,
+    path: &Path,
     max_bytes: usize,
     tl: &mut TlScratch,
     out: &mut Vec<u8>,
@@ -286,16 +287,20 @@ fn decompress_into(
     }
 }
 
-pub fn decompress_file_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, (i32, &'static str)> {
+pub fn decompress_file_bounded<P: AsRef<Path>>(
+    path: P,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (i32, &'static str)> {
+    let p = path.as_ref();
     TL_SCRATCH.with(|cell| {
         let mut tl = cell.borrow_mut();
         let mut out = Vec::new();
-        decompress_into(path, max_bytes, &mut tl, &mut out)?;
+        decompress_into(p, max_bytes, &mut tl, &mut out)?;
         Ok(out)
     })
 }
 
-fn read_plain_into(path: &str, max_bytes: usize, out: &mut Vec<u8>) -> Result<(), (i32, &'static str)> {
+fn read_plain_into(path: &Path, max_bytes: usize, out: &mut Vec<u8>) -> Result<(), (i32, &'static str)> {
     let mut file = File::open(path).map_err(|_| (FASTGZ_ERR_IO, "cannot open pdb file"))?;
     let sz = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     if sz > max_bytes {
@@ -390,7 +395,6 @@ fn is_ignorable_meta4(t: &[u8]) -> bool {
             | b"HET "
             | b"HETN"
             | b"HETS"
-            | b"HETA"
     )
 }
 
@@ -455,6 +459,8 @@ fn parse_single_chain_ca_bytes(data: &[u8]) -> Result<(Vec<u8>, Vec<f64>), (i32,
                     coords.push(y);
                     coords.push(z);
                 }
+            } else if line.len() >= 6 && &line[0..6] == b"HETATM" {
+                return Err((FASTGZ_ERR_FALLBACK, "HETATM record requires full parser"));
             } else if line.starts_with(b"MODEL") {
                 models += 1;
                 if models > 1 {
@@ -475,6 +481,25 @@ fn parse_single_chain_ca_bytes(data: &[u8]) -> Result<(Vec<u8>, Vec<f64>), (i32,
         return Err((FASTGZ_ERR_CORRUPT, "empty structure (no CA atoms)"));
     }
     Ok((seq, coords))
+}
+
+#[cfg(unix)]
+fn path_from_raw_bytes(bytes: &[u8]) -> Result<&Path, (i32, &'static str)> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err((FASTGZ_ERR_ARG, "invalid path"));
+    }
+    Ok(Path::new(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_raw_bytes(bytes: &[u8]) -> Result<&Path, (i32, &'static str)> {
+    let s = std::str::from_utf8(bytes).map_err(|_| (FASTGZ_ERR_ARG, "non-utf8 path"))?;
+    if s.is_empty() || s.as_bytes().contains(&0) {
+        return Err((FASTGZ_ERR_ARG, "invalid path"));
+    }
+    Ok(Path::new(s))
 }
 
 fn write_err(err_ptr: *mut u8, err_cap: usize, msg: &str) {
@@ -509,15 +534,15 @@ pub unsafe extern "C" fn fastgz_decompress_file_bounded(
     *out_ptr = std::ptr::null_mut();
     *out_len = 0;
     *out_cap = 0;
-    let path_str = match std::str::from_utf8(slice::from_raw_parts(path_ptr, path_len)) {
-        Ok(s) => s,
-        Err(_) => {
-            write_err(err_ptr, err_cap, "non-utf8 path");
-            return FASTGZ_ERR_ARG;
+    let path = match path_from_raw_bytes(slice::from_raw_parts(path_ptr, path_len)) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_err(err_ptr, err_cap, msg);
+            return code;
         }
     };
     let max_b = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    match decompress_file_bounded(path_str, max_b) {
+    match decompress_file_bounded(path, max_b) {
         Ok(mut v) => {
             let ptr = v.as_mut_ptr();
             let len = v.len();
@@ -580,11 +605,11 @@ pub unsafe extern "C" fn fastgz_load_pdb_ca_file_bounded(
     *out_seq_cap = 0;
     *out_xyz_ptr = std::ptr::null_mut();
     *out_xyz_cap = 0;
-    let path_str = match std::str::from_utf8(slice::from_raw_parts(path_ptr, path_len)) {
-        Ok(s) => s,
-        Err(_) => {
-            write_err(err_ptr, err_cap, "non-utf8 path");
-            return FASTGZ_ERR_ARG;
+    let path = match path_from_raw_bytes(slice::from_raw_parts(path_ptr, path_len)) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_err(err_ptr, err_cap, msg);
+            return code;
         }
     };
     let max_b = usize::try_from(max_bytes).unwrap_or(usize::MAX);
@@ -592,9 +617,9 @@ pub unsafe extern "C" fn fastgz_load_pdb_ca_file_bounded(
         let mut tl = cell.borrow_mut();
         let mut raw = std::mem::take(&mut tl.reuse_raw);
         let load_res = if is_gz != 0 {
-            decompress_into(path_str, max_b, &mut tl, &mut raw)
+            decompress_into(path, max_b, &mut tl, &mut raw)
         } else {
-            read_plain_into(path_str, max_b, &mut raw)
+            read_plain_into(path, max_b, &mut raw)
         };
         let raw_len = raw.len();
         let parsed = match load_res {

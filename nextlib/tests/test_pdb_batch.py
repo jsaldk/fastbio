@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -101,15 +102,23 @@ class PdbBatchTests(unittest.TestCase):
                     sp = discover_family_pdbs(d, allow_gz=True)[1]
                     self.assertEqual(read_pdb_bytes_bounded(sp, use_fastgz=use_fastgz), p2)
 
-                    # Bad FHCRC (checked in FastGZ; stdlib gzip ignores FHCRC per CPython quirk)
-                    if use_fastgz:
-                        f_bad_hcrc = d / "bad_hcrc.pdb.gz"
-                        f_bad_hcrc.write_bytes(_gz_with_fhcrc(p2, bad_fhcrc=True))
-                        with self.assertRaises(ValueError):
-                            read_pdb_bytes_bounded(
-                                [s for s in discover_family_pdbs(d, allow_gz=True) if s.stem == "bad_hcrc"][0],
-                                use_fastgz=True,
-                            )
+                    # Bad FHCRC must fail closed on BOTH pure-Python and FastGZ (single & 2nd member)
+                    f_bad_hcrc = d / "bad_hcrc.pdb.gz"
+                    f_bad_hcrc.write_bytes(_gz_with_fhcrc(p2, bad_fhcrc=True))
+                    with self.assertRaises(ValueError, msg=f"single bad FHCRC accepted (fastgz={use_fastgz})"):
+                        read_pdb_bytes_bounded(
+                            [s for s in discover_family_pdbs(d, allow_gz=True) if s.stem == "bad_hcrc"][0],
+                            use_fastgz=use_fastgz,
+                        )
+                    f_bad_hcrc2 = d / "bad_hcrc2.pdb.gz"
+                    f_bad_hcrc2.write_bytes(
+                        _gz_with_fhcrc(p1_head, bad_fhcrc=False) + _gz_with_fhcrc(p2_tail, bad_fhcrc=True)
+                    )
+                    with self.assertRaises(ValueError, msg=f"member-2 bad FHCRC accepted (fastgz={use_fastgz})"):
+                        read_pdb_bytes_bounded(
+                            [s for s in discover_family_pdbs(d, allow_gz=True) if s.stem == "bad_hcrc2"][0],
+                            use_fastgz=use_fastgz,
+                        )
 
                 # Bad CRC32, bad ISIZE, truncated tail, trailing garbage must fail closed on BOTH backends
                 valid = bytearray(gzip.compress(p1, mtime=0))
@@ -204,6 +213,132 @@ class PdbBatchTests(unittest.TestCase):
             c_py = load_family_chains(d, allow_gz=True, workers=2, use_fastgz=False, fallback_parser=fb)
             c_rs = load_family_chains(d, allow_gz=True, workers=2, use_fastgz=True, fallback_parser=fb)
             self.assertEqual(c_py, c_rs)
+
+    def test_hetatm_triggers_fallback_on_both_backends(self):
+        het_mse = (
+            b"HETATM    2  CA  MSE A   2       2.500   2.500   3.500  1.00 20.00           C  \n"
+        )
+        pdb_mse = (
+            b"HEADER    SELENOMETHIONINE TEST\n"
+            + _atom_line(1, " CA ", "ALA", "A", 1, 1.5, 2.5, 3.5)
+            + het_mse
+            + _atom_line(3, " CA ", "GLY", "A", 3, 3.5, 2.5, 3.5)
+            + b"TER\nEND\n"
+        )
+        with self.assertRaises(FastPdbFallbackRequired):
+            parse_fast_single_chain_ca("mse", pdb_mse)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "a_plain.pdb").write_bytes(pdb_mse)
+            (d / "b_comp.pdb.gz").write_bytes(gzip.compress(pdb_mse, mtime=0))
+            for use_fastgz in (False, True):
+                if use_fastgz and load_fastgz_handle() is None:
+                    continue
+                with self.subTest(use_fastgz=use_fastgz):
+                    with self.assertRaises(FastPdbFallbackRequired):
+                        load_family_chains(d, allow_gz=True, workers=2, use_fastgz=use_fastgz)
+                    seen: list[str] = []
+
+                    def fb(stem: str, raw: bytes) -> FastChain:
+                        seen.append(stem)
+                        return FastChain(stem=stem, seq="AMG", ca=[(1.5, 2.5, 3.5), (2.5, 2.5, 3.5), (3.5, 2.5, 3.5)])
+
+                    chains = load_family_chains(d, allow_gz=True, workers=2, use_fastgz=use_fastgz, fallback_parser=fb)
+                    self.assertEqual([c.seq for c in chains], ["AMG", "AMG"])
+                    self.assertEqual(sorted(seen), ["a_plain", "b_comp"])
+
+    def test_budget_enforces_total_cap_and_live_streaming_lease(self):
+        # 40,554 B file under max_total_bytes=16384, max_file_bytes=65536 must fail immediately.
+        big_pdb = _sample_pdb(250)
+        if len(big_pdb) < 40554:
+            big_pdb = big_pdb[:-4] + (b"REMARK   1 " + b"X" * 68 + b"\n") * ((40554 - len(big_pdb)) // 80 + 1) + b"END\n"
+        self.assertGreaterEqual(len(big_pdb), 40554)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "plain40k.pdb").write_bytes(big_pdb)
+            (d / "gz40k.pdb.gz").write_bytes(gzip.compress(big_pdb, mtime=0))
+            specs = discover_family_pdbs(d, allow_gz=True)
+            for use_fastgz in (False, True):
+                if use_fastgz and load_fastgz_handle() is None:
+                    continue
+                for sp in specs:
+                    b = DecompressionBudget(max_file_bytes=65536, max_total_bytes=16384)
+                    with self.assertRaises(ValueError, msg=f"{sp.stem} accepted above max_total_bytes (fastgz={use_fastgz})"):
+                        read_pdb_bytes_bounded(sp, budget=b, use_fastgz=use_fastgz)
+                    self.assertEqual(b.used, 0)
+                b_iter = DecompressionBudget(max_file_bytes=65536, max_total_bytes=16384)
+                with self.assertRaises(ValueError):
+                    list(iter_pdb_batch_bytes(d, allow_gz=True, workers=2, budget=b_iter, use_fastgz=use_fastgz))
+                self.assertEqual(b_iter.used, 0)
+                b_chains = DecompressionBudget(max_file_bytes=65536, max_total_bytes=16384)
+                with self.assertRaises(ValueError):
+                    load_family_chains(d, allow_gz=True, workers=2, budget=b_chains, use_fastgz=use_fastgz)
+                self.assertEqual(b_chains.used, 0)
+
+        # 4-worker streaming under max_total_bytes=1 MiB must keep budget.used > 0 while live
+        # and <= max_total_bytes at all times, without deadlocking when max_file_bytes == max_total_bytes.
+        med_pdb = _sample_pdb(1600)
+        self.assertGreater(len(med_pdb), 240 * 1024)
+        self.assertLess(len(med_pdb), 320 * 1024)
+        med_gz = gzip.compress(med_pdb, mtime=0)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for i in range(6):
+                (d / f"m{i:02d}.pdb.gz").write_bytes(med_gz)
+            for max_file in (350 * 1024, 1024 * 1024):
+                for use_fastgz in (False, True):
+                    if use_fastgz and load_fastgz_handle() is None:
+                        continue
+                    b = DecompressionBudget(max_file_bytes=max_file, max_total_bytes=1024 * 1024)
+                    observed_used: list[int] = []
+                    for _stem, raw in iter_pdb_batch_bytes(d, allow_gz=True, workers=4, budget=b, use_fastgz=use_fastgz):
+                        u = b.used
+                        observed_used.append(u)
+                        self.assertGreaterEqual(u, len(raw), "live yielded item must be leased in budget.used")
+                        self.assertLessEqual(u, b.max_total_bytes)
+                    self.assertEqual(len(observed_used), 6)
+                    self.assertEqual(b.used, 0)
+                    self.assertLessEqual(b.peak_used, b.max_total_bytes)
+
+            # Early break releases all buffered leases cleanly.
+            b_early = DecompressionBudget(max_file_bytes=350 * 1024, max_total_bytes=1024 * 1024)
+            gen = iter_pdb_batch_bytes(d, allow_gz=True, workers=4, budget=b_early, use_fastgz=True)
+            first_stem, first_raw = next(gen)
+            self.assertEqual(first_stem, "m00")
+            self.assertGreaterEqual(b_early.used, len(first_raw))
+            gen.close()
+            self.assertEqual(b_early.used, 0)
+
+            # Atomic load_pdb_batch_bytes rejects aggregate > max_total_bytes without deadlocking.
+            b_atomic = DecompressionBudget(max_file_bytes=350 * 1024, max_total_bytes=1024 * 1024)
+            with self.assertRaises(ValueError):
+                load_pdb_batch_bytes(d, allow_gz=True, workers=4, budget=b_atomic, use_fastgz=True)
+            self.assertEqual(b_atomic.used, 0)
+
+    @unittest.skipUnless(os.name == "posix", "non-UTF-8 raw filesystem bytes are POSIX-specific")
+    def test_non_utf8_unix_path_parity(self):
+        sample = _sample_pdb(5)
+        with tempfile.TemporaryDirectory() as td:
+            td_b = os.fsencode(td)
+            gz_path_b = os.path.join(td_b, b"x_\xe9.pdb.gz")
+            plain_path_b = os.path.join(td_b, b"y_\xe9.pdb")
+            with open(gz_path_b, "wb") as f:
+                f.write(gzip.compress(sample, mtime=0))
+            with open(plain_path_b, "wb") as f:
+                f.write(sample)
+            d = Path(os.fsdecode(td_b))
+            specs = discover_family_pdbs(d, allow_gz=True)
+            self.assertEqual(len(specs), 2)
+            for use_fastgz in (False, True):
+                if use_fastgz and load_fastgz_handle() is None:
+                    continue
+                with self.subTest(use_fastgz=use_fastgz):
+                    for sp in specs:
+                        self.assertEqual(read_pdb_bytes_bounded(sp, use_fastgz=use_fastgz), sample)
+                    chains = load_family_chains(d, allow_gz=True, workers=2, use_fastgz=use_fastgz)
+                    self.assertEqual([c.seq for c in chains], ["AGVLS", "AGVLS"])
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
-import gzip
 from itertools import islice
 import math
 import os
@@ -28,6 +27,7 @@ from pathlib import Path
 import struct
 import threading
 from typing import Callable, Iterator
+import zlib
 
 AA3_CANON = {
     b"ALA": "A", b"ARG": "R", b"ASN": "N", b"ASP": "D", b"CYS": "C",
@@ -41,7 +41,7 @@ IGNORABLE_META = {
     b"REVD", b"JRNL", b"DBRE", b"SEQR", b"HELI", b"SHEE", b"SSBO", b"CRYS",
     b"ORIG", b"SCAL", b"ANIS", b"CONE", b"MAST", b"OBSL", b"SPLI", b"CAVE",
     b"NUMM", b"MDLT", b"LINK", b"CISP", b"SITE", b"MTRI", b"FORM", b"HET ",
-    b"HETN", b"HETS", b"HETA",
+    b"HETN", b"HETS",
 }
 
 FASTGZ_OK = 0
@@ -83,7 +83,8 @@ class DecompressionBudget:
         if type(max_total_bytes) is not int or max_total_bytes <= 0:
             raise ValueError("max_total_bytes must be a positive integer")
         self.max_file_bytes = max_file_bytes
-        self.max_total_bytes = max(max_total_bytes, max_file_bytes)
+        self.max_total_bytes = max_total_bytes
+        self.effective_max_file_bytes = min(max_file_bytes, max_total_bytes)
         self._used = 0
         self._peak_used = 0
         self._waiters = 0
@@ -116,6 +117,19 @@ class DecompressionBudget:
             if self._used > self._peak_used:
                 self._peak_used = self._used
 
+    def try_reserve(self, amount: int) -> bool:
+        if amount <= 0:
+            return True
+        if amount > self.max_total_bytes:
+            raise ValueError(f"requested {amount} bytes exceeds max_total_bytes {self.max_total_bytes}")
+        with self._cv:
+            if self._used + amount > self.max_total_bytes:
+                return False
+            self._used += amount
+            if self._used > self._peak_used:
+                self._peak_used = self._used
+            return True
+
     def shrink(self, reserved: int, exact: int) -> int:
         if exact < reserved:
             with self._cv:
@@ -132,6 +146,29 @@ class DecompressionBudget:
             self._used = max(0, self._used - amount)
             if self._waiters > 0:
                 self._cv.notify_all()
+
+
+class _BudgetLease:
+    """Thread-safe idempotent lease tracking live decoded bytes against a DecompressionBudget."""
+
+    __slots__ = ("budget", "amount", "_lock")
+
+    def __init__(self, budget: DecompressionBudget, amount: int):
+        self.budget = budget
+        self.amount = amount
+        self._lock = threading.Lock()
+
+    def shrink(self, exact: int) -> None:
+        with self._lock:
+            if 0 <= exact < self.amount:
+                self.amount = self.budget.shrink(self.amount, exact)
+
+    def release(self) -> None:
+        with self._lock:
+            amt = self.amount
+            self.amount = 0
+        if amt > 0:
+            self.budget.release(amt)
 
 
 class _FastGzHandle:
@@ -310,30 +347,155 @@ def discover_family_pdbs(family_dir: Path | str, *, allow_gz: bool = False) -> l
 
 
 def _decompress_gz_stdlib_bounded(path: Path, max_bytes: int) -> bytes:
-    """Strict pure-Python RFC 1952 multi-member gzip decoder with trailing-garbage rejection."""
+    """Strict pure-Python RFC 1952 multi-member gzip decoder with FHCRC and trailing-garbage checks."""
     comp_size = path.stat().st_size
     if comp_size < 18:
         raise ValueError(f"{path}: truncated gzip stream")
-    buf = bytearray()
+
+    out = bytearray()
     with path.open("rb", buffering=32768) as raw:
-        magic = raw.read(2)
-        if magic != b"\x1f\x8b":
-            raise ValueError(f"{path}: bad gzip magic")
-        raw.seek(0)
-        try:
-            with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
-                while True:
-                    blk = gz.read(32768)
-                    if not blk:
-                        break
-                    if len(buf) + len(blk) > max_bytes:
-                        raise ValueError(f"{path}: decompressed gzip exceeds max_file_bytes {max_bytes}")
-                    buf.extend(blk)
-        except (OSError, EOFError, gzip.BadGzipFile) as exc:
-            raise ValueError(f"{path}: corrupt gzip stream: {exc}") from exc
-        if raw.read(1):
-            raise ValueError(f"{path}: trailing non-gzip garbage")
-    return bytes(buf)
+        in_buf = b""
+        pos = 0
+        eof = False
+
+        def _refill() -> bool:
+            nonlocal in_buf, pos, eof
+            if eof:
+                return pos < len(in_buf)
+            chunk = raw.read(32768)
+            if not chunk:
+                eof = True
+                return pos < len(in_buf)
+            in_buf = in_buf[pos:] + chunk if pos < len(in_buf) else chunk
+            pos = 0
+            return True
+
+        def _read_exact(n: int, hcrc: int | None = None) -> tuple[bytes, int]:
+            nonlocal pos
+            chunks: list[bytes] = []
+            rem = n
+            while rem > 0:
+                if pos >= len(in_buf) and not _refill():
+                    raise ValueError(f"{path}: truncated gzip header or trailer")
+                take = min(rem, len(in_buf) - pos)
+                seg = in_buf[pos:pos + take]
+                pos += take
+                chunks.append(seg)
+                if hcrc is not None:
+                    hcrc = zlib.crc32(seg, hcrc)
+                rem -= take
+            data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            return data, (hcrc if hcrc is not None else 0)
+
+        def _skip_cstr(hcrc: int) -> int:
+            nonlocal pos
+            while True:
+                if pos >= len(in_buf) and not _refill():
+                    raise ValueError(f"{path}: unterminated gzip header string")
+                z = in_buf.find(b"\x00", pos)
+                if z >= 0:
+                    hcrc = zlib.crc32(in_buf[pos:z + 1], hcrc)
+                    pos = z + 1
+                    return hcrc
+                hcrc = zlib.crc32(in_buf[pos:], hcrc)
+                pos = len(in_buf)
+
+        members = 0
+        while True:
+            if pos >= len(in_buf) and not _refill():
+                if members == 0:
+                    raise ValueError(f"{path}: empty gzip file")
+                return bytes(out)
+
+            hdr, hcrc = _read_exact(10, 0)
+            if hdr[0] != 0x1F or hdr[1] != 0x8B or hdr[2] != 0x08:
+                if members > 0:
+                    raise ValueError(f"{path}: trailing non-gzip garbage")
+                raise ValueError(f"{path}: bad gzip magic or method")
+            flg = hdr[3]
+            if (flg & 0xE0) != 0:
+                raise ValueError(f"{path}: reserved gzip header flag bits set")
+            if flg & 0x04:
+                xl_bytes, hcrc = _read_exact(2, hcrc)
+                xlen = struct.unpack("<H", xl_bytes)[0]
+                if xlen:
+                    _, hcrc = _read_exact(xlen, hcrc)
+            if flg & 0x08:
+                hcrc = _skip_cstr(hcrc)
+            if flg & 0x10:
+                hcrc = _skip_cstr(hcrc)
+            if flg & 0x02:
+                crc16_bytes, _ = _read_exact(2, None)
+                expect_crc16 = hcrc & 0xFFFF
+                if struct.unpack("<H", crc16_bytes)[0] != expect_crc16:
+                    raise ValueError(f"{path}: gzip FHCRC mismatch")
+
+            dec = zlib.decompressobj(-zlib.MAX_WBITS)
+            crc = 0
+            member_out = 0
+            try:
+                while not dec.eof:
+                    src = dec.unconsumed_tail
+                    if not src:
+                        if pos >= len(in_buf) and not _refill():
+                            raise ValueError(f"{path}: truncated deflate stream")
+                        src = in_buf[pos:]
+                        pos = len(in_buf)
+                    remaining = max_bytes - len(out)
+                    limit = min(32768, remaining + 1)
+                    piece = dec.decompress(src, limit)
+                    if piece:
+                        if len(out) + len(piece) > max_bytes:
+                            raise ValueError(f"{path}: decompressed gzip exceeds max_file_bytes {max_bytes}")
+                        out.extend(piece)
+                        crc = zlib.crc32(piece, crc)
+                        member_out = (member_out + len(piece)) & 0xFFFFFFFF
+            except zlib.error as exc:
+                raise ValueError(f"{path}: corrupt gzip stream: {exc}") from exc
+
+            if dec.unused_data:
+                in_buf = dec.unused_data + (in_buf[pos:] if pos < len(in_buf) else b"")
+                pos = 0
+
+            trailer, _ = _read_exact(8, None)
+            expect_crc, expect_isize = struct.unpack("<II", trailer)
+            if (crc & 0xFFFFFFFF) != expect_crc:
+                raise ValueError(f"{path}: gzip CRC32 mismatch")
+            if member_out != expect_isize:
+                raise ValueError(f"{path}: gzip ISIZE mismatch")
+            members += 1
+
+
+def _decode_spec_bytes(
+    spec: StructureSpec,
+    max_bytes: int,
+    handle: _FastGzHandle | None,
+) -> bytes:
+    if not spec.is_gz:
+        size = spec.path.stat().st_size
+        if size > max_bytes:
+            raise ValueError(f"{spec.path}: exceeds max_file_bytes {max_bytes}")
+        data = spec.path.read_bytes()
+        if len(data) > max_bytes:
+            raise ValueError(f"{spec.path}: file grew past max_file_bytes {max_bytes}")
+        if not data:
+            raise ValueError(f"{spec.path}: empty PDB")
+        return data
+
+    if handle is not None:
+        data = handle.decompress_file(spec.path, max_bytes)
+    else:
+        data = _decompress_gz_stdlib_bounded(spec.path, max_bytes)
+    if not data:
+        raise ValueError(f"{spec.path}: empty decompressed gzip")
+    return data
+
+
+def _estimate_reserve_bytes(spec: StructureSpec, limit: int) -> int:
+    if not spec.is_gz:
+        size = spec.path.stat().st_size
+        return min(max(1, size), limit)
+    return limit
 
 
 def read_pdb_bytes_bounded(
@@ -345,33 +507,18 @@ def read_pdb_bytes_bounded(
 ) -> bytes:
     """Read one plain `.pdb` or `.pdb.gz` under a bounded live-byte lease."""
     b = budget or DecompressionBudget()
+    limit = b.effective_max_file_bytes
     if not spec.is_gz:
         size = spec.path.stat().st_size
-        if size > b.max_file_bytes:
-            raise ValueError(f"{spec.path}: exceeds max_file_bytes {b.max_file_bytes}")
+        if size > limit:
+            raise ValueError(f"{spec.path}: exceeds max_file_bytes {limit}")
         held = max(1, size)
-        b.reserve(held)
-        try:
-            data = spec.path.read_bytes()
-            if len(data) > b.max_file_bytes:
-                raise ValueError(f"{spec.path}: file grew past max_file_bytes {b.max_file_bytes}")
-            if not data:
-                raise ValueError(f"{spec.path}: empty PDB")
-            held = b.shrink(held, len(data))
-            return data
-        finally:
-            b.release(held)
-
-    held = b.max_file_bytes
+    else:
+        held = limit
     b.reserve(held)
     try:
-        handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
-        if handle is not None:
-            data = handle.decompress_file(spec.path, b.max_file_bytes)
-        else:
-            data = _decompress_gz_stdlib_bounded(spec.path, b.max_file_bytes)
-        if not data:
-            raise ValueError(f"{spec.path}: empty decompressed gzip")
+        handle = load_fastgz_handle(fastgz_lib) if (spec.is_gz and use_fastgz) else None
+        data = _decode_spec_bytes(spec, limit, handle)
         held = b.shrink(held, len(data))
         return data
     finally:
@@ -388,34 +535,18 @@ def read_pdb_bytes_leased(
 ) -> Iterator[bytes]:
     """Yield decoded bytes while holding the exact shrunk byte lease until caller exits."""
     b = budget or DecompressionBudget()
+    limit = b.effective_max_file_bytes
     if not spec.is_gz:
         size = spec.path.stat().st_size
-        if size > b.max_file_bytes:
-            raise ValueError(f"{spec.path}: exceeds max_file_bytes {b.max_file_bytes}")
+        if size > limit:
+            raise ValueError(f"{spec.path}: exceeds max_file_bytes {limit}")
         held = max(1, size)
-        b.reserve(held)
-        try:
-            data = spec.path.read_bytes()
-            if len(data) > b.max_file_bytes:
-                raise ValueError(f"{spec.path}: file grew past max_file_bytes {b.max_file_bytes}")
-            if not data:
-                raise ValueError(f"{spec.path}: empty PDB")
-            held = b.shrink(held, len(data))
-            yield data
-        finally:
-            b.release(held)
-        return
-
-    held = b.max_file_bytes
+    else:
+        held = limit
     b.reserve(held)
     try:
-        handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
-        if handle is not None:
-            data = handle.decompress_file(spec.path, b.max_file_bytes)
-        else:
-            data = _decompress_gz_stdlib_bounded(spec.path, b.max_file_bytes)
-        if not data:
-            raise ValueError(f"{spec.path}: empty decompressed gzip")
+        handle = load_fastgz_handle(fastgz_lib) if (spec.is_gz and use_fastgz) else None
+        data = _decode_spec_bytes(spec, limit, handle)
         held = b.shrink(held, len(data))
         yield data
     finally:
@@ -474,6 +605,8 @@ def parse_fast_single_chain_ca(stem: str, data: bytes | bytearray) -> FastChain:
                         raise ValueError(f"{stem}: nonfinite CA coordinates")
                     seq.append(aa)
                     ca.append((x, y, z))
+            elif rec6 == b"HETATM":
+                raise FastPdbFallbackRequired(f"{stem}: HETATM record requires full parser")
             elif rec6.startswith(b"MODEL"):
                 models += 1
                 if models > 1:
@@ -513,33 +646,81 @@ def iter_pdb_batch_bytes(
     b = budget or DecompressionBudget()
     handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
 
-    def _load(sp: StructureSpec) -> tuple[str, bytes]:
-        return (
-            sp.stem,
-            read_pdb_bytes_bounded(sp, budget=b, use_fastgz=(handle is not None), fastgz_lib=fastgz_lib),
-        )
-
     if workers == 1 or len(specs) <= 1:
         for sp in specs:
-            yield _load(sp)
+            with read_pdb_bytes_leased(
+                sp,
+                budget=b,
+                use_fastgz=(handle is not None),
+                fastgz_lib=fastgz_lib,
+            ) as data:
+                yield (sp.stem, data)
         return
 
-    it = iter(specs)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = deque(pool.submit(_load, sp) for sp in islice(it, workers))
+    limit = b.effective_max_file_bytes
+    cancel_evt = threading.Event()
+
+    def _load_leased(sp: StructureSpec, lease: _BudgetLease) -> tuple[str, bytes]:
+        if cancel_evt.is_set():
+            lease.release()
+            return sp.stem, b""
         try:
-            while pending:
-                fut = pending.popleft()
-                yield fut.result()
-                try:
-                    nxt = next(it)
-                except StopIteration:
-                    continue
-                pending.append(pool.submit(_load, nxt))
+            data = _decode_spec_bytes(sp, limit, handle)
+            lease.shrink(len(data))
+            return sp.stem, data
         except BaseException:
-            for fut in pending:
+            lease.release()
+            raise
+
+    it = iter(specs)
+    next_spec: list[StructureSpec] = []
+    pending: deque[tuple[object, _BudgetLease]] = deque()
+
+    def _fill_pending(pool: ThreadPoolExecutor) -> None:
+        while len(pending) < workers:
+            if not next_spec:
+                try:
+                    next_spec.append(next(it))
+                except StopIteration:
+                    return
+            sp = next_spec[0]
+            need = _estimate_reserve_bytes(sp, limit)
+            if not pending:
+                b.reserve(need)
+            elif not b.try_reserve(need):
+                return
+            next_spec.pop()
+            lease = _BudgetLease(b, need)
+            try:
+                fut = pool.submit(_load_leased, sp, lease)
+            except BaseException:
+                lease.release()
+                raise
+            pending.append((fut, lease))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            _fill_pending(pool)
+            while pending:
+                fut, lease = pending.popleft()
+                try:
+                    item = fut.result()
+                    yield item
+                finally:
+                    lease.release()
+                _fill_pending(pool)
+        except BaseException:
+            cancel_evt.set()
+            for fut, _lease in pending:
                 fut.cancel()
             raise
+        finally:
+            cancel_evt.set()
+            for fut, _lease in pending:
+                fut.cancel()
+            pool.shutdown(wait=True)
+            for _fut, lease in pending:
+                lease.release()
 
 
 def _run_atomic_bounded(
@@ -597,16 +778,111 @@ def load_pdb_batch_bytes(
     fastgz_lib: Path | str | None = None,
 ) -> list[tuple[str, bytes]]:
     """Load an entire directory of `.pdb` (and opt-in `.pdb.gz`) atomically in stem order."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     specs = discover_family_pdbs(family_dir, allow_gz=allow_gz)
     b = budget or DecompressionBudget()
+    handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
+    limit = b.effective_max_file_bytes
+    retained_leases: list[_BudgetLease] = []
+    retained_bytes = 0
 
-    def _load(sp: StructureSpec) -> tuple[str, bytes]:
-        return (
-            sp.stem,
-            read_pdb_bytes_bounded(sp, budget=b, use_fastgz=use_fastgz, fastgz_lib=fastgz_lib),
-        )
+    try:
+        if workers == 1 or len(specs) <= 1:
+            out: list[tuple[str, bytes]] = []
+            for sp in specs:
+                rem = b.max_total_bytes - retained_bytes
+                if rem <= 0:
+                    raise ValueError(f"{sp.path}: batch exceeds max_total_bytes {b.max_total_bytes}")
+                file_limit = min(limit, rem)
+                need = _estimate_reserve_bytes(sp, file_limit)
+                b.reserve(need)
+                lease = _BudgetLease(b, need)
+                try:
+                    data = _decode_spec_bytes(sp, file_limit, handle)
+                    lease.shrink(len(data))
+                except BaseException:
+                    lease.release()
+                    raise
+                retained_leases.append(lease)
+                retained_bytes += lease.amount
+                out.append((sp.stem, data))
+            return out
 
-    return _run_atomic_bounded(specs, _load, workers)
+        results: list[tuple[str, bytes] | None] = [None] * len(specs)
+        cancel_evt = threading.Event()
+        indexed = iter(enumerate(specs))
+        next_item: list[tuple[int, StructureSpec]] = []
+        pending: deque[tuple[object, _BudgetLease]] = deque()
+        window = max(workers, workers * 2)
+
+        def _load_atomic(idx: int, sp: StructureSpec, file_limit: int, lease: _BudgetLease) -> tuple[int, tuple[str, bytes]]:
+            if cancel_evt.is_set():
+                lease.release()
+                return idx, (sp.stem, b"")
+            try:
+                data = _decode_spec_bytes(sp, file_limit, handle)
+                lease.shrink(len(data))
+                return idx, (sp.stem, data)
+            except BaseException:
+                cancel_evt.set()
+                lease.release()
+                raise
+
+        def _fill(pool: ThreadPoolExecutor) -> None:
+            while len(pending) < window and not cancel_evt.is_set():
+                if not next_item:
+                    try:
+                        next_item.append(next(indexed))
+                    except StopIteration:
+                        return
+                idx, sp = next_item[0]
+                rem = b.max_total_bytes - retained_bytes
+                if rem <= 0:
+                    raise ValueError(f"{sp.path}: batch exceeds max_total_bytes {b.max_total_bytes}")
+                file_limit = min(limit, rem)
+                need = _estimate_reserve_bytes(sp, file_limit)
+                if not pending:
+                    b.reserve(need)
+                elif not b.try_reserve(need):
+                    return
+                next_item.pop()
+                lease = _BudgetLease(b, need)
+                try:
+                    fut = pool.submit(_load_atomic, idx, sp, file_limit, lease)
+                except BaseException:
+                    lease.release()
+                    raise
+                pending.append((fut, lease))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            try:
+                _fill(pool)
+                while pending:
+                    fut, lease = pending.popleft()
+                    idx, val = fut.result()
+                    results[idx] = val
+                    retained_leases.append(lease)
+                    retained_bytes += lease.amount
+                    if not cancel_evt.is_set():
+                        _fill(pool)
+            except BaseException:
+                cancel_evt.set()
+                for fut, _lease in pending:
+                    fut.cancel()
+                raise
+            finally:
+                cancel_evt.set()
+                for fut, _lease in pending:
+                    fut.cancel()
+                pool.shutdown(wait=True)
+                for _fut, lease in pending:
+                    lease.release()
+
+        return results  # type: ignore[return-value]
+    finally:
+        for lease in retained_leases:
+            lease.release()
 
 
 def load_family_chains(
@@ -628,15 +904,22 @@ def load_family_chains(
     """
     specs = discover_family_pdbs(family_dir, allow_gz=allow_gz)
     b = budget or DecompressionBudget()
+    limit = b.effective_max_file_bytes
     handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
 
     def _load(sp: StructureSpec) -> FastChain:
         if handle is not None:
-            held = b.max_file_bytes if sp.is_gz else max(1, min(sp.path.stat().st_size, b.max_file_bytes))
+            if not sp.is_gz:
+                size = sp.path.stat().st_size
+                if size > limit:
+                    raise ValueError(f"{sp.path}: exceeds max_file_bytes {limit}")
+                held = max(1, size)
+            else:
+                held = limit
             b.reserve(held)
             try:
                 try:
-                    chain, raw_len = handle.load_pdb_ca_file(sp.stem, sp.path, sp.is_gz, b.max_file_bytes)
+                    chain, raw_len = handle.load_pdb_ca_file(sp.stem, sp.path, sp.is_gz, limit)
                     held = b.shrink(held, raw_len)
                     return chain
                 except FastPdbFallbackRequired:
