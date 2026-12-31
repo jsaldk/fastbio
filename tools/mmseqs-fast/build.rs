@@ -14,6 +14,9 @@ fn main() {
     for f in files.iter().filter(|f| f.extension().map(|e| e == "c").unwrap_or(false)) {
         println!("cargo:rerun-if-changed={}", f.display());
         let stem = f.file_stem().unwrap().to_string_lossy().to_string();
+        if stem == "fixed_seeds" && std::env::var_os("CARGO_FEATURE_FIXED_SEEDS").is_none() {
+            continue;
+        }
         let mut b = cc::Build::new();
         b.file(f).include("csrc").opt_level(3).flag("-fno-math-errno").flag("-fPIC").warnings(true);
         if stem.ends_with("_avx512") {

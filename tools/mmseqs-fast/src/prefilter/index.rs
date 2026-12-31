@@ -134,9 +134,26 @@ pub fn build_lookup(t: &SeqDb, m: &MaskOpts, threads: usize) -> (Lookup, usize) 
     (Lookup { data, off }, masked.into_inner())
 }
 
+#[cfg(feature = "fixed-seeds")]
+#[path = "fixed_seeds.rs"]
+mod fixed_seeds;
+
 /// Extract unique `(kmer << 16 | first_pos)` for one (masked) target, sorted by k-mer.
 #[inline]
 fn target_kmers_packed(seq: &[u8], pat: &[usize], span: usize, thr: i32, id_score: &[i8; ALPH], out: &mut Vec<u64>) {
+    #[cfg(feature = "fixed-seeds")]
+    let handled = fixed_seeds::extract(seq, pat, span, thr, id_score, out);
+    #[cfg(not(feature = "fixed-seeds"))]
+    let handled = false;
+    if !handled {
+        extract_target_seeds(seq, pat, span, thr, id_score, out);
+    }
+    out.sort_unstable();
+    out.dedup_by_key(|x| *x >> 16);
+}
+
+#[inline]
+fn extract_target_seeds(seq: &[u8], pat: &[usize], span: usize, thr: i32, id_score: &[i8; ALPH], out: &mut Vec<u64>) {
     out.clear();
     let slen = seq.len();
     if slen < span {
@@ -193,8 +210,6 @@ fn target_kmers_packed(seq: &[u8], pat: &[usize], span: usize, thr: i32, id_scor
             out.push((km << 16) | (start as u16 as u64));
         }
     }
-    out.sort_unstable();
-    out.dedup_by_key(|x| *x >> 16);
 }
 
 /// Compact 8-byte record when `n < (1 << 30)` and `bshift <= 18`:
@@ -414,4 +429,31 @@ impl KmerTable {
     pub fn list(&self, km: usize) -> &[Entry] {
         &self.entries[self.offsets[km] as usize..self.offsets[km + 1] as usize]
     }
+}
+
+#[cfg(all(test, feature = "fixed-seeds"))]
+#[test]
+fn fixed_seeds_match_rust_before_sorting() {
+    use super::kmer::pattern;
+    let mut state = 17u32;
+    let data: Vec<u8> = (0..66000).map(|_| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((state >> 16) % 21) as u8
+    }).collect();
+    let diag = std::array::from_fn(|i| (i as i8) * 5 - 32);
+    let (mut reference, mut actual) = (Vec::new(), Vec::new());
+    for k in 5..=7 {
+        for spaced in [false, true] {
+            let (pat, span) = pattern(k, spaced);
+            for len in [0, span - 1, span, span + 1, 512, data.len()] {
+                for thr in [-1, 0, 1, 112, i32::MAX] {
+                    let seq = &data[..len];
+                    extract_target_seeds(seq, &pat, span, thr, &diag, &mut reference);
+                    assert!(fixed_seeds::extract(seq, &pat, span, thr, &diag, &mut actual));
+                    assert_eq!(actual, reference);
+                }
+            }
+        }
+    }
+    assert!(!fixed_seeds::extract(&data, &[0, 2, 3, 4, 5], 6, 0, &diag, &mut actual));
 }
