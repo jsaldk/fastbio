@@ -1636,6 +1636,7 @@ fn format_fasta_header(
     out.push(b'\n');
 }
 
+#[cfg(not(feature = "blood-backport"))]
 #[inline]
 fn push_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
     if v == 0 {
@@ -1650,6 +1651,28 @@ fn push_u64_ascii(mut v: u64, out: &mut Vec<u8>) {
         v /= 10;
     }
     out.extend_from_slice(&buf[i..20]);
+}
+
+#[cfg(feature = "blood-backport")]
+mod packed_decimal {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../shared/packed_decimal.rs"));
+}
+
+#[cfg(feature = "blood-backport")]
+#[inline]
+fn push_u64_ascii(v: u64, out: &mut Vec<u8>) {
+    packed_decimal::push_u64(out, v);
+}
+
+#[cfg(all(test, feature = "blood-backport"))]
+#[test]
+fn packed_output_matches_display() {
+    let mut bytes = vec![b'#'];
+    for n in [0, 9, 10, 99, 100, 99_999_999, 100_000_000, u64::MAX] {
+        bytes.truncate(1);
+        push_u64_ascii(n, &mut bytes);
+        assert_eq!(bytes, format!("#{n}").as_bytes());
+    }
 }
 
 #[inline]
