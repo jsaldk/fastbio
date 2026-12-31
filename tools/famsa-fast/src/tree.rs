@@ -360,6 +360,12 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let mut tot_pass_len = 0u64;
         let mut tot_pass_comp = 0u64;
         let mut pm_steps = 0u64;
+        let mut non_noop_steps = 0usize;
+        let mut probe_steps = 0usize;
+        let mut probe_pass_len = 0u64;
+        let mut probe_pass_comp = 0u64;
+        let mut comp_active = false;
+        let mut comp_probing = use_comp_filter;
 
         for _step in 0..(n - 1) {
             let gid = dup_group[cur] as usize;
@@ -374,7 +380,20 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
                 }
 
-                let kept: usize = if use_comp_filter {
+                non_noop_steps += 1;
+                if use_comp_filter
+                    && !comp_active
+                    && !comp_probing
+                    && (non_noop_steps == 256 || (non_noop_steps > 256 && (non_noop_steps & 2047) == 0))
+                {
+                    comp_probing = true;
+                    probe_steps = 0;
+                    probe_pass_len = 0;
+                    probe_pass_comp = 0;
+                }
+                let step_use_comp = comp_active || comp_probing;
+
+                let kept: usize = if step_use_comp {
                     let mut plen = 0u64;
                     let k = unsafe {
                         crate::lcs::famsa_cpu_filter_prim_u8(
@@ -394,6 +413,19 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     };
                     tot_pass_len += plen;
                     tot_pass_comp += k as u64;
+                    if comp_probing {
+                        probe_steps += 1;
+                        probe_pass_len += plen;
+                        probe_pass_comp += k as u64;
+                        if probe_steps >= 16 {
+                            comp_probing = false;
+                            if probe_pass_len > 0 {
+                                let pruned_pct =
+                                    100.0 * (1.0 - (probe_pass_comp as f64) / (probe_pass_len as f64));
+                                comp_active = pruned_pct >= 12.0;
+                            }
+                        }
+                    }
                     k
                 } else {
                     let mut k = 0usize;
@@ -869,10 +901,14 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 }
 
                 non_noop_steps += 1;
-                // Periodically probe the 20-AA composition filter for 32 steps every 1024 non-noop steps
-                // (when not already enabled). Keeps ~2.1x speedup on tight families like rvp while paying
-                // <3% probe cost on divergent families where composition pruning < 10%.
-                if use_comp_filter && !comp_active && !comp_probing && (non_noop_steps & 1023) == 512 {
+                // Periodically probe the 20-AA composition filter for 16 steps (initial, at 256,
+                // then every 2048 non-noop steps when inactive). Keeps ~2.2x speedup on tight
+                // families like rvp while keeping probe cost <0.8% on divergent families.
+                if use_comp_filter
+                    && !comp_active
+                    && !comp_probing
+                    && (non_noop_steps == 256 || (non_noop_steps > 256 && (non_noop_steps & 2047) == 0))
+                {
                     comp_probing = true;
                     probe_steps = 0;
                     probe_pass_len = 0;
@@ -926,7 +962,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         probe_steps += 1;
                         probe_pass_len += plen;
                         probe_pass_comp += k as u64;
-                        if probe_steps >= 32 {
+                        if probe_steps >= 16 {
                             comp_probing = false;
                             if probe_pass_len > 0 {
                                 let pruned_pct = 100.0 * (1.0 - (probe_pass_comp as f64) / (probe_pass_len as f64));
