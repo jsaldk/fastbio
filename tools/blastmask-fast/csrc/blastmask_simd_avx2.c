@@ -5,7 +5,7 @@
  * AVX2 kernels — strictly unaligned loads/stores (_mm256_loadu_* / _mm256_storeu_*).
  */
 
-void blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
+int blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
     /*
      * Map 'a'..'z' (0..25) into 0..19 (standard 20 AA) or 20 (B,J,O,U,X,Z):
      *   0:A=0  1:B=20 2:C=1  3:D=2  4:E=3  5:F=4  6:G=5  7:H=6
@@ -30,6 +30,7 @@ void blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
     const __m256i v_25_biased = _mm256_xor_si256(v_25, v_bias);
     const __m256i v_15 = _mm256_set1_epi8(15);
 
+    __m256i acc_bogus = _mm256_setzero_si256();
     size_t i = 0;
     for (; i + 32 <= len; i += 32) {
         __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
@@ -43,11 +44,14 @@ void blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len) {
         __m256i r_hi = _mm256_shuffle_epi8(lut_hi, _mm256_and_si256(idx_hi, v_15));
         __m256i res = _mm256_blendv_epi8(r_lo, r_hi, is_hi);
         res = _mm256_blendv_epi8(res, v_20, invalid);
+        acc_bogus = _mm256_or_si256(acc_bogus, _mm256_cmpeq_epi8(res, v_20));
         _mm256_storeu_si256((__m256i *)(dst + i), res);
     }
+    int any_bogus = (_mm256_movemask_epi8(acc_bogus) != 0) ? 1 : 0;
     if (i < len) {
-        blastmask_encode_aa_scalar(src + i, dst + i, len - i);
+        any_bogus |= blastmask_encode_aa_scalar(src + i, dst + i, len - i);
     }
+    return any_bogus;
 }
 
 int blastmask_encode_dna_avx2(const uint8_t *src, uint8_t *dst, size_t len) {

@@ -41,10 +41,14 @@ static const uint8_t DNA_TABLE[256] = {
     ['-'] = 4,
 };
 
-void blastmask_encode_aa_scalar(const uint8_t *src, uint8_t *dst, size_t len) {
+int blastmask_encode_aa_scalar(const uint8_t *src, uint8_t *dst, size_t len) {
+    uint8_t any_bogus = 0;
     for (size_t i = 0; i < len; i++) {
-        dst[i] = AA_TABLE[src[i]];
+        uint8_t v = AA_TABLE[src[i]];
+        dst[i] = v;
+        any_bogus |= (uint8_t)(v == 20);
     }
+    return (int)any_bogus;
 }
 
 int blastmask_encode_dna_scalar(const uint8_t *src, uint8_t *dst, size_t len) {

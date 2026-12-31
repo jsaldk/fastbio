@@ -92,9 +92,24 @@ pub fn mask_dna_sequence_with_scratch(
     threads: usize,
     scratch: &mut DustScratch,
 ) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    mask_dna_sequence_into(seq, params, simd_level, threads, scratch, &mut out);
+    out
+}
+
+/// Mask a single ASCII DNA sequence reusing both `scratch` and caller-owned `out`.
+pub fn mask_dna_sequence_into(
+    seq: &[u8],
+    params: DustParams,
+    simd_level: SimdLevel,
+    threads: usize,
+    scratch: &mut DustScratch,
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
     let len = seq.len();
     if len < 3 {
-        return Vec::new();
+        return;
     }
 
     // Step 1: SIMD-encode DNA to {0,1,2,3} with sentinel 4 for N/'-'.
@@ -105,7 +120,7 @@ pub fn mask_dna_sequence_with_scratch(
     // If sequence has any `N` / `-`, split out hard-gap runs (> window N's) which are masked
     // verbatim without `-linker` merging, and replace isolated/short N's deterministically.
     if has_n {
-        return mask_dna_with_ns(
+        let v = mask_dna_with_ns(
             dna,
             params,
             simd_level,
@@ -114,6 +129,8 @@ pub fn mask_dna_sequence_with_scratch(
             &mut scratch.p_list,
             &mut scratch.p_scratch,
         );
+        out.extend_from_slice(&v);
+        return;
     }
 
     // Step 2: SIMD-pack 6-bit triplets.
@@ -124,9 +141,9 @@ pub fn mask_dna_sequence_with_scratch(
 
     // Parallel chunked SDUST for long contigs when threads > 1
     if threads > 1 && n_tri >= 131_072 {
-        mask_triplets_parallel(tri, params, threads)
+        let v = mask_triplets_parallel(tri, params, threads);
+        out.extend_from_slice(&v);
     } else {
-        let mut raw = Vec::new();
         sdust_range_with_scratch(
             tri,
             0,
@@ -134,10 +151,9 @@ pub fn mask_dna_sequence_with_scratch(
             params,
             &mut scratch.p_list,
             &mut scratch.p_scratch,
-            &mut raw,
+            out,
         );
-        merge_intervals(&mut raw, params.linker as u32);
-        raw
+        merge_intervals(out, params.linker as u32);
     }
 }
 
@@ -331,6 +347,164 @@ fn sdust_range_with_scratch(
     // Context margins needed so `P` for every `start in [emit_start, emit_end)` is exact:
     let run_start = emit_start.saturating_sub(w_tri);
     let run_end = (emit_end + w_tri).min(n_tri);
+
+    // Fast path for standard windows (w_tri <= 255, e.g. default window=64):
+    // `[u8; 64]` fits in a single 64-byte cache line (2x smaller copy in find_perfect)
+    // and avoids bounds checks on 6-bit triplet indices.
+    if w_tri <= 255 {
+        let mut c_w = [0u8; 64];
+        let mut c_v = [0u8; 64];
+        let mut r_w: u32 = 0;
+        let mut r_v: u32 = 0;
+        let mut w_start: usize = run_start;
+        let mut l_pos: usize = run_start;
+
+        p_list.clear();
+        p_scratch.clear();
+
+        let save_at = |target_start: u32, p_list: &mut Vec<Perfect>, out: &mut Vec<(u32, u32)>| {
+            if let Some(last) = p_list.last() {
+                if last.start == target_start {
+                    let mut max_fin = last.finish;
+                    p_list.pop();
+                    while let Some(back) = p_list.last() {
+                        if back.start == target_start {
+                            if back.finish > max_fin {
+                                max_fin = back.finish;
+                            }
+                            p_list.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    let s_usize = target_start as usize;
+                    if s_usize >= emit_start && s_usize < emit_end {
+                        out.push((target_start, max_fin + 2));
+                    }
+                }
+            }
+        };
+
+        for t in run_start..run_end {
+            if t - w_start >= w_tri {
+                if !p_list.is_empty() {
+                    save_at(w_start as u32, p_list, out);
+                }
+                let old_tri = (unsafe { *tri.get_unchecked(w_start) } & 63) as usize;
+                let cw = unsafe { *c_w.get_unchecked(old_tri) } - 1;
+                unsafe { *c_w.get_unchecked_mut(old_tri) = cw };
+                r_w -= cw as u32;
+                if l_pos == w_start {
+                    let cv = unsafe { *c_v.get_unchecked(old_tri) } - 1;
+                    unsafe { *c_v.get_unchecked_mut(old_tri) = cv };
+                    r_v -= cv as u32;
+                    l_pos += 1;
+                }
+                w_start += 1;
+            }
+
+            let cur = (unsafe { *tri.get_unchecked(t) } & 63) as usize;
+            let prev_cw = unsafe { *c_w.get_unchecked(cur) };
+            r_w += prev_cw as u32;
+            unsafe { *c_w.get_unchecked_mut(cur) = prev_cw + 1 };
+
+            let prev_cv = unsafe { *c_v.get_unchecked(cur) };
+            r_v += prev_cv as u32;
+            unsafe { *c_v.get_unchecked_mut(cur) = prev_cv + 1 };
+
+            while r_v >= r_min && l_pos <= t {
+                let rem = (unsafe { *tri.get_unchecked(l_pos) } & 63) as usize;
+                let cv = unsafe { *c_v.get_unchecked(rem) } - 1;
+                unsafe { *c_v.get_unchecked_mut(rem) = cv };
+                r_v -= cv as u32;
+                l_pos += 1;
+            }
+
+            if prev_cw == 0 || l_pos <= w_start {
+                continue;
+            }
+            let min_l = (t - (l_pos - 1)) as u32;
+            if 10u32 * r_w <= level * min_l {
+                continue;
+            }
+
+            let mut cc = c_v;
+            let mut r = r_v;
+
+            let mut p_idx = 0usize;
+            let p_len = p_list.len();
+            let mut max_r: u32 = level;
+            let mut max_l: u32 = 10;
+
+            while p_idx < p_len && (p_list[p_idx].start as usize) >= l_pos {
+                let p = p_list[p_idx];
+                if (p.r as u64) * (max_l as u64) > (max_r as u64) * (p.l as u64) {
+                    max_r = p.r;
+                    max_l = p.l;
+                }
+                p_idx += 1;
+            }
+
+            p_scratch.clear();
+            let mut prev_emit_idx = 0usize;
+            let mut inserted_any = false;
+
+            let mut j = l_pos;
+            while j > w_start {
+                j -= 1;
+                let tj = (unsafe { *tri.get_unchecked(j) } & 63) as usize;
+                let c = unsafe { *cc.get_unchecked(tj) };
+                r += c as u32;
+                unsafe { *cc.get_unchecked_mut(tj) = c + 1 };
+
+                while p_idx < p_len && (p_list[p_idx].start as usize) >= j {
+                    let p = p_list[p_idx];
+                    if (p.r as u64) * (max_l as u64) > (max_r as u64) * (p.l as u64) {
+                        max_r = p.r;
+                        max_l = p.l;
+                    }
+                    p_idx += 1;
+                }
+
+                let l = (t - j) as u32;
+                let lhs = (r as u64) * (max_l as u64);
+                let rhs = (max_r as u64) * (l as u64);
+                let is_perfect = if max_l == 10 && max_r == level {
+                    lhs > rhs
+                } else {
+                    lhs >= rhs
+                };
+                if is_perfect {
+                    max_r = r;
+                    max_l = l;
+                    let mut copy_end = p_idx;
+                    while copy_end > prev_emit_idx && p_list[copy_end - 1].start == j as u32 {
+                        copy_end -= 1;
+                    }
+                    p_scratch.extend_from_slice(&p_list[prev_emit_idx..copy_end]);
+                    p_scratch.push(Perfect {
+                        start: j as u32,
+                        finish: t as u32,
+                        r,
+                        l,
+                    });
+                    prev_emit_idx = p_idx;
+                    inserted_any = true;
+                }
+            }
+
+            if inserted_any {
+                p_scratch.extend_from_slice(&p_list[prev_emit_idx..]);
+                std::mem::swap(p_list, p_scratch);
+            }
+        }
+
+        while !p_list.is_empty() {
+            let s = p_list.last().unwrap().start;
+            save_at(s, p_list, out);
+        }
+        return;
+    }
 
     let mut c_w = [0u16; 64];
     let mut c_v = [0u16; 64];

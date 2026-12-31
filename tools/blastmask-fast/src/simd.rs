@@ -63,7 +63,7 @@ impl SimdLevel {
 
 extern "C" {
     fn blastmask_simd_detect() -> c_int;
-    fn blastmask_encode_aa(src: *const u8, dst: *mut u8, len: usize, level: c_int);
+    fn blastmask_encode_aa(src: *const u8, dst: *mut u8, len: usize, level: c_int) -> c_int;
     fn blastmask_encode_dna(src: *const u8, dst: *mut u8, len: usize, level: c_int) -> c_int;
     fn blastmask_pack_triplets(dna: *const u8, tri: *mut u8, len: usize, level: c_int);
     fn blastmask_normalize_upper(src: *const u8, dst: *mut u8, len: usize, mode: c_int, level: c_int);
@@ -87,12 +87,17 @@ extern "C" {
 
 #[inline]
 pub fn encode_aa(src: &[u8], dst: &mut [u8], level: SimdLevel) {
+    let _ = encode_aa_has_bogus(src, dst, level);
+}
+
+#[inline]
+pub fn encode_aa_has_bogus(src: &[u8], dst: &mut [u8], level: SimdLevel) -> bool {
     debug_assert_eq!(src.len(), dst.len());
     if src.is_empty() {
-        return;
+        return false;
     }
     unsafe {
-        blastmask_encode_aa(src.as_ptr(), dst.as_mut_ptr(), src.len(), level as c_int);
+        blastmask_encode_aa(src.as_ptr(), dst.as_mut_ptr(), src.len(), level as c_int) != 0
     }
 }
 

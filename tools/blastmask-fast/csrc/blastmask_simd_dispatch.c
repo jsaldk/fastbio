@@ -23,20 +23,18 @@ int blastmask_simd_detect(void) {
     return lvl;
 }
 
-void blastmask_encode_aa(const uint8_t *src, uint8_t *dst, size_t len, int level) {
+int blastmask_encode_aa(const uint8_t *src, uint8_t *dst, size_t len, int level) {
 #if defined(__x86_64__) || defined(_M_X64)
     if (level >= BLASTMASK_SIMD_AVX512) {
-        blastmask_encode_aa_avx512(src, dst, len);
-        return;
+        return blastmask_encode_aa_avx512(src, dst, len);
     }
     if (level >= BLASTMASK_SIMD_AVX2) {
-        blastmask_encode_aa_avx2(src, dst, len);
-        return;
+        return blastmask_encode_aa_avx2(src, dst, len);
     }
 #else
     (void)level;
 #endif
-    blastmask_encode_aa_scalar(src, dst, len);
+    return blastmask_encode_aa_scalar(src, dst, len);
 }
 
 int blastmask_encode_dna(const uint8_t *src, uint8_t *dst, size_t len, int level) {

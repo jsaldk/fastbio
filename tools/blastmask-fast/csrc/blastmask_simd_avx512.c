@@ -6,7 +6,7 @@
  * zero aligned zmm memory operands.
  */
 
-void blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
+int blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
     static const uint8_t LUT_LO_16[16] = {
         0, 20, 1, 2, 3, 4, 5, 6, 7, 20, 8, 9, 10, 11, 20, 12
     };
@@ -22,6 +22,7 @@ void blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
     const __m512i v_25 = _mm512_set1_epi8(25);
     const __m512i v_15 = _mm512_set1_epi8(15);
 
+    uint64_t bogus_mask = 0;
     size_t i = 0;
     for (; i + 64 <= len; i += 64) {
         __m512i v = _mm512_loadu_si512((const void *)(src + i));
@@ -33,11 +34,14 @@ void blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
         __m512i r_hi = _mm512_shuffle_epi8(lut_hi, _mm512_and_si512(_mm512_sub_epi8(idx, v_16), v_15));
         __m512i res = _mm512_mask_mov_epi8(r_lo, is_hi, r_hi);
         res = _mm512_mask_mov_epi8(v_20, valid, res);
+        bogus_mask |= (uint64_t)_mm512_cmpeq_epi8_mask(res, v_20);
         _mm512_storeu_si512((void *)(dst + i), res);
     }
+    int any_bogus = (bogus_mask != 0ULL) ? 1 : 0;
     if (i < len) {
-        blastmask_encode_aa_scalar(src + i, dst + i, len - i);
+        any_bogus |= blastmask_encode_aa_scalar(src + i, dst + i, len - i);
     }
+    return any_bogus;
 }
 
 int blastmask_encode_dna_avx512(const uint8_t *src, uint8_t *dst, size_t len) {
