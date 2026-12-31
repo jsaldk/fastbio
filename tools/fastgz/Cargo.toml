@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT"
 description = "Parallel RFC 1952 gzip and BGZF compressor/decompressor built on pure-Rust zlib-rs"
 
+[lib]
+name = "fastgz"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "fastgz"
 path = "src/main.rs"
