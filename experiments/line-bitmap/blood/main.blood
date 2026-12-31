@@ -1,0 +1,37 @@
+namespace linebits
+
+// Keep the partially filled output byte across short reads.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Env.arg(0) ?? ""
+    assert path != "" && std.sys.Env.arg(1).is_none()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd)?
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let mask: u8 = 0
+    let bit: u8 = 1
+    loop {
+        input.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut input, 65536)?
+        if n == 0 { break }
+        let data = input.view_of()
+        for i in 0..n {
+            if data[i] == '\n' { mask += bit }
+            if bit == 128 {
+                out.push_byte(mask)
+                mask = 0
+                bit = 1
+            } else {
+                bit += bit
+            }
+        }
+        if out.len() > 0 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    if bit != 1 {
+        out.push_byte(mask)
+        std.sys.Stdio.write_out(out)?
+    }
+}
