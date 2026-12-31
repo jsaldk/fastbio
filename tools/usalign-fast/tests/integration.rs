@@ -301,3 +301,124 @@ fn test_batch_determinism_scalar_vs_simd_and_threads() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_scalar_vs_simd_all_modes_and_lengths() {
+    let dir = temp_dir("modes_parity");
+    // Mix short (<16, exercises tail DP branch), equal-length (exercises finalize a->n==b->n),
+    // and longer (>=32, exercises steady-state G=2 DP + dp_iter cache + converged memo).
+    let make_bent_pdb = |path: &PathBuf, n: usize, shift: (f64, f64, f64), rot_z: f64, bend: f64| {
+        let mut s = String::new();
+        let aa = ["ALA", "GLY", "LEU", "VAL", "SER", "THR", "ASP", "GLU", "LYS", "ARG"];
+        let (cz, sz) = (rot_z.cos(), rot_z.sin());
+        for i in 0..n {
+            let t = i as f64;
+            let (x0, y0, z0) = if i < n / 2 {
+                (2.3 * (t * 1.745).cos(), 2.3 * (t * 1.745).sin(), t * 1.5)
+            } else {
+                let u = (i - n / 2) as f64;
+                (
+                    6.0 + u * 3.2 * bend.cos(),
+                    2.0 * (u * 0.7).sin() + u * 1.8 * bend.sin(),
+                    (n / 2) as f64 * 1.5 - u * 0.9,
+                )
+            };
+            let x = cz * x0 - sz * y0 + shift.0;
+            let y = sz * x0 + cz * y0 + shift.1;
+            let z = z0 + shift.2;
+            s.push_str(&format!(
+                "ATOM  {:5}  CA  {} A{:4}    {:8.3}{:8.3}{:8.3}  1.00 20.00           C\n",
+                i + 1, aa[i % aa.len()], i + 1, x, y, z
+            ));
+        }
+        s.push_str("TER\nEND\n");
+        fs::write(path, s).unwrap();
+    };
+
+    let p_short1 = dir.join("s11.pdb");
+    let p_short2 = dir.join("s14.pdb");
+    let p_eq1 = dir.join("e48a.pdb");
+    let p_eq2 = dir.join("e48b.pdb");
+    let p_long = dir.join("l73.pdb");
+    let p_far = dir.join("far50.pdb");
+    make_bent_pdb(&p_short1, 11, (0.0, 0.0, 0.0), 0.0, 0.2);
+    make_bent_pdb(&p_short2, 14, (3.0, -2.0, 1.5), 0.6, 0.8);
+    make_bent_pdb(&p_eq1, 48, (0.0, 0.0, 0.0), 0.0, 0.3);
+    make_bent_pdb(&p_eq2, 48, (8.0, -4.0, 6.0), 1.2, 0.55);
+    make_bent_pdb(&p_long, 73, (-5.0, 9.0, -3.0), 2.1, 1.1);
+    // Distant structure to exercise all-lanes > d82 fast-skip + n_cut < 3 fallback
+    make_bent_pdb(&p_far, 50, (500.0, -400.0, 300.0), 0.4, 1.4);
+
+    let strip_time = |raw: &[u8]| -> String {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .filter(|l| !l.starts_with("#Total CPU time"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let check_pair = |a: &PathBuf, b: &PathBuf, extra: &[&str]| {
+        let run_isa = |isa: Option<&str>| {
+            let mut cmd = Command::new(bin_path());
+            cmd.arg(a.to_str().unwrap()).arg(b.to_str().unwrap()).args(extra);
+            if let Some(v) = isa {
+                cmd.env("USALIGN_FAST_ISA", v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "extra {:?} isa {:?} failed: {}", extra, isa, String::from_utf8_lossy(&out.stderr));
+            strip_time(&out.stdout)
+        };
+        let simd = run_isa(None);
+        let scalar = run_isa(Some("scalar"));
+        assert_eq!(simd, scalar, "scalar != simd for {:?} vs {:?} with {:?}", a, b, extra);
+    };
+
+    for extra in [
+        &["-outfmt", "0", "-a", "T", "-u", "60", "-d", "3.5"][..],
+        &["-outfmt", "-1"][..],
+        &["-outfmt", "1"][..],
+        &["-outfmt", "2"][..],
+        &["-fast", "-outfmt", "2"][..],
+        &["-se", "-outfmt", "2"][..],
+        &["-mm", "3", "-outfmt", "2"][..],
+        &["-byresi", "1", "-outfmt", "2"][..],
+        &["-byresi", "5", "-outfmt", "2"][..],
+    ] {
+        check_pair(&p_eq1, &p_eq2, extra);
+        check_pair(&p_eq1, &p_long, extra);
+        check_pair(&p_short1, &p_short2, extra);
+    }
+    check_pair(&p_eq1, &p_far, &["-se", "-outfmt", "2"]);
+    check_pair(&p_eq1, &p_far, &["-outfmt", "2"]);
+
+    // Verify batch streaming chunk output matches 1t and scalar across all 6 structures
+    let list_path = dir.join("all.txt");
+    fs::write(&list_path, "s11.pdb\ns14.pdb\ne48a.pdb\ne48b.pdb\nl73.pdb\nfar50.pdb\n").unwrap();
+    let run_dir = |isa: Option<&str>, t: &str, outfmt: &str| {
+        let mut cmd = Command::new(bin_path());
+        cmd.args([
+            "-dir",
+            &format!("{}/", dir.display()),
+            list_path.to_str().unwrap(),
+            "-outfmt",
+            outfmt,
+            "-t",
+            t,
+        ]);
+        if let Some(v) = isa {
+            cmd.env("USALIGN_FAST_ISA", v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        strip_time(&out.stdout)
+    };
+    for outfmt in ["2", "1", "-1"] {
+        let r1 = run_dir(None, "1", outfmt);
+        let r4 = run_dir(None, "4", outfmt);
+        let rs = run_dir(Some("scalar"), "2", outfmt);
+        assert_eq!(r1, r4, "batch 1t != 4t outfmt={}", outfmt);
+        assert_eq!(r1, rs, "batch simd != scalar outfmt={}", outfmt);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

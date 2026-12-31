@@ -583,20 +583,36 @@ fn run_main() -> Result<(), String> {
         }
     };
 
-    // Execute alignments
+    // Execute alignments and stream deterministic output in bounded chunks
     let need_aln_strings = cli.outfmt != 2;
-    let reports: Vec<PairReport> = if let Some(ref eng) = gpu_engine {
+    let need_first_rep = cli.mat_file.is_some() || cli.out_prefix.is_some();
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut first_rep: Option<PairReport> = None;
+
+    if let Some(ref eng) = gpu_engine {
         // Batched GPU monomer execution (100% bit-exact with CPU!)
         let chains: Vec<&Chain> = structs.iter().map(|s| &s.chains[0]).collect();
         let idx_pairs: Vec<(usize, usize)> = pairs.iter().map(|p| (p.1, p.3)).collect();
         let gpu_res: Vec<AlignResult> = eng.align_batch(&chains, &idx_pairs, &base_opts)?;
-        pairs
-            .iter()
-            .zip(gpu_res)
-            .map(|((n1, i1, n2, i2), r)| {
-                make_monomer_report_fmt(n1, n2, chains[*i1], chains[*i2], r, false, d_cut, None, need_aln_strings)
-            })
-            .collect()
+        for (idx, ((n1, i1, n2, i2), r)) in pairs.iter().zip(gpu_res).enumerate() {
+            let rep = make_monomer_report_fmt(
+                n1,
+                n2,
+                chains[*i1],
+                chains[*i2],
+                r,
+                false,
+                d_cut,
+                None,
+                need_aln_strings,
+            );
+            write_report(&mut out, &rep, cli.outfmt, &base_opts, idx == 0)
+                .map_err(|e| format!("stdout write error: {}", e))?;
+            if idx == 0 && need_first_rep {
+                first_rep = Some(rep);
+            }
+        }
     } else {
         // Read optional user alignment (-i / -I) once for single-pair mode
         let user_invmap: Option<Vec<i32>> = if let Some(p) = cli.user_aln_stick.as_ref().or(cli.user_aln_i.as_ref()) {
@@ -624,44 +640,73 @@ fn run_main() -> Result<(), String> {
             if cli.mm == 3 || cli.cp {
                 return align_cp(ws, n1, c1, n2, c2, &o, d_cut);
             }
-            let res = ws.align_monomer(c1, c2, &o, user_invmap.as_deref());
+            let res = if need_aln_strings {
+                ws.align_monomer(c1, c2, &o, user_invmap.as_deref())
+            } else {
+                ws.align_monomer_compact(c1, c2, &o, user_invmap.as_deref())
+            };
             make_monomer_report_fmt(n1, n2, c1, c2, res, false, d_cut, None, need_aln_strings)
         };
 
         if pairs.len() == 1 || nthreads == 1 {
             let mut ws = Workspace::new();
-            (0..pairs.len()).map(|k| compute_one(&mut ws, k)).collect()
-        } else {
-            let next_idx = AtomicUsize::new(0);
-            let n_workers = nthreads.min(pairs.len());
-            let slots: Vec<std::sync::Mutex<Option<PairReport>>> =
-                (0..pairs.len()).map(|_| std::sync::Mutex::new(None)).collect();
-            std::thread::scope(|s| {
-                for _ in 0..n_workers {
-                    s.spawn(|| {
-                        let mut ws = Workspace::new();
-                        loop {
-                            let k = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if k >= pairs.len() {
-                                break;
-                            }
-                            let rep = compute_one(&mut ws, k);
-                            *slots[k].lock().unwrap() = Some(rep);
-                        }
-                    });
+            for idx in 0..pairs.len() {
+                let rep = compute_one(&mut ws, idx);
+                write_report(&mut out, &rep, cli.outfmt, &base_opts, idx == 0)
+                    .map_err(|e| format!("stdout write error: {}", e))?;
+                if idx == 0 && need_first_rep {
+                    first_rep = Some(rep);
                 }
-            });
-            slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+            }
+        } else {
+            // Bounded chunked parallel execution: keeps RAM O(nthreads + N_structures)
+            // even for very large all-vs-all runs while preserving exact deterministic order.
+            let chunk_size = (nthreads * 128).max(1024);
+            let mut start = 0usize;
+            while start < pairs.len() {
+                let end = (start + chunk_size).min(pairs.len());
+                let clen = end - start;
+                let n_workers = nthreads.min(clen);
+                let next_local = AtomicUsize::new(0);
+                let worker_outs: Vec<Vec<(usize, PairReport)>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        handles.push(s.spawn(|| {
+                            let mut ws = Workspace::new();
+                            let mut local = Vec::with_capacity(clen / n_workers + 16);
+                            loop {
+                                let off = next_local.fetch_add(1, Ordering::Relaxed);
+                                if off >= clen {
+                                    break;
+                                }
+                                let rep = compute_one(&mut ws, start + off);
+                                local.push((off, rep));
+                            }
+                            local
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut ordered: Vec<Option<PairReport>> = (0..clen).map(|_| None).collect();
+                for batch in worker_outs {
+                    for (off, rep) in batch {
+                        ordered[off] = Some(rep);
+                    }
+                }
+                for (off, slot) in ordered.into_iter().enumerate() {
+                    let rep = slot.unwrap();
+                    let global_idx = start + off;
+                    write_report(&mut out, &rep, cli.outfmt, &base_opts, global_idx == 0)
+                        .map_err(|e| format!("stdout write error: {}", e))?;
+                    if global_idx == 0 && need_first_rep {
+                        first_rep = Some(rep);
+                    }
+                }
+                start = end;
+            }
         }
-    };
-
-    // Emit reports in deterministic input order
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    for (idx, rep) in reports.iter().enumerate() {
-        write_report(&mut out, rep, cli.outfmt, &base_opts, idx == 0)
-            .map_err(|e| format!("stdout write error: {}", e))?;
     }
+
     if cli.outfmt == 0 || cli.outfmt == 1 || cli.outfmt == -1 {
         let elapsed = t0.elapsed().as_secs_f64();
         let _ = writeln!(out, "\n#Total CPU time is {:5.2} seconds", elapsed);
@@ -669,7 +714,7 @@ fn run_main() -> Result<(), String> {
     out.flush().map_err(|e| format!("stdout flush error: {}", e))?;
 
     // Optional -m matrix file & -o superposition output (from first pair)
-    if let Some(rep) = reports.first() {
+    if let Some(ref rep) = first_rep {
         if let Some(ref mf) = cli.mat_file {
             write_matrix_file(mf, &rep.res.u, &rep.res.t)?;
         }

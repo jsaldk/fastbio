@@ -35,14 +35,11 @@ USA_DEV void usa_u3b_finish(const usa_u3b_sums *S, int n, int mode, double e0,
     double d, spur, det, cof, h, g, cth, sth, sqrth, p, sigma, rms = 0.0;
     int i, j, k, l, m1, m;
 
-    for (i = 0; i < 3; i++) {
-        t[i] = zero;
-        for (j = 0; j < 3; j++) {
-            u[i][j] = (i == j) ? 1.0 : zero;
-            a[i][j] = (i == j) ? 1.0 : zero;
-        }
-    }
     if (n < 1) {
+        for (i = 0; i < 3; i++) {
+            t[i] = zero;
+            for (j = 0; j < 3; j++) u[i][j] = (i == j) ? 1.0 : zero;
+        }
         *rms_out = zero;
         return;
     }
@@ -80,13 +77,19 @@ USA_DEV void usa_u3b_finish(const usa_u3b_sums *S, int n, int mode, double e0,
     det = det * det;
 
     for (i = 0; i < 3; i++) e[i] = spur;
-    if (spur <= zero) goto L40;
+    if (spur <= zero) {
+        for (i = 0; i < 3; i++)
+            for (j = 0; j < 3; j++) u[i][j] = (i == j) ? 1.0 : zero;
+        goto L40;
+    }
     d = spur * spur;
     h = d - cof;
     g = (spur * cof - det) * 0.5 - spur * h;
     if (h <= zero) {
         if (mode == 0) goto L50;
-        else goto L30;
+        for (i = 0; i < 3; i++)
+            for (j = 0; j < 3; j++) a[i][j] = (i == j) ? 1.0 : zero;
+        goto L30;
     }
     sqrth = USA_SQRT(h);
     d = h * h * h - g * g;
@@ -106,12 +109,10 @@ USA_DEV void usa_u3b_finish(const usa_u3b_sums *S, int n, int mode, double e0,
 
     for (l = 0; l < 3; l += 2) {
         d = e[l];
-        ss[0] = (d - rr[2]) * (d - rr[5]) - rr[4] * rr[4];
-        ss[1] = (d - rr[5]) * rr[1] + rr[3] * rr[4];
-        ss[2] = (d - rr[0]) * (d - rr[5]) - rr[3] * rr[3];
-        ss[3] = (d - rr[2]) * rr[3] + rr[1] * rr[4];
-        ss[4] = (d - rr[0]) * rr[4] + rr[1] * rr[3];
-        ss[5] = (d - rr[0]) * (d - rr[2]) - rr[1] * rr[1];
+        double dm0 = d - rr[0], dm2 = d - rr[2], dm5 = d - rr[5];
+        ss[0] = dm2 * dm5 - rr[4] * rr[4];
+        ss[2] = dm0 * dm5 - rr[3] * rr[3];
+        ss[5] = dm0 * dm2 - rr[1] * rr[1];
 
         if (USA_FABS(ss[0]) >= USA_FABS(ss[2])) {
             j = 0;
@@ -120,6 +121,17 @@ USA_DEV void usa_u3b_finish(const usa_u3b_sums *S, int n, int mode, double e0,
             j = 1;
         } else {
             j = 2;
+        }
+
+        if (j == 0) {
+            ss[1] = dm5 * rr[1] + rr[3] * rr[4];
+            ss[3] = dm2 * rr[3] + rr[1] * rr[4];
+        } else if (j == 1) {
+            ss[1] = dm5 * rr[1] + rr[3] * rr[4];
+            ss[4] = dm0 * rr[4] + rr[1] * rr[3];
+        } else {
+            ss[3] = dm2 * rr[3] + rr[1] * rr[4];
+            ss[4] = dm0 * rr[4] + rr[1] * rr[3];
         }
 
         j = 3 * j;
@@ -149,7 +161,11 @@ USA_DEV void usa_u3b_finish(const usa_u3b_sums *S, int n, int mode, double e0,
         k = ip2312[j];
         l = ip2312[j + 1];
         p = USA_SQRT(a[k][m] * a[k][m] + a[l][m] * a[l][m]);
-        if (p <= tol) goto L40;
+        if (p <= tol) {
+            for (i = 0; i < 3; i++)
+                for (j = 0; j < 3; j++) u[i][j] = (i == j) ? 1.0 : zero;
+            goto L40;
+        }
         a[j][m1] = zero;
         a[k][m1] = -a[l][m] / p;
         a[l][m1] = a[k][m] / p;
@@ -187,7 +203,11 @@ L30:
         k = ip2312[j];
         l = ip2312[j + 1];
         p = USA_SQRT(b[k][0] * b[k][0] + b[l][0] * b[l][0]);
-        if (p <= tol) goto L40;
+        if (p <= tol) {
+            for (i = 0; i < 3; i++)
+                for (j = 0; j < 3; j++) u[i][j] = (i == j) ? 1.0 : zero;
+            goto L40;
+        }
         b[j][1] = zero;
         b[k][1] = -b[l][0] / p;
         b[l][1] = b[k][0] / p;
@@ -209,6 +229,10 @@ L30:
 L40:
     for (i = 0; i < 3; i++) {
         t[i] = ((yc[i] - u[i][0] * xc[0]) - u[i][1] * xc[1]) - u[i][2] * xc[2];
+    }
+    if (mode == 1) {
+        *rms_out = zero;
+        return;
     }
 L50:
     for (i = 0; i < 3; i++) {
