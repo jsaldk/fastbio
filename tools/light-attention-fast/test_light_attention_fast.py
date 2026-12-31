@@ -57,6 +57,17 @@ class LightAttentionFastTest(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (2, 10))
         self.assertTrue(torch.isfinite(out).all())
 
+    def test_lazy_cli_imports(self):
+        import subprocess
+        code = (
+            f"import importlib.util, sys; sys.path.insert(0, {str(HERE)!r}); "
+            f"spec = importlib.util.spec_from_file_location('la_lazy', {str(HERE / 'localisation_run.py')!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "assert 'torch' not in sys.modules"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
