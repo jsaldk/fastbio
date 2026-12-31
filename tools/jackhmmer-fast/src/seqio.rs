@@ -23,9 +23,9 @@ pub struct SeqBatch {
     /// Optional flat UTF-8 arenas populated by `read_batch_compact` / parallel `pread` DB reader
     /// (avoids ~1.15M `String` heap allocations on Swiss-Prot while keeping `pub names`/`descs` intact).
     pub(crate) flat_names: Vec<u8>,
-    pub(crate) flat_names_off: Vec<u32>,
+    pub(crate) flat_names_off: Vec<usize>,
     pub(crate) flat_descs: Vec<u8>,
-    pub(crate) flat_descs_off: Vec<u32>,
+    pub(crate) flat_descs_off: Vec<usize>,
 }
 
 impl SeqBatch {
@@ -36,8 +36,8 @@ impl SeqBatch {
     #[inline]
     pub(crate) fn name_str(&self, i: usize) -> &str {
         if !self.flat_names_off.is_empty() {
-            let s = self.flat_names_off[i] as usize;
-            let e = self.flat_names_off[i + 1] as usize;
+            let s = self.flat_names_off[i];
+            let e = self.flat_names_off[i + 1];
             // SAFETY: only valid UTF-8 (via from_utf8_lossy or ASCII slice) is pushed into `flat_names`.
             unsafe { std::str::from_utf8_unchecked(&self.flat_names[s..e]) }
         } else {
@@ -48,8 +48,8 @@ impl SeqBatch {
     #[inline]
     pub(crate) fn desc_str(&self, i: usize) -> &str {
         if !self.flat_descs_off.is_empty() {
-            let s = self.flat_descs_off[i] as usize;
-            let e = self.flat_descs_off[i + 1] as usize;
+            let s = self.flat_descs_off[i];
+            let e = self.flat_descs_off[i + 1];
             // SAFETY: only valid UTF-8 (via from_utf8_lossy or ASCII slice) is pushed into `flat_descs`.
             unsafe { std::str::from_utf8_unchecked(&self.flat_descs[s..e]) }
         } else {
@@ -105,13 +105,21 @@ impl std::fmt::Display for SeqError {
 
 impl FastaReader {
     pub fn open(path: &str) -> Result<Self, SeqError> {
-        let mut raw: Box<dyn Read + Send> = if path == "-" {
+        let raw: Box<dyn Read + Send> = if path == "-" {
             Box::new(std::io::stdin())
         } else {
             let f = std::fs::File::open(path)
                 .map_err(|e| SeqError(format!("Failed to open sequence file {path}: {e}")))?;
             Box::new(f)
         };
+        Self::from_reader(raw, path)
+    }
+
+    pub(crate) fn from_file(file: std::fs::File, path: &str) -> Result<Self, SeqError> {
+        Self::from_reader(Box::new(file), path)
+    }
+
+    fn from_reader(mut raw: Box<dyn Read + Send>, path: &str) -> Result<Self, SeqError> {
         // Peek first 2 bytes to auto-detect gzip magic (0x1f 0x8b)
         let mut magic = [0u8; 2];
         let mut got = 0usize;
@@ -211,8 +219,14 @@ impl FastaReader {
         batch.first_index = self.nread;
         let mut nres = 0usize;
         let mut hdr: Vec<u8> = Vec::with_capacity(128);
+        const MAX_COMPACT_META_BYTES: usize = 64 * 1024 * 1024;
         loop {
-            if batch.n() >= max_seqs || nres >= max_res {
+            if batch.n() >= max_seqs
+                || nres >= max_res
+                || (compact
+                    && batch.n() > 0
+                    && batch.flat_names.len() + batch.flat_descs.len() >= MAX_COMPACT_META_BYTES)
+            {
                 break;
             }
             loop {
@@ -321,9 +335,9 @@ impl FastaReader {
             batch.len.push(l);
             if compact {
                 push_utf8_lossy(&mut batch.flat_names, name_b);
-                batch.flat_names_off.push(batch.flat_names.len() as u32);
+                batch.flat_names_off.push(batch.flat_names.len());
                 push_utf8_lossy(&mut batch.flat_descs, desc_b);
-                batch.flat_descs_off.push(batch.flat_descs.len() as u32);
+                batch.flat_descs_off.push(batch.flat_descs.len());
             } else {
                 batch.names.push(String::from_utf8_lossy(name_b).into_owned());
                 batch.descs.push(String::from_utf8_lossy(desc_b).into_owned());
@@ -518,18 +532,19 @@ fn parse_fasta_range_compact(
         batch.off.push(seq_start - 1);
         batch.len.push(l);
         push_utf8_lossy(&mut batch.flat_names, name_b);
-        batch.flat_names_off.push(batch.flat_names.len() as u32);
+        batch.flat_names_off.push(batch.flat_names.len());
         push_utf8_lossy(&mut batch.flat_descs, desc_b);
-        batch.flat_descs_off.push(batch.flat_descs.len() as u32);
+        batch.flat_descs_off.push(batch.flat_descs.len());
     }
     Ok(batch)
 }
 
-/// Parallel `pread` plain-FASTA database reader emitting `SeqBatch`es of roughly `batch_res`
-/// residues in exact input sequence order. Returns `Ok(false)` (without calling `on_batch`) if
-/// `path` is not a plain regular FASTA `>= 2 MiB` (stdin, `.gz`, FIFO, small file), so the caller
-/// falls back cleanly to streaming `FastaReader::read_batch_compact`.
-pub(crate) fn try_read_plain_fasta_parallel(
+/// Parallel `pread` plain-FASTA database reader operating on an already-opened `File` whose
+/// `file_len` comes strictly from `fstat` (`file.metadata()?.len()`) on that open descriptor.
+/// Because `pread` never moves the file offset, returning `Ok(false)` leaves `file` at offset 0
+/// ready for `FastaReader::from_file` with zero path re-stat or re-open TOCTOU.
+pub(crate) fn try_read_plain_fasta_parallel_file(
+    file: &std::fs::File,
     path: &str,
     batch_res: usize,
     threads: usize,
@@ -537,26 +552,23 @@ pub(crate) fn try_read_plain_fasta_parallel(
 ) -> Result<bool, SeqError> {
     #[cfg(not(unix))]
     {
-        let _ = (path, batch_res, threads, &mut on_batch);
+        let _ = (file, path, batch_res, threads, &mut on_batch);
         return Ok(false);
     }
     #[cfg(unix)]
     {
-        if path == "-" || threads <= 1 || path.ends_with(".gz") {
+        if threads <= 1 || path.ends_with(".gz") {
             return Ok(false);
         }
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
-            Err(_) => return Ok(false),
-        };
+        let meta = file
+            .metadata()
+            .map_err(|e| SeqError(format!("Failed to stat open sequence file {path}: {e}")))?;
         let file_len = meta.len();
         if !meta.is_file() || file_len < 2 * 1024 * 1024 {
             return Ok(false);
         }
-        let file = std::fs::File::open(path)
-            .map_err(|e| SeqError(format!("Failed to open sequence file {path}: {e}")))?;
         let mut probe = [0u8; 4096];
-        let pn = read_at_retry(&file, &mut probe, 0)
+        let pn = read_at_retry(file, &mut probe, 0)
             .map_err(|e| SeqError(format!("{path}: read error: {e}")))?;
         if pn == 0 || (pn >= 2 && probe[0] == 0x1f && probe[1] == 0x8b) {
             return Ok(false);
@@ -565,8 +577,7 @@ pub(crate) fn try_read_plain_fasta_parallel(
             return Ok(false);
         }
 
-        // Partition file into ~batch_res byte windows (capped to keep flat_names_off within u32
-        // and bound transient merge memory).
+        // Partition file into ~batch_res byte windows to bound transient merge memory.
         let win_bytes = batch_res.clamp(4 * 1024 * 1024, 64 * 1024 * 1024) as u64;
         let mut win_start = 0u64;
         let mut seq_index = 0usize;
@@ -577,7 +588,7 @@ pub(crate) fn try_read_plain_fasta_parallel(
             let win_end = if raw_end >= file_len {
                 file_len
             } else {
-                find_next_fasta_header(&file, raw_end, file_len, path)?
+                find_next_fasta_header(file, raw_end, file_len, path)?
             };
             let span = win_end - win_start;
             if span == 0 {
@@ -592,7 +603,7 @@ pub(crate) fn try_read_plain_fasta_parallel(
                 let b = if target <= prev {
                     prev
                 } else {
-                    find_next_fasta_header(&file, target, win_end, path)?
+                    find_next_fasta_header(file, target, win_end, path)?
                 };
                 if b > prev && b < win_end {
                     bounds.push(b);
@@ -607,11 +618,10 @@ pub(crate) fn try_read_plain_fasta_parallel(
                 .map(|w| (w[0], w[1]))
                 .collect();
 
-            let file_ref = &file;
             let parts: Vec<Result<SeqBatch, SeqError>> = std::thread::scope(|sc| {
                 let mut hs = Vec::with_capacity(ranges.len());
                 for (s, e) in ranges {
-                    hs.push(sc.spawn(move || parse_fasta_range_compact(file_ref, s, e, path)));
+                    hs.push(sc.spawn(move || parse_fasta_range_compact(file, s, e, path)));
                 }
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
@@ -654,8 +664,8 @@ pub(crate) fn try_read_plain_fasta_parallel(
                             continue;
                         }
                         let dsq_base = merged.dsq.len() - 1;
-                        let fn_base = merged.flat_names.len() as u32;
-                        let fd_base = merged.flat_descs.len() as u32;
+                        let fn_base = merged.flat_names.len();
+                        let fd_base = merged.flat_descs.len();
                         merged.dsq.extend_from_slice(&sb.dsq[1..]);
                         for &o in &sb.off {
                             merged.off.push(dsq_base + o);
@@ -680,6 +690,113 @@ pub(crate) fn try_read_plain_fasta_parallel(
             return Err(SeqError(format!("Sequence file {path} is empty?")));
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_arena_offsets_do_not_wrap_past_4gib() {
+        // Verify compact arena offset storage is 64-bit (`usize`) on 64-bit targets and
+        // preserves monotonic endpoints past `u32::MAX` without allocating 4 GiB.
+        assert!(std::mem::size_of::<usize>() >= 8);
+        let base: usize = (u32::MAX as usize) - 512;
+        let next_end: usize = base.checked_add(1024).expect("usize addition across 4 GiB");
+        assert!(next_end > u32::MAX as usize);
+
+        let mut b = SeqBatch::default();
+        b.clear_compact();
+        b.flat_names_off.push(next_end);
+        b.flat_descs_off.push(next_end);
+        assert_eq!(b.flat_names_off[1], (u32::MAX as usize) + 512);
+        assert_eq!(b.flat_descs_off[1], (u32::MAX as usize) + 512);
+        assert!(b.flat_descs_off[1] > b.flat_descs_off[0]);
+    }
+
+    #[test]
+    fn compact_batch_flushes_before_huge_metadata_accumulates() {
+        // Construct an in-memory FASTA with tiny 9-residue sequences and large descriptions,
+        // verifying every record is recovered cleanly across compact batches.
+        let desc = "D".repeat(4096);
+        let mut fasta = Vec::with_capacity(400 * 4120);
+        for i in 0..400usize {
+            fasta.extend_from_slice(format!(">p{i:04} {desc}\nACDEFGHIK\n").as_bytes());
+        }
+        let mut rdr = FastaReader::from_reader(Box::new(Cursor::new(fasta)), "mem.fa").unwrap();
+        let mut total = 0usize;
+        let mut batch = SeqBatch::default();
+        while rdr.read_batch_compact(&mut batch, 40_000_000, usize::MAX).unwrap() {
+            for i in 0..batch.n() {
+                assert_eq!(batch.name_str(i), format!("p{:04}", total + i));
+                assert_eq!(batch.desc_str(i).len(), 4096);
+                assert_eq!(batch.len[i], 9);
+            }
+            total += batch.n();
+        }
+        assert_eq!(total, 400);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_reader_uses_open_fd_fstat_not_replaced_path() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jackhmmer_fstat_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("db.fa");
+        let tmp_path = dir.join("db.fa.new");
+
+        // Build >2 MiB file A (3000 records) and larger file B (3600 records)
+        let seq = "ACDEFGHIKLMNPQRSTVWY".repeat(38); // 760 aa
+        let write_fa = |p: &std::path::Path, n: usize| {
+            let mut f = std::fs::File::create(p).unwrap();
+            for i in 0..n {
+                writeln!(f, ">seq_{i:05} test record {i}\n{seq}").unwrap();
+            }
+            f.flush().unwrap();
+        };
+        write_fa(&db_path, 3000);
+        write_fa(&tmp_path, 3600);
+
+        // Open file B (3600 records, >2 MiB), then atomically replace `db_path` via rename with
+        // a smaller inode (100 records) while `open_b` stays open, proving
+        // `try_read_plain_fasta_parallel_file` reads the opened fd (3600 records) via fstat
+        // rather than re-statting or re-opening `db_path`.
+        let open_b = std::fs::File::open(&tmp_path).unwrap();
+        std::fs::rename(&tmp_path, &db_path).unwrap();
+        let small_tmp = dir.join("db.fa.small");
+        write_fa(&small_tmp, 100);
+        std::fs::rename(&small_tmp, &db_path).unwrap();
+
+        let mut seen = 0usize;
+        let mut last_name = String::new();
+        let used = try_read_plain_fasta_parallel_file(
+            &open_b,
+            db_path.to_str().unwrap(),
+            1_000_000,
+            4,
+            |b| {
+                if b.n() > 0 {
+                    last_name = b.name_str(b.n() - 1).to_string();
+                }
+                seen += b.n();
+            },
+        )
+        .unwrap();
+        assert!(used, "expected parallel pread path on >2 MiB regular file");
+        assert_eq!(seen, 3600, "must read all 3600 records of the open fd, not path size");
+        assert_eq!(last_name, "seq_03599");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

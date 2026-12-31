@@ -102,28 +102,48 @@ impl SeqDb {
         let mut cache: Option<Vec<Arc<SeqBatch>>> = if self.cache_cap > 0 { Some(Vec::new()) } else { None };
         let mut cached_res = 0usize;
 
+        // Open the database file once (when not stdin) so parallel `pread` uses `fstat` on the
+        // opened descriptor and any fallback shares the exact same fd at offset 0 (zero TOCTOU).
+        let open_file: Option<std::fs::File> = if self.path == "-" {
+            None
+        } else {
+            Some(
+                std::fs::File::open(&self.path).unwrap_or_else(|e| {
+                    die(format!("Failed to open sequence file {} for reading: {e}", self.path))
+                }),
+            )
+        };
+
         // Fast path: direct `pread` parallel plain-FASTA parsing into compact flat-arena batches.
         if threads > 1 {
-            let mut handled = false;
-            match seqio::try_read_plain_fasta_parallel(&self.path, self.batch_res, threads, |b| {
-                let b = Arc::new(b);
-                f(b.clone());
-                if let Some(c) = cache.as_mut() {
-                    cached_res += b.residues();
-                    if cached_res <= self.cache_cap {
-                        c.push(b);
-                    } else {
-                        cache = None;
-                    }
+            if let Some(ref file) = open_file {
+                let mut handled = false;
+                match seqio::try_read_plain_fasta_parallel_file(
+                    file,
+                    &self.path,
+                    self.batch_res,
+                    threads,
+                    |b| {
+                        let b = Arc::new(b);
+                        f(b.clone());
+                        if let Some(c) = cache.as_mut() {
+                            cached_res += b.residues();
+                            if cached_res <= self.cache_cap {
+                                c.push(b);
+                            } else {
+                                cache = None;
+                            }
+                        }
+                    },
+                ) {
+                    Ok(true) => handled = true,
+                    Ok(false) => {}
+                    Err(e) => die(format!("Parse failed (sequence file {}):\n{}", self.path, e.0)),
                 }
-            }) {
-                Ok(true) => handled = true,
-                Ok(false) => {}
-                Err(e) => die(format!("Parse failed (sequence file {}):\n{}", self.path, e.0)),
-            }
-            if handled {
-                self.cache = cache;
-                return;
+                if handled {
+                    self.cache = cache;
+                    return;
+                }
             }
         }
 
@@ -132,8 +152,13 @@ impl SeqDb {
         let (tx, rx) = sync_channel::<SeqBatch>(1);
         std::thread::scope(|sc| {
             sc.spawn(move || {
-                let mut rdr = FastaReader::open(&path)
-                    .unwrap_or_else(|e| die(format!("Failed to open sequence file {path} for reading: {}", e.0)));
+                let mut rdr = match open_file {
+                    Some(file) => FastaReader::from_file(file, &path),
+                    None => FastaReader::open(&path),
+                }
+                .unwrap_or_else(|e| {
+                    die(format!("Failed to open sequence file {path} for reading: {}", e.0))
+                });
                 loop {
                     let mut b = SeqBatch::default();
                     match rdr.read_batch_compact(&mut b, batch_res, usize::MAX) {
