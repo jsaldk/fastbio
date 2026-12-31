@@ -14,7 +14,7 @@ use crate::hmm::read_all_hmms;
 use crate::msa_io::{read_msas, write_msa, Msa, MsaFormat, MsaSeq};
 use crate::optacc::{oa_trace, optimal_accuracy};
 use crate::profile::Profile;
-use crate::seqio::read_all;
+use crate::seqio::read_all_fast;
 use crate::simd::hmmer_fp_init;
 use crate::trace::{Trace, T_C, T_D, T_I, T_M, T_N};
 use std::fs::File;
@@ -32,9 +32,11 @@ struct AlignedSeq {
     /// Match column residues/deletes for k = 1..=M
     mat: Vec<u8>,
     mat_pp: Vec<u8>,
-    /// Internal insert strings after node k (k = 1..M)
-    ins: Vec<Vec<u8>>,
-    ins_pp: Vec<Vec<u8>>,
+    /// Sparse internal insert spans `(node_k, start, len)` sorted strictly ascending by `node_k`
+    /// into flat `ins_data` / `ins_pp_data` (eliminates `2 * (M + 1)` Vec allocations per sequence).
+    ins_spans: Vec<(u32, u32, u32)>,
+    ins_data: Vec<u8>,
+    ins_pp_data: Vec<u8>,
     /// C-terminal unaligned flanking residues (lowercase) + pp
     cterm: Vec<u8>,
     cterm_pp: Vec<u8>,
@@ -53,8 +55,9 @@ fn trace_to_aligned(
     let mut nterm_pp = Vec::new();
     let mut mat = vec![b'-'; m + 1];
     let mut mat_pp = vec![b'.'; m + 1];
-    let mut ins = vec![Vec::new(); m + 1];
-    let mut ins_pp = vec![Vec::new(); m + 1];
+    let mut ins_spans: Vec<(u32, u32, u32)> = Vec::new();
+    let mut ins_data: Vec<u8> = Vec::new();
+    let mut ins_pp_data: Vec<u8> = Vec::new();
     let mut cterm = Vec::new();
     let mut cterm_pp = Vec::new();
 
@@ -80,8 +83,19 @@ fn trace_to_aligned(
                 mat_pp[k] = b'.';
             }
             T_I if k >= 1 && k < m && i > 0 => {
-                ins[k].push(alph.sym(dsq[i]).to_ascii_lowercase());
-                ins_pp[k].push(encode_post_prob(tr.pp[z]));
+                let ku = k as u32;
+                let off = ins_data.len() as u32;
+                ins_data.push(alph.sym(dsq[i]).to_ascii_lowercase());
+                ins_pp_data.push(encode_post_prob(tr.pp[z]));
+                if let Some(last) = ins_spans.last_mut() {
+                    if last.0 == ku {
+                        last.2 += 1;
+                    } else {
+                        ins_spans.push((ku, off, 1));
+                    }
+                } else {
+                    ins_spans.push((ku, off, 1));
+                }
             }
             _ => {}
         }
@@ -94,8 +108,9 @@ fn trace_to_aligned(
         nterm_pp,
         mat,
         mat_pp,
-        ins,
-        ins_pp,
+        ins_spans,
+        ins_data,
+        ins_pp_data,
         cterm,
         cterm_pp,
         has_pp: true,
@@ -111,7 +126,6 @@ fn align_one_cpu(
     om: &mut FbProfile,
     oxf: &mut Omx,
     oxb: &mut Omx,
-    oxa: &mut Omx,
     tr: &mut Trace,
 ) -> AlignedSeq {
     if l == 0 {
@@ -122,8 +136,9 @@ fn align_one_cpu(
             nterm_pp: Vec::new(),
             mat: vec![b'-'; om.m + 1],
             mat_pp: vec![b'.'; om.m + 1],
-            ins: vec![Vec::new(); om.m + 1],
-            ins_pp: vec![Vec::new(); om.m + 1],
+            ins_spans: Vec::new(),
+            ins_data: Vec::new(),
+            ins_pp_data: Vec::new(),
             cterm: Vec::new(),
             cterm_pp: Vec::new(),
             has_pp: true,
@@ -133,9 +148,10 @@ fn align_one_cpu(
     let _fsc = forward(true, dsq, l, om, oxf);
     let _bsc = backward(true, dsq, l, om, oxf, oxb);
     let _ = decoding(om, oxf, oxb);
-    let _oasc = optimal_accuracy(om, oxb, oxa);
+    // Reuse `oxf` in-place for OA matrix (dead after `decoding`), saving 33% Omx RAM.
+    let _oasc = optimal_accuracy(om, oxb, oxf);
     tr.reuse();
-    oa_trace(om, oxb, oxa, tr);
+    oa_trace(om, oxb, oxf, tr);
     trace_to_aligned(name, desc, dsq, alph, om.m, tr)
 }
 
@@ -182,7 +198,8 @@ fn mapali_to_aligned(msa: &Msa, alph: Alphabet, m: usize, map: Option<&[i32]>) -
     for s in &msa.seqs {
         let mut nterm = Vec::new();
         let mut mat = vec![b'-'; m + 1];
-        let mut ins = vec![Vec::new(); m + 1];
+        let mut ins_spans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut ins_data: Vec<u8> = Vec::new();
         let mut cterm = Vec::new();
         let mut cur_node = 0usize;
         for c in 0..msa.alen {
@@ -198,10 +215,22 @@ fn mapali_to_aligned(msa: &Msa, alph: Alphabet, m: usize, map: Option<&[i32]>) -
                 } else if cur_node >= m {
                     cterm.push(ch.to_ascii_lowercase());
                 } else {
-                    ins[cur_node].push(ch.to_ascii_lowercase());
+                    let ku = cur_node as u32;
+                    let off = ins_data.len() as u32;
+                    ins_data.push(ch.to_ascii_lowercase());
+                    if let Some(last) = ins_spans.last_mut() {
+                        if last.0 == ku {
+                            last.2 += 1;
+                        } else {
+                            ins_spans.push((ku, off, 1));
+                        }
+                    } else {
+                        ins_spans.push((ku, off, 1));
+                    }
                 }
             }
         }
+        let ins_pp_data = vec![b'.'; ins_data.len()];
         out.push(AlignedSeq {
             name: s.name.clone(),
             desc: s.desc.clone(),
@@ -209,8 +238,9 @@ fn mapali_to_aligned(msa: &Msa, alph: Alphabet, m: usize, map: Option<&[i32]>) -
             nterm,
             mat_pp: vec![b'.'; m + 1],
             mat,
-            ins_pp: ins.iter().map(|v| vec![b'.'; v.len()]).collect(),
-            ins,
+            ins_spans,
+            ins_data,
+            ins_pp_data,
             cterm_pp: vec![b'.'; cterm.len()],
             cterm,
             has_pp: false,
@@ -224,9 +254,11 @@ fn assemble_msa(aligned: &[AlignedSeq], m: usize, trim: bool) -> Msa {
     let max_c = if trim { 0 } else { aligned.iter().map(|a| a.cterm.len()).max().unwrap_or(0) };
     let mut max_ins = vec![0usize; m + 1];
     for a in aligned {
-        for k in 1..m {
-            if a.ins[k].len() > max_ins[k] {
-                max_ins[k] = a.ins[k].len();
+        for &(k, _, l) in &a.ins_spans {
+            let ku = k as usize;
+            let lu = l as usize;
+            if lu > max_ins[ku] {
+                max_ins[ku] = lu;
             }
         }
     }
@@ -257,33 +289,51 @@ fn assemble_msa(aligned: &[AlignedSeq], m: usize, trim: bool) -> Msa {
         // N-terminal: right-justified immediately before node 1
         if max_n > 0 {
             let pad = max_n - a.nterm.len();
-            for _ in 0..pad { aseq.push(b'.'); }
+            aseq.resize(aseq.len() + pad, b'.');
             aseq.extend_from_slice(&a.nterm);
             if let Some(pv) = pp.as_mut() {
-                for _ in 0..pad { pv.push(b'.'); }
+                pv.resize(pv.len() + pad, b'.');
                 pv.extend_from_slice(&a.nterm_pp);
             }
         }
 
-        // Match & internal insert columns
+        // Match & internal insert columns (linear scan over sorted sparse `ins_spans`)
+        let mut sp_i = 0usize;
+        let n_sp = a.ins_spans.len();
         for k in 1..=m {
             aseq.push(a.mat[k]);
             if let Some(pv) = pp.as_mut() { pv.push(a.mat_pp[k]); }
             if k < m {
                 let cap = max_ins[k];
-                let ins_b = &a.ins[k];
+                let (ins_b, p_b): (&[u8], &[u8]) = if sp_i < n_sp && a.ins_spans[sp_i].0 as usize == k {
+                    let (_, off, l) = a.ins_spans[sp_i];
+                    sp_i += 1;
+                    let s = off as usize;
+                    let e = s + l as usize;
+                    (&a.ins_data[s..e], &a.ins_pp_data[s..e])
+                } else {
+                    (&[], &[])
+                };
                 let l = ins_b.len();
-                let left = (l + 1) / 2;
-                let right = l - left;
-                let pad = cap - l;
-                aseq.extend_from_slice(&ins_b[..left]);
-                for _ in 0..pad { aseq.push(b'.'); }
-                aseq.extend_from_slice(&ins_b[left..left + right]);
-                if let Some(pv) = pp.as_mut() {
-                    let p_b = &a.ins_pp[k];
-                    pv.extend_from_slice(&p_b[..left]);
-                    for _ in 0..pad { pv.push(b'.'); }
-                    pv.extend_from_slice(&p_b[left..left + right]);
+                if l == 0 {
+                    if cap > 0 {
+                        aseq.resize(aseq.len() + cap, b'.');
+                        if let Some(pv) = pp.as_mut() {
+                            pv.resize(pv.len() + cap, b'.');
+                        }
+                    }
+                } else {
+                    let left = (l + 1) / 2;
+                    let right = l - left;
+                    let pad = cap - l;
+                    aseq.extend_from_slice(&ins_b[..left]);
+                    aseq.resize(aseq.len() + pad, b'.');
+                    aseq.extend_from_slice(&ins_b[left..left + right]);
+                    if let Some(pv) = pp.as_mut() {
+                        pv.extend_from_slice(&p_b[..left]);
+                        pv.resize(pv.len() + pad, b'.');
+                        pv.extend_from_slice(&p_b[left..left + right]);
+                    }
                 }
             }
         }
@@ -292,10 +342,10 @@ fn assemble_msa(aligned: &[AlignedSeq], m: usize, trim: bool) -> Msa {
         if max_c > 0 {
             let pad = max_c - a.cterm.len();
             aseq.extend_from_slice(&a.cterm);
-            for _ in 0..pad { aseq.push(b'.'); }
+            aseq.resize(aseq.len() + pad, b'.');
             if let Some(pv) = pp.as_mut() {
                 pv.extend_from_slice(&a.cterm_pp);
-                for _ in 0..pad { pv.push(b'.'); }
+                pv.resize(pv.len() + pad, b'.');
             }
         }
 
@@ -449,7 +499,7 @@ pub fn run_hmmalign(args: &[String]) -> Result<(), String> {
     let gm = Profile::config_unilocal(hmm, &bg, 400);
     let om = FbProfile::new(&gm);
 
-    let batch = read_all(seq_path, alph).map_err(|e| e.to_string())?;
+    let batch = read_all_fast(seq_path, alph, cpu).map_err(|e| e.to_string())?;
     let nseq = batch.n();
 
     // Optional GPU load (NEVER in default --device cpu!)
@@ -553,7 +603,6 @@ pub fn run_hmmalign(args: &[String]) -> Result<(), String> {
                     let mut om_w = om.clone();
                     let mut oxf = Omx::default();
                     let mut oxb = Omx::default();
-                    let mut oxa = Omx::default();
                     let mut tr = Trace::default();
                     let mut local: Vec<(usize, AlignedSeq)> = Vec::with_capacity(BATCH);
                     loop {
@@ -571,7 +620,6 @@ pub fn run_hmmalign(args: &[String]) -> Result<(), String> {
                                 &mut om_w,
                                 &mut oxf,
                                 &mut oxb,
-                                &mut oxa,
                                 &mut tr,
                             );
                             local.push((si, al));

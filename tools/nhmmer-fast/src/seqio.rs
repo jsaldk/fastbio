@@ -44,6 +44,7 @@ impl SeqBatch {
 pub struct FastaReader {
     src: Box<dyn Read + Send>,
     buf: Vec<u8>,
+    hdr: Vec<u8>,
     pos: usize,
     end: usize,
     eof: bool,
@@ -92,6 +93,7 @@ impl FastaReader {
         Ok(FastaReader {
             src,
             buf: vec![0; 1 << 22],
+            hdr: Vec::with_capacity(256),
             pos: 0,
             end: 0,
             eof: false,
@@ -168,7 +170,7 @@ impl FastaReader {
                 }
             }
             self.started = true;
-            let mut hdr: Vec<u8> = Vec::with_capacity(128);
+            self.hdr.clear();
             loop {
                 match self.peek()? {
                     None => break,
@@ -182,18 +184,18 @@ impl FastaReader {
                         let e = self.end;
                         match self.buf[s..e].iter().position(|&c| c == b'\n') {
                             Some(p) => {
-                                hdr.extend_from_slice(&self.buf[s..s + p]);
+                                self.hdr.extend_from_slice(&self.buf[s..s + p]);
                                 self.pos = s + p;
                             }
                             None => {
-                                hdr.extend_from_slice(&self.buf[s..e]);
+                                self.hdr.extend_from_slice(&self.buf[s..e]);
                                 self.pos = e;
                             }
                         }
                     }
                 }
             }
-            let (name, desc) = parse_header(&hdr);
+            let (name, desc) = parse_header(&self.hdr);
             if name.is_empty() {
                 return Err(SeqError(format!(
                     "Parse failed (sequence file {}):\nLine {}: no FASTA name found",
@@ -271,116 +273,303 @@ pub fn read_all(path: &str, alph: Alphabet) -> Result<SeqBatch, SeqError> {
     Ok(b)
 }
 
-/// Fast multi-threaded FASTA reader for uncompressed regular files (<= 512 MB).
-/// Falls back cleanly to streaming `FastaReader` for `.gz`, stdin `-`, or huge files.
+#[cfg(unix)]
+fn pread_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64, path: &str) -> Result<(), SeqError> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        match f.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(SeqError(format!(
+                    "Unexpected EOF reading sequence file {path} at offset {offset} (file truncated during read)"
+                )));
+            }
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SeqError(format!("{path}: read error at offset {offset}: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn find_next_record_start(f: &std::fs::File, file_len: u64, start: u64, path: &str) -> Result<u64, SeqError> {
+    let mut cursor = start;
+    let mut buf = [0u8; 65536];
+    while cursor < file_len {
+        let want = (file_len - cursor).min(buf.len() as u64) as usize;
+        pread_exact_at(f, &mut buf[..want], cursor, path)?;
+        let mut i = 0usize;
+        while i + 1 < want {
+            if buf[i] == b'\n' && buf[i + 1] == b'>' {
+                return Ok(cursor + i as u64 + 1);
+            }
+            i += 1;
+        }
+        if cursor + (want as u64) >= file_len {
+            return Ok(file_len);
+        }
+        // Keep last byte for cross-chunk "\n>" boundary detection.
+        cursor += (want - 1) as u64;
+    }
+    Ok(file_len)
+}
+
+#[cfg(unix)]
+struct ChunkPart {
+    names: Vec<String>,
+    descs: Vec<String>,
+    len: Vec<usize>,
+    /// Digitized residues concatenated with trailing SENTINEL after each record (no leading SENTINEL).
+    dsq_tail: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn parse_fasta_pread_slice(
+    f: &std::fs::File,
+    start: u64,
+    end: u64,
+    alph: Alphabet,
+    path: &str,
+) -> Result<ChunkPart, SeqError> {
+    let inmap = alph.seq_inmap();
+    let span = (end - start) as usize;
+    let mut names = Vec::new();
+    let mut descs = Vec::new();
+    let mut len = Vec::new();
+    let mut dsq_tail = Vec::with_capacity(span);
+    let mut io_buf = vec![0u8; 256 * 1024];
+    let mut hdr = Vec::with_capacity(256);
+
+    let mut cursor = start;
+    let mut in_header = false;
+    let mut have_rec = false;
+    let mut cur_len = 0usize;
+    let mut at_line_start = true;
+
+    while cursor < end {
+        let want = (end - cursor).min(io_buf.len() as u64) as usize;
+        pread_exact_at(f, &mut io_buf[..want], cursor, path)?;
+        cursor += want as u64;
+        let mut i = 0usize;
+        while i < want {
+            if in_header {
+                match io_buf[i..want].iter().position(|&c| c == b'\n') {
+                    Some(p) => {
+                        hdr.extend_from_slice(&io_buf[i..i + p]);
+                        let (nm, ds) = parse_header(&hdr);
+                        if nm.is_empty() {
+                            return Err(SeqError(format!(
+                                "Parse failed (sequence file {path}): empty FASTA name"
+                            )));
+                        }
+                        names.push(nm);
+                        descs.push(ds);
+                        hdr.clear();
+                        in_header = false;
+                        have_rec = true;
+                        cur_len = 0;
+                        at_line_start = true;
+                        i += p + 1;
+                    }
+                    None => {
+                        hdr.extend_from_slice(&io_buf[i..want]);
+                        i = want;
+                    }
+                }
+                continue;
+            }
+            if !have_rec {
+                while i < want && io_buf[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= want {
+                    break;
+                }
+                if io_buf[i] != b'>' {
+                    return Err(SeqError(format!(
+                        "Parse failed (sequence file {path}): expected FASTA '>'"
+                    )));
+                }
+                i += 1;
+                in_header = true;
+                continue;
+            }
+            while i < want {
+                let c = io_buf[i];
+                if c == b'>' && at_line_start {
+                    len.push(cur_len);
+                    dsq_tail.push(SENTINEL);
+                    have_rec = false;
+                    in_header = true;
+                    i += 1;
+                    break;
+                }
+                let x = inmap[c as usize];
+                if x < 128 {
+                    dsq_tail.push(x);
+                    cur_len += 1;
+                    at_line_start = false;
+                } else if x == IGNORED {
+                    if c == b'\n' {
+                        at_line_start = true;
+                    }
+                } else {
+                    debug_assert!(x == ILLEGAL);
+                    return Err(SeqError(format!(
+                        "Parse failed (sequence file {path}): illegal character '{}' (0x{:02x}) for {} alphabet",
+                        c as char, c, alph.hmm_label()
+                    )));
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if in_header {
+        let (nm, ds) = parse_header(&hdr);
+        if nm.is_empty() {
+            return Err(SeqError(format!(
+                "Parse failed (sequence file {path}): empty FASTA name"
+            )));
+        }
+        names.push(nm);
+        descs.push(ds);
+        len.push(0);
+        dsq_tail.push(SENTINEL);
+    } else if have_rec {
+        len.push(cur_len);
+        dsq_tail.push(SENTINEL);
+    }
+
+    Ok(ChunkPart { names, descs, len, dsq_tail })
+}
+
+/// Fast multi-threaded `pread` FASTA reader for uncompressed regular files (<= 512 MB).
+/// Streams directly from disk in 256 KiB per-worker chunks (zero full-file buffer copy),
+/// fails closed on truncation, and falls back cleanly to streaming `FastaReader` for `.gz`,
+/// FIFOs, stdin `-`, or huge files.
 pub fn read_all_fast(path: &str, alph: Alphabet, nthreads: usize) -> Result<SeqBatch, SeqError> {
     if path == "-" || path.ends_with(".gz") {
         return read_all(path, alph);
     }
-    let meta = std::fs::metadata(path)
-        .map_err(|e| SeqError(format!("Failed to open sequence file {path}: {e}")))?;
-    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 || meta.len() < 1024 * 1024 || nthreads <= 1 {
+    #[cfg(not(unix))]
+    {
+        let _ = nthreads;
         return read_all(path, alph);
     }
-    let data = std::fs::read(path)
-        .map_err(|e| SeqError(format!("Failed to read sequence file {path}: {e}")))?;
-    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        return read_all(path, alph);
-    }
-    // Locate all '>' record starts (either byte 0 or immediately after '\n')
-    let mut rec_starts: Vec<usize> = Vec::new();
-    let mut p = 0usize;
-    while p < data.len() && data[p].is_ascii_whitespace() { p += 1; }
-    if p >= data.len() {
-        return Err(SeqError(format!("Sequence file {path} is empty?")));
-    }
-    if data[p] != b'>' {
-        return Err(SeqError(format!("Parse failed (sequence file {path}): expected FASTA '>'")));
-    }
-    rec_starts.push(p);
-    let mut i = p + 1;
-    while i < data.len() {
-        if data[i] == b'\n' && i + 1 < data.len() && data[i + 1] == b'>' {
-            rec_starts.push(i + 1);
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(path)
+            .map_err(|e| SeqError(format!("Failed to open sequence file {path}: {e}")))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| SeqError(format!("Failed to stat sequence file {path}: {e}")))?;
+        let file_len = meta.len();
+        if !meta.is_file() || file_len > 512 * 1024 * 1024 || file_len < 1024 * 1024 || nthreads <= 1 {
+            return read_all(path, alph);
         }
-        i += 1;
-    }
-
-    let nrec = rec_starts.len();
-    let inmap = alph.seq_inmap();
-    // Parse headers & digitize each sequence slice in parallel (splitting huge contigs across threads too!)
-    let mut names = Vec::with_capacity(nrec);
-    let mut descs = Vec::with_capacity(nrec);
-    let mut body_spans: Vec<(usize, usize)> = Vec::with_capacity(nrec);
-    for r in 0..nrec {
-        let s = rec_starts[r] + 1;
-        let e = if r + 1 < nrec { rec_starts[r + 1] } else { data.len() };
-        let nl = data[s..e].iter().position(|&c| c == b'\n').map(|o| s + o).unwrap_or(e);
-        let (nm, ds) = parse_header(&data[s..nl]);
-        if nm.is_empty() {
-            return Err(SeqError(format!("Parse failed (sequence file {path}): empty FASTA name")));
+        // Check gzip magic on the already-opened descriptor (no double-open on regular file).
+        let mut magic = [0u8; 2];
+        pread_exact_at(&f, &mut magic, 0, path)?;
+        if magic == [0x1f, 0x8b] {
+            return read_all(path, alph);
         }
-        names.push(nm);
-        descs.push(ds);
-        let body_s = (nl + 1).min(e);
-        body_spans.push((body_s, e));
-    }
 
-    // Parallel digitize of each body span into per-record Vec<u8>
-    let workers = nthreads.min(16).max(1);
-    let mut chunks: Vec<Result<Vec<u8>, SeqError>> = Vec::with_capacity(nrec);
-    if nrec >= workers {
-        let next_r = std::sync::atomic::AtomicUsize::new(0);
-        let mut slots: Vec<Option<Result<Vec<u8>, SeqError>>> = (0..nrec).map(|_| None).collect();
-        let mu = std::sync::Mutex::new(&mut slots);
-        let data_r = &data;
-        let spans_r = &body_spans;
-        std::thread::scope(|sc| {
-            for _ in 0..workers {
-                sc.spawn(|| {
-                    loop {
-                        let r = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if r >= nrec { break; }
-                        let (bs, be) = spans_r[r];
-                        let mut out = Vec::with_capacity(be - bs);
-                        let mut err = None;
-                        for &c in &data_r[bs..be] {
-                            let x = inmap[c as usize];
-                            if x < 128 {
-                                out.push(x);
-                            } else if x != IGNORED {
-                                err = Some(SeqError(format!(
-                                    "Parse failed (sequence file {path}): illegal character '{}' (0x{:02x}) for {} alphabet",
-                                    c as char, c, alph.hmm_label()
-                                )));
-                                break;
-                            }
-                        }
-                        mu.lock().unwrap()[r] = Some(match err { Some(e) => Err(e), None => Ok(out) });
-                    }
-                });
+        // Skip leading whitespace and verify first '>' record marker.
+        let mut first_pos = 0u64;
+        let mut head_buf = [0u8; 4096];
+        let mut found_gt = false;
+        while first_pos < file_len {
+            let want = (file_len - first_pos).min(head_buf.len() as u64) as usize;
+            pread_exact_at(&f, &mut head_buf[..want], first_pos, path)?;
+            let mut idx = 0usize;
+            while idx < want && head_buf[idx].is_ascii_whitespace() {
+                idx += 1;
             }
-        });
-        for s in slots { chunks.push(s.unwrap()); }
-    } else {
-        // Few huge contigs (e.g. 8 chromosomes of A. oryzae): parallelize within each contig!
-        for &(bs, be) in &body_spans {
-            let slice = &data[bs..be];
-            let csz = slice.len().div_ceil(workers).max(65536);
+            if idx < want {
+                if head_buf[idx] != b'>' {
+                    return Err(SeqError(format!(
+                        "Parse failed (sequence file {path}): expected FASTA '>'"
+                    )));
+                }
+                first_pos += idx as u64;
+                found_gt = true;
+                break;
+            }
+            first_pos += want as u64;
+        }
+        if !found_gt {
+            return Err(SeqError(format!("Sequence file {path} is empty?")));
+        }
+
+        let workers = nthreads.min(16).max(1);
+        let span = file_len - first_pos;
+        let mut bounds: Vec<u64> = Vec::with_capacity(workers + 1);
+        bounds.push(first_pos);
+        for w in 1..workers {
+            let target = first_pos + (span * w as u64) / (workers as u64);
+            let b = find_next_record_start(&f, file_len, target, path)?;
+            if b > *bounds.last().unwrap() && b < file_len {
+                bounds.push(b);
+            }
+        }
+        bounds.push(file_len);
+
+        // Single huge contig (e.g. single chromosome): parallelize digitization across pread chunks!
+        if bounds.len() == 2 {
+            // Locate end of the single header line
+            let mut h_cur = first_pos + 1;
+            let mut hdr = Vec::with_capacity(256);
+            let mut body_start = file_len;
+            'hdr: while h_cur < file_len {
+                let want = (file_len - h_cur).min(head_buf.len() as u64) as usize;
+                pread_exact_at(&f, &mut head_buf[..want], h_cur, path)?;
+                if let Some(nl) = head_buf[..want].iter().position(|&c| c == b'\n') {
+                    hdr.extend_from_slice(&head_buf[..nl]);
+                    body_start = h_cur + nl as u64 + 1;
+                    break 'hdr;
+                }
+                hdr.extend_from_slice(&head_buf[..want]);
+                h_cur += want as u64;
+            }
+            let (nm, ds) = parse_header(&hdr);
+            if nm.is_empty() {
+                return Err(SeqError(format!(
+                    "Parse failed (sequence file {path}): empty FASTA name"
+                )));
+            }
+            let body_len = file_len.saturating_sub(body_start);
+            let inmap = alph.seq_inmap();
+            let f_ref = &f;
             let parts: Vec<Result<Vec<u8>, SeqError>> = std::thread::scope(|sc| {
-                let mut hs = Vec::new();
-                for sub in slice.chunks(csz) {
+                let mut hs = Vec::with_capacity(workers);
+                for w in 0..workers {
+                    let s0 = body_start + (body_len * w as u64) / (workers as u64);
+                    let s1 = body_start + (body_len * (w + 1) as u64) / (workers as u64);
+                    if s0 >= s1 {
+                        continue;
+                    }
                     hs.push(sc.spawn(move || {
-                        let mut out = Vec::with_capacity(sub.len());
-                        for &c in sub {
-                            let x = inmap[c as usize];
-                            if x < 128 {
-                                out.push(x);
-                            } else if x != IGNORED {
-                                return Err(SeqError(format!(
-                                    "Parse failed (sequence file {path}): illegal character '{}' (0x{:02x}) for {} alphabet",
-                                    c as char, c, alph.hmm_label()
-                                )));
+                        let mut out = Vec::with_capacity((s1 - s0) as usize);
+                        let mut buf = vec![0u8; 256 * 1024];
+                        let mut cur = s0;
+                        while cur < s1 {
+                            let want = (s1 - cur).min(buf.len() as u64) as usize;
+                            pread_exact_at(f_ref, &mut buf[..want], cur, path)?;
+                            cur += want as u64;
+                            for &c in &buf[..want] {
+                                let x = inmap[c as usize];
+                                if x < 128 {
+                                    out.push(x);
+                                } else if x != IGNORED {
+                                    return Err(SeqError(format!(
+                                        "Parse failed (sequence file {path}): illegal character '{}' (0x{:02x}) for {} alphabet",
+                                        c as char, c, alph.hmm_label()
+                                    )));
+                                }
                             }
                         }
                         Ok(out)
@@ -388,31 +577,73 @@ pub fn read_all_fast(path: &str, alph: Alphabet, nthreads: usize) -> Result<SeqB
                 }
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let mut merged = Vec::with_capacity(slice.len());
-            for pr in parts {
-                merged.extend_from_slice(&pr?);
+            let mut ok_parts = Vec::with_capacity(parts.len());
+            let mut total_res = 0usize;
+            for p in parts {
+                let v = p?;
+                total_res += v.len();
+                ok_parts.push(v);
             }
-            chunks.push(Ok(merged));
+            let mut dsq = Vec::with_capacity(total_res + 2);
+            dsq.push(SENTINEL);
+            for v in ok_parts {
+                dsq.extend_from_slice(&v);
+            }
+            dsq.push(SENTINEL);
+            return Ok(SeqBatch {
+                alph,
+                names: vec![nm],
+                descs: vec![ds],
+                off: vec![0],
+                len: vec![total_res],
+                dsq,
+                first_index: 0,
+            });
         }
-    }
 
-    let mut total_res = 0usize;
-    let mut seqs_ok = Vec::with_capacity(nrec);
-    for r in chunks {
-        let v = r?;
-        total_res += v.len();
-        seqs_ok.push(v);
-    }
+        // Multi-record parallel pread across aligned spans
+        let f_ref = &f;
+        let parts_res: Vec<Result<ChunkPart, SeqError>> = std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(bounds.len() - 1);
+            for w in 0..(bounds.len() - 1) {
+                let s0 = bounds[w];
+                let s1 = bounds[w + 1];
+                hs.push(sc.spawn(move || parse_fasta_pread_slice(f_ref, s0, s1, alph, path)));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
 
-    let mut dsq = Vec::with_capacity(total_res + nrec + 2);
-    let mut off = Vec::with_capacity(nrec);
-    let mut len = Vec::with_capacity(nrec);
-    dsq.push(SENTINEL);
-    for v in seqs_ok {
-        off.push(dsq.len() - 1);
-        len.push(v.len());
-        dsq.extend_from_slice(&v);
+        let mut parts = Vec::with_capacity(parts_res.len());
+        let mut total_nrec = 0usize;
+        let mut total_dsq = 1usize; // leading SENTINEL
+        for pr in parts_res {
+            let p = pr?;
+            total_nrec += p.len.len();
+            total_dsq += p.dsq_tail.len();
+            parts.push(p);
+        }
+
+        let mut names = Vec::with_capacity(total_nrec);
+        let mut descs = Vec::with_capacity(total_nrec);
+        let mut off = Vec::with_capacity(total_nrec);
+        let mut len = Vec::with_capacity(total_nrec);
+        let mut dsq = Vec::with_capacity(total_dsq);
         dsq.push(SENTINEL);
+
+        for mut p in parts {
+            let base = dsq.len() - 1;
+            let mut rel = 0usize;
+            for &l in &p.len {
+                off.push(base + rel);
+                len.push(l);
+                rel += l + 1;
+            }
+            names.append(&mut p.names);
+            descs.append(&mut p.descs);
+            dsq.extend_from_slice(&p.dsq_tail);
+            // `p.dsq_tail` is dropped immediately here before moving to the next chunk.
+        }
+
+        Ok(SeqBatch { alph, names, descs, off, len, dsq, first_index: 0 })
     }
-    Ok(SeqBatch { alph, names, descs, off, len, dsq, first_index: 0 })
 }

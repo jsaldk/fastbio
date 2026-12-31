@@ -119,3 +119,175 @@ fn test_hmm_roundtrip_dna_and_amino() {
     assert_eq!(h2.m, 24);
     assert!(h2.has_stats);
 }
+
+#[test]
+fn test_read_all_fast_parallel_multi_and_single_contig_parity() {
+    use nhmmer_fast::seqio::{read_all, read_all_fast};
+    use std::io::Write;
+
+    let tmp = std::env::temp_dir().join(format!("nhmmer_fast_seqio_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1) Multi-record regular FASTA > 1.2 MiB (exercises parallel pread boundary splitting)
+    let multi_path = tmp.join("multi.fna");
+    {
+        let mut f = std::fs::File::create(&multi_path).unwrap();
+        let line = b"ACGTACGTACGTNNACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n";
+        for r in 0..400usize {
+            writeln!(f, ">seq_{r:04} desc_{r} len=3200").unwrap();
+            for _ in 0..40 {
+                f.write_all(line).unwrap();
+            }
+        }
+    }
+    let b_ref = read_all(multi_path.to_str().unwrap(), Alphabet::Dna).unwrap();
+    let b_fast = read_all_fast(multi_path.to_str().unwrap(), Alphabet::Dna, 4).unwrap();
+    assert_eq!(b_ref.names, b_fast.names);
+    assert_eq!(b_ref.descs, b_fast.descs);
+    assert_eq!(b_ref.off, b_fast.off);
+    assert_eq!(b_ref.len, b_fast.len);
+    assert_eq!(b_ref.dsq, b_fast.dsq);
+
+    // 2) Single-record chromosome FASTA > 1.2 MiB (regression guard: no EOF boundary hang!)
+    let single_path = tmp.join("single.fna");
+    {
+        let mut f = std::fs::File::create(&single_path).unwrap();
+        writeln!(f, ">chr1 whole chromosome").unwrap();
+        let line = b"GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGC\n";
+        for _ in 0..16_000 {
+            f.write_all(line).unwrap();
+        }
+    }
+    let s_ref = read_all(single_path.to_str().unwrap(), Alphabet::Dna).unwrap();
+    let s_fast = read_all_fast(single_path.to_str().unwrap(), Alphabet::Dna, 4).unwrap();
+    assert_eq!(s_ref.names, s_fast.names);
+    assert_eq!(s_ref.descs, s_fast.descs);
+    assert_eq!(s_ref.off, s_fast.off);
+    assert_eq!(s_ref.len, s_fast.len);
+    assert_eq!(s_ref.dsq, s_fast.dsq);
+
+    // 3) Illegal character rejected identically
+    let bad_path = tmp.join("bad.fna");
+    {
+        let mut f = std::fs::File::create(&bad_path).unwrap();
+        writeln!(f, ">bad1").unwrap();
+        let line = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC\n";
+        for _ in 0..14_000 {
+            f.write_all(line).unwrap();
+        }
+        writeln!(f, "ACGT$ACGT").unwrap();
+    }
+    assert!(read_all(bad_path.to_str().unwrap(), Alphabet::Dna).is_err());
+    assert!(read_all_fast(bad_path.to_str().unwrap(), Alphabet::Dna, 4).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_nhmmer_and_hmmalign_deterministic_1t_eq_4t() {
+    use nhmmer_fast::hmmalign::run_hmmalign;
+    use nhmmer_fast::nhmmer::run_nhmmer;
+    use std::io::Write;
+
+    hmmer_fp_init();
+    let tmp = std::env::temp_dir().join(format!("nhmmer_fast_det_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Build a small DNA HMM with calibration and write it to disk
+    let motif = b"AAACGTTGGCCAAATTTGGGCCCAAACGTTGGCCAAATTTGGGCCCAAACGTTGGCCAAATTTG";
+    let msa = Msa {
+        name: "det_motif".into(),
+        acc: None,
+        desc: None,
+        alen: motif.len(),
+        seqs: vec![
+            MsaSeq { name: "m1".into(), acc: None, desc: None, weight: 1.0, aseq: motif.to_vec(), pp: None },
+            MsaSeq { name: "m2".into(), acc: None, desc: None, weight: 1.0, aseq: motif.to_vec(), pp: None },
+            MsaSeq { name: "m3".into(), acc: None, desc: None, weight: 1.0, aseq: motif.to_vec(), pp: None },
+        ],
+        rf: None, cs: None, mm: None, pp_cons: None,
+    };
+    let hmm = build_hmm_from_msa(&msa, Alphabet::Dna, None, &BuildConfig::default(), detect(), 1).unwrap();
+    let hmm_path = tmp.join("m.hmm");
+    {
+        let mut f = std::fs::File::create(&hmm_path).unwrap();
+        write_hmm_ascii(&mut f, &hmm).unwrap();
+    }
+
+    // Create target FASTA containing forward + revcomp hits plus sequences with inserts & tails
+    let target_path = tmp.join("targets.fna");
+    let motif_rc: Vec<u8> = motif
+        .iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'T' => b'A',
+            b'C' => b'G',
+            b'G' => b'C',
+            other => other,
+        })
+        .collect();
+    {
+        let mut f = std::fs::File::create(&target_path).unwrap();
+        let pad = "CCCCCCCCCC".repeat(20);
+        for i in 0..8usize {
+            writeln!(f, ">fwd_{i} plus strand hit").unwrap();
+            writeln!(f, "{pad}{}{pad}", std::str::from_utf8(motif).unwrap()).unwrap();
+            writeln!(f, ">rev_{i} minus strand hit").unwrap();
+            writeln!(f, "{pad}{}{pad}", std::str::from_utf8(&motif_rc).unwrap()).unwrap();
+        }
+    }
+
+    let tbl1 = tmp.join("out1.tbl");
+    let tbl4 = tmp.join("out4.tbl");
+    let main1 = tmp.join("out1.txt");
+    let main4 = tmp.join("out4.txt");
+    run_nhmmer(&[
+        "--cpu".into(), "1".into(),
+        "--tblout".into(), tbl1.to_str().unwrap().into(),
+        "-o".into(), main1.to_str().unwrap().into(),
+        hmm_path.to_str().unwrap().into(),
+        target_path.to_str().unwrap().into(),
+    ]).unwrap();
+    run_nhmmer(&[
+        "--cpu".into(), "4".into(),
+        "--tblout".into(), tbl4.to_str().unwrap().into(),
+        "-o".into(), main4.to_str().unwrap().into(),
+        hmm_path.to_str().unwrap().into(),
+        target_path.to_str().unwrap().into(),
+    ]).unwrap();
+    let b1 = std::fs::read(&tbl1).unwrap();
+    let b4 = std::fs::read(&tbl4).unwrap();
+    assert_eq!(b1, b4, "nhmmer --tblout differed between --cpu 1 and --cpu 4");
+    assert!(std::str::from_utf8(&b1).unwrap().contains("fwd_0"));
+    assert!(std::str::from_utf8(&b1).unwrap().contains("rev_0"));
+
+    // Verify hmmalign sparse-insert arena 1t == 4t determinism on sequences with inserts + tails
+    let ali_seq_path = tmp.join("ali_seqs.fna");
+    {
+        let mut f = std::fs::File::create(&ali_seq_path).unwrap();
+        let m_str = std::str::from_utf8(motif).unwrap();
+        writeln!(f, ">s_exact\n{m_str}").unwrap();
+        writeln!(f, ">s_ins_tails\nTTTT{}GGGG{}AAAA", &m_str[..20], &m_str[20..]).unwrap();
+        writeln!(f, ">s_short\n{}", &m_str[10..50]).unwrap();
+    }
+    let sto1 = tmp.join("ali1.sto");
+    let sto4 = tmp.join("ali4.sto");
+    run_hmmalign(&[
+        "--cpu".into(), "1".into(),
+        "-o".into(), sto1.to_str().unwrap().into(),
+        hmm_path.to_str().unwrap().into(),
+        ali_seq_path.to_str().unwrap().into(),
+    ]).unwrap();
+    run_hmmalign(&[
+        "--cpu".into(), "4".into(),
+        "-o".into(), sto4.to_str().unwrap().into(),
+        hmm_path.to_str().unwrap().into(),
+        ali_seq_path.to_str().unwrap().into(),
+    ]).unwrap();
+    assert_eq!(std::fs::read(&sto1).unwrap(), std::fs::read(&sto4).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
