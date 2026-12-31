@@ -123,3 +123,61 @@ fn end_to_end_mst_progressive_and_refine() {
         assert_eq!(gs.symbols, seqs[gs.original_no].data);
     }
 }
+
+#[test]
+fn single_linkage_tied_ids_and_child_order() {
+    // An all-equal matrix chooses the greatest pair first, then joins
+    // successively smaller leaves. Keep repeats as in -keep_duplicates.
+    for n in [4usize, 64, 256] {
+        let seqs: Vec<_> = (0..n).map(|i| make_seq(&format!("s{i}"), b"ARND", i)).collect();
+        let refs: Vec<_> = seqs.iter().collect();
+        for method in [GuideTreeMethod::Sl, GuideTreeMethod::Slink] {
+            let (tree, _) = build_guide_tree(
+                &refs, method, GuideTreeHeuristic::None, DistanceMeasure::Indel075DivLcs,
+                &MedoidParams::default(), None,
+            );
+            let mut merged = (n - 1) as i32;
+            for (step, leaf) in (0..n as i32 - 1).rev().enumerate() {
+                let children = if method == GuideTreeMethod::Sl && leaf != 0 {
+                    (merged, leaf)
+                } else {
+                    (leaf, merged)
+                };
+                assert_eq!(tree[n + step], children);
+                merged = (n + step) as i32;
+            }
+        }
+    }
+}
+
+#[test]
+fn unordered_mst_edges_follow_prim_root() {
+    use famsa_fast::tree::{mst_edges_to_tree, MstEdge};
+    let edges = vec![
+        MstEdge { u: 1, v: 2, dist: 0.1 },
+        MstEdge { u: 3, v: 0, dist: 0.3 },
+        MstEdge { u: 2, v: 3, dist: 0.2 },
+    ];
+    let tree = mst_edges_to_tree(4, edges);
+    assert_eq!(&tree[4..], &[(2, 1), (3, 4), (0, 5)]);
+}
+
+// Point FAMSA_252_TEST_DIR at FAMSA v2.5.2's test/adeno_fiber directory.
+// Compare complete Newick bytes, not just the undirected MST weight.
+#[test]
+#[ignore = "requires an offline FAMSA 2.5.2 fixture"]
+fn upstream_ordered_trees() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    let root = PathBuf::from(env::var_os("FAMSA_252_TEST_DIR").expect("fixture path"));
+    for method in ["sl", "slink"] {
+        let expected = fs::read(root.join(format!("{method}.dnd"))).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_famsa-fast"))
+            .args(["--device", "cpu", "-t", "1", "-gt", method, "-gt_export"])
+            .arg(root.join("adeno_fiber"))
+            .arg("STDOUT")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout == expected, "guide tree mismatch for {method}");
+    }
+}

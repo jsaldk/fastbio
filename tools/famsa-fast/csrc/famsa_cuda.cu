@@ -324,10 +324,11 @@ __device__ __forceinline__ double min_possible_dist_lut_f64(
     }
 }
 
-__device__ __forceinline__ uint64_t pack_pair_key(uint32_t u, uint32_t v) {
+__host__ __device__ __forceinline__ uint64_t pack_pair_key(uint32_t u, uint32_t v) {
     uint32_t a = (u < v) ? u : v;
     uint32_t b = (u < v) ? v : u;
-    return ((uint64_t)a << 32) | (uint64_t)b;
+    // Larger canonical IDs win distance ties, matching the Rust tree builder.
+    return ~(((uint64_t)a << 32) | (uint64_t)b);
 }
 
 // ============================================================================
@@ -1494,7 +1495,7 @@ extern "C" int famsa_cuda_boruvka_mst(
             uint32_t c = h_comp[u];
             uint32_t a = (u < v) ? u : v;
             uint32_t b = (u < v) ? v : u;
-            uint64_t key = ((uint64_t)a << 32) | (uint64_t)b;
+            uint64_t key = pack_pair_key(a, b);
             if (d < comp_best[c].d || (d == comp_best[c].d && key < comp_best[c].key)) {
                 comp_best[c] = {d, a, b, key};
             }
