@@ -5,10 +5,13 @@ use std::process;
 use std::time::Instant;
 
 use gemme_fast::cuda::Gpu;
-use gemme_fast::engine::{column_stats_cpu, finish_gemme, trace_squared, CpuSimd};
+use gemme_fast::engine::{
+    column_stats_cpu, finish_gemme_wt, trace_squared, trace_squared_len, CpuSimd,
+};
 use gemme_fast::io::{
-    read_fasta_alignment, read_jet_trace, read_mutations, write_conservation_table,
-    write_matrix_20x_npos, write_named_vector,
+    open_fasta_query, read_fasta_alignment, read_jet_trace, read_mutations,
+    stream_fasta_column_stats_cpu, write_conservation_table, write_matrix_20x_npos,
+    write_named_vector,
 };
 use gemme_fast::tables::ReducedAlphabet;
 
@@ -226,156 +229,313 @@ fn run() -> Result<(), String> {
 
     let t_start = Instant::now();
     let ali_p = ali_path.ok_or("missing required --ali <file>")?;
-    // Create the CUDA context on a helper thread while the alignment is parsed.
-    // In auto mode the FASTA size (about one byte per cell) predicts whether the GPU will be used.
+    // Create the CUDA context on a helper thread while the alignment is parsed ONLY when GPU
+    // execution is actually requested or viable (`--device cuda`, or `--device auto` on a large
+    // input with a candidate CUDA library present). Otherwise use the zero-materialization
+    // fused streaming CPU path so peak RSS stays bounded O(threads * 256 KiB) and FASTA parsing
+    // runs in parallel across all cores.
     let fasta_bytes = std::fs::metadata(&ali_p).map(|m| m.len() as usize).unwrap_or(0);
     let big_input = predicted_cpu_seconds(fasta_bytes, num_threads) >= AUTO_GPU_MIN_CPU_SECONDS;
-    let gpu_init = if device == Device::Cpu || (device == Device::Auto && !big_input) {
-        None
-    } else {
-        Some(std::thread::spawn(move || {
-            let t = Instant::now();
-            Gpu::load(gpu_id).map(|g| (g, t.elapsed().as_secs_f64()))
-        }))
-    };
-    let ali = read_fasta_alignment(&ali_p)?;
-    let t_read = t_start.elapsed().as_secs_f64();
-    let prot = prot_override.unwrap_or_else(|| ali.prot.clone());
+    let try_gpu = device == Device::Cuda
+        || (device == Device::Auto && big_input && Gpu::has_candidate_lib());
 
-    let jet_p = jet_res_path.unwrap_or_else(|| out_dir.join(format!("{}_jet.res", prot)));
-    let trace = read_jet_trace(&jet_p)?;
+    let (prot, n_seqs, npos, wt, trace, alphabet, muts, stats, t_read, stats_s, used_stream) =
+        if !try_gpu {
+            let handle = open_fasta_query(&ali_p)?;
+            let prot = prot_override.unwrap_or_else(|| handle.prot.clone());
+            let wt = handle.wt.clone();
+            let npos = wt.len();
 
-    let alphabet = if alphabet_spec == "lz-bl.7" {
-        ReducedAlphabet::lz_bl_7()
-    } else {
-        let p = Path::new(&alphabet_spec);
-        if p.exists() {
-            ReducedAlphabet::from_file(p)?
-        } else if let Ok(gpath) = env::var("GEMME_PATH") {
-            let candidate = Path::new(&gpath)
-                .join("alphabets")
-                .join(format!("{}.txt", alphabet_spec));
-            ReducedAlphabet::from_file(&candidate)?
-        } else {
-            return Err(format!("alphabet '{}' not found", alphabet_spec));
-        }
-    };
+            let jet_p = jet_res_path.unwrap_or_else(|| out_dir.join(format!("{}_jet.res", prot)));
+            let trace = read_jet_trace(&jet_p)?;
+            let alphabet = load_alphabet(&alphabet_spec)?;
+            let muts = match &mut_file {
+                Some(mp) => Some(read_mutations(mp, npos)?),
+                None => None,
+            };
+            let t2 = trace_squared_len(npos, &trace)?;
 
-    let muts = match &mut_file {
-        Some(mp) => Some(read_mutations(mp, ali.npos)?),
-        None => None,
-    };
-
-    let t2 = trace_squared(&ali, &trace)?;
-    // auto: the context was only created when the cost model predicted a long CPU pass; once it
-    // exists, using it is the faster choice.
-    let want_gpu = device != Device::Cpu;
-    let gpu = match gpu_init {
-        Some(h) => match h.join().map_err(|_| "CUDA init thread panicked".to_string())? {
-            Ok(g) => Some(g),
-            Err(e) if device == Device::Cuda => return Err(format!("--device cuda: no usable CUDA backend: {}", e)),
-            Err(e) => {
-                if verbose {
-                    eprintln!("gemme-fast: CUDA unavailable, using CPU ({})", e);
-                }
-                None
-            }
-        },
-        None => None,
-    };
-    let t_stats = Instant::now();
-    let mut stats = None;
-    if let (true, Some((g, init_s))) = (want_gpu, gpu.as_ref()) {
-        match g.column_stats(&ali, &t2) {
-            Ok((st, kernel_ms)) => {
-                if verbose {
-                    eprintln!(
-                        "gemme-fast: device cuda ({}, {} SMs, {}) init {:.3}s kernels {:.3}ms, device buffers {:.1} MiB",
-                        g.name,
-                        g.sm_count,
-                        g.lib,
-                        init_s,
-                        kernel_ms,
-                        g.last_device_bytes() as f64 / 1048576.0
-                    );
-                }
-                stats = Some(st);
-            }
-            Err(e) if device == Device::Cuda => return Err(format!("CUDA column statistics failed: {}", e)),
-            Err(e) => {
-                if verbose {
-                    eprintln!("gemme-fast: CUDA failed ({}), falling back to CPU", e);
-                }
-            }
-        }
-    }
-    let stats = match stats {
-        Some(st) => st,
-        None => {
             let simd = CpuSimd::detect();
             if verbose {
-                eprintln!("gemme-fast: device cpu ({}, {} threads)", simd.name(), num_threads);
+                eprintln!(
+                    "gemme-fast: device cpu ({}, {} threads, streaming)",
+                    simd.name(),
+                    num_threads
+                );
             }
-            column_stats_cpu(&ali, &t2, num_threads, simd)
-        }
-    };
-    let stats_s = t_stats.elapsed().as_secs_f64();
-    drop(gpu);
-    let res = finish_gemme(&ali, &trace, &stats, muts.as_deref(), alpha, &alphabet, thresh)?;
+            let t_stats = Instant::now();
+            let (n_seqs, stats) = stream_fasta_column_stats_cpu(handle, &t2, num_threads, simd)?;
+            let stats_s = t_stats.elapsed().as_secs_f64();
+            (
+                prot,
+                n_seqs,
+                npos,
+                wt,
+                trace,
+                alphabet,
+                muts,
+                stats,
+                0.0,
+                stats_s,
+                true,
+            )
+        } else {
+            let gpu_init = std::thread::spawn(move || {
+                let t = Instant::now();
+                Gpu::load(gpu_id).map(|g| (g, t.elapsed().as_secs_f64()))
+            });
+            let ali = read_fasta_alignment(&ali_p)?;
+            let t_read = t_start.elapsed().as_secs_f64();
+            let prot = prot_override.unwrap_or_else(|| ali.prot.clone());
+
+            let jet_p = jet_res_path.unwrap_or_else(|| out_dir.join(format!("{}_jet.res", prot)));
+            let trace = read_jet_trace(&jet_p)?;
+            let alphabet = load_alphabet(&alphabet_spec)?;
+            let muts = match &mut_file {
+                Some(mp) => Some(read_mutations(mp, ali.npos)?),
+                None => None,
+            };
+
+            let t2 = trace_squared(&ali, &trace)?;
+            let gpu = match gpu_init
+                .join()
+                .map_err(|_| "CUDA init thread panicked".to_string())?
+            {
+                Ok(g) => Some(g),
+                Err(e) if device == Device::Cuda => {
+                    return Err(format!("--device cuda: no usable CUDA backend: {}", e));
+                }
+                Err(e) => {
+                    if verbose {
+                        eprintln!("gemme-fast: CUDA unavailable, using CPU ({})", e);
+                    }
+                    None
+                }
+            };
+            let t_stats = Instant::now();
+            let mut stats = None;
+            if let Some((g, init_s)) = gpu.as_ref() {
+                match g.column_stats(&ali, &t2) {
+                    Ok((st, kernel_ms)) => {
+                        if verbose {
+                            eprintln!(
+                                "gemme-fast: device cuda ({}, {} SMs, {}) init {:.3}s kernels {:.3}ms, device buffers {:.1} MiB",
+                                g.name,
+                                g.sm_count,
+                                g.lib,
+                                init_s,
+                                kernel_ms,
+                                g.last_device_bytes() as f64 / 1048576.0
+                            );
+                        }
+                        stats = Some(st);
+                    }
+                    Err(e) if device == Device::Cuda => {
+                        return Err(format!("CUDA column statistics failed: {}", e));
+                    }
+                    Err(e) => {
+                        if verbose {
+                            eprintln!("gemme-fast: CUDA failed ({}), falling back to CPU", e);
+                        }
+                    }
+                }
+            }
+            let stats = match stats {
+                Some(st) => st,
+                None => {
+                    let simd = CpuSimd::detect();
+                    if verbose {
+                        eprintln!(
+                            "gemme-fast: device cpu ({}, {} threads)",
+                            simd.name(),
+                            num_threads
+                        );
+                    }
+                    column_stats_cpu(&ali, &t2, num_threads, simd)
+                }
+            };
+            let stats_s = t_stats.elapsed().as_secs_f64();
+            drop(gpu);
+            (
+                prot,
+                ali.n_seqs,
+                ali.npos,
+                ali.wt,
+                trace,
+                alphabet,
+                muts,
+                stats,
+                t_read,
+                stats_s,
+                false,
+            )
+        };
+
+    let res = finish_gemme_wt(
+        n_seqs,
+        &wt,
+        &trace,
+        &stats,
+        muts.as_deref(),
+        alpha,
+        &alphabet,
+        thresh,
+    )?;
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create output dir {}: {}", out_dir.display(), e))?;
 
+    write_outputs(&out_dir, &prot, &res, muts.as_deref(), write_aux, num_threads)?;
+
+    if verbose {
+        if used_stream {
+            eprintln!(
+                "gemme-fast: {} seqs x {} cols; stream+stats {:.3}s, total {:.3}s",
+                n_seqs,
+                npos,
+                stats_s,
+                t_start.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!(
+                "gemme-fast: {} seqs x {} cols; read {:.3}s, column stats {:.3}s, total {:.3}s",
+                n_seqs,
+                npos,
+                t_read,
+                stats_s,
+                t_start.elapsed().as_secs_f64()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn load_alphabet(alphabet_spec: &str) -> Result<ReducedAlphabet, String> {
+    if alphabet_spec == "lz-bl.7" {
+        Ok(ReducedAlphabet::lz_bl_7())
+    } else {
+        let p = Path::new(alphabet_spec);
+        if p.exists() {
+            ReducedAlphabet::from_file(p)
+        } else if let Ok(gpath) = env::var("GEMME_PATH") {
+            let candidate = Path::new(&gpath)
+                .join("alphabets")
+                .join(format!("{}.txt", alphabet_spec));
+            ReducedAlphabet::from_file(&candidate)
+        } else {
+            Err(format!("alphabet '{}' not found", alphabet_spec))
+        }
+    }
+}
+
+fn write_outputs(
+    out_dir: &Path,
+    prot: &str,
+    res: &gemme_fast::engine::GemmeResult,
+    muts: Option<&[gemme_fast::io::MutationSpec]>,
+    write_aux: bool,
+    num_threads: usize,
+) -> Result<(), String> {
+    let mut matrix_jobs: Vec<(PathBuf, &[f64])> = Vec::with_capacity(8);
     if write_aux {
         if res.pssm_all.valid {
-            write_matrix_20x_npos(
-                &out_dir.join(format!("{}_pssm.txt", prot)),
+            matrix_jobs.push((
+                out_dir.join(format!("{}_pssm.txt", prot)),
                 &res.pssm_all.pssm,
-                res.npos,
-            )?;
+            ));
         }
         if res.pssm_60.valid {
-            write_matrix_20x_npos(
-                &out_dir.join(format!("{}_pssm60.txt", prot)),
+            matrix_jobs.push((
+                out_dir.join(format!("{}_pssm60.txt", prot)),
                 &res.pssm_60.pssm,
-                res.npos,
-            )?;
+            ));
         }
         if res.pssm_80.valid {
-            write_matrix_20x_npos(
-                &out_dir.join(format!("{}_pssm80.txt", prot)),
+            matrix_jobs.push((
+                out_dir.join(format!("{}_pssm80.txt", prot)),
                 &res.pssm_80.pssm,
+            ));
+        }
+        matrix_jobs.push((
+            out_dir.join(format!("{}_pred_evolInd.txt", prot)),
+            &res.pred_ind,
+        ));
+        matrix_jobs.push((
+            out_dir.join(format!("{}_pred_evolEpi.txt", prot)),
+            &res.evol_dist,
+        ));
+    }
+    if muts.is_none() {
+        matrix_jobs.push((
+            out_dir.join(format!("{}_normPred_evolInd.txt", prot)),
+            res.norm_pred_ind_mat.as_ref().unwrap(),
+        ));
+        matrix_jobs.push((
+            out_dir.join(format!("{}_normPred_evolEpi.txt", prot)),
+            res.norm_pred_epi_mat.as_ref().unwrap(),
+        ));
+        matrix_jobs.push((
+            out_dir.join(format!("{}_normPred_evolCombi.txt", prot)),
+            res.norm_pred_combi_mat.as_ref().unwrap(),
+        ));
+    }
+
+    if num_threads >= 2 && res.npos >= 256 && matrix_jobs.len() >= 2 {
+        let npos = res.npos;
+        let cons_path = out_dir.join(format!("{}_conservation.txt", prot));
+        let cons_rows: Vec<(&str, &[f64])> = if write_aux {
+            vec![
+                ("trace", &res.trace),
+                ("KL", &res.pssm_all.kl),
+                ("SE", &res.pssm_all.se),
+                ("gap", &res.gap_frac),
+                ("KL60", &res.pssm_60.kl),
+                ("SE60", &res.pssm_60.se),
+                ("KL80", &res.pssm_80.kl),
+                ("SE80", &res.pssm_80.se),
+            ]
+        } else {
+            Vec::new()
+        };
+        let results: Vec<Result<(), String>> = std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(matrix_jobs.len() + 1);
+            for (path, mat) in &matrix_jobs {
+                handles.push(sc.spawn(move || write_matrix_20x_npos(path, mat, npos)));
+            }
+            if write_aux {
+                let cons_p = &cons_path;
+                let rows_ref = &cons_rows;
+                handles.push(sc.spawn(move || write_conservation_table(cons_p, rows_ref, npos)));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in results {
+            r?;
+        }
+    } else {
+        for (path, mat) in &matrix_jobs {
+            write_matrix_20x_npos(path, mat, res.npos)?;
+        }
+        if write_aux {
+            let cons_rows: Vec<(&str, &[f64])> = vec![
+                ("trace", &res.trace),
+                ("KL", &res.pssm_all.kl),
+                ("SE", &res.pssm_all.se),
+                ("gap", &res.gap_frac),
+                ("KL60", &res.pssm_60.kl),
+                ("SE60", &res.pssm_60.se),
+                ("KL80", &res.pssm_80.kl),
+                ("SE80", &res.pssm_80.se),
+            ];
+            write_conservation_table(
+                &out_dir.join(format!("{}_conservation.txt", prot)),
+                &cons_rows,
                 res.npos,
             )?;
         }
-        let cons_rows: Vec<(&str, &[f64])> = vec![
-            ("trace", &res.trace),
-            ("KL", &res.pssm_all.kl),
-            ("SE", &res.pssm_all.se),
-            ("gap", &res.gap_frac),
-            ("KL60", &res.pssm_60.kl),
-            ("SE60", &res.pssm_60.se),
-            ("KL80", &res.pssm_80.kl),
-            ("SE80", &res.pssm_80.se),
-        ];
-        write_conservation_table(
-            &out_dir.join(format!("{}_conservation.txt", prot)),
-            &cons_rows,
-            res.npos,
-        )?;
-        write_matrix_20x_npos(
-            &out_dir.join(format!("{}_pred_evolInd.txt", prot)),
-            &res.pred_ind,
-            res.npos,
-        )?;
-        write_matrix_20x_npos(
-            &out_dir.join(format!("{}_pred_evolEpi.txt", prot)),
-            &res.evol_dist,
-            res.npos,
-        )?;
     }
 
-    if let Some(specs) = &muts {
+    if let Some(specs) = muts {
         write_named_vector(
             &out_dir.join(format!("{}_normPred_evolInd.txt", prot)),
             specs,
@@ -391,33 +551,7 @@ fn run() -> Result<(), String> {
             specs,
             res.norm_pred_combi_vec.as_ref().unwrap(),
         )?;
-    } else {
-        write_matrix_20x_npos(
-            &out_dir.join(format!("{}_normPred_evolInd.txt", prot)),
-            res.norm_pred_ind_mat.as_ref().unwrap(),
-            res.npos,
-        )?;
-        write_matrix_20x_npos(
-            &out_dir.join(format!("{}_normPred_evolEpi.txt", prot)),
-            res.norm_pred_epi_mat.as_ref().unwrap(),
-            res.npos,
-        )?;
-        write_matrix_20x_npos(
-            &out_dir.join(format!("{}_normPred_evolCombi.txt", prot)),
-            res.norm_pred_combi_mat.as_ref().unwrap(),
-            res.npos,
-        )?;
     }
 
-    if verbose {
-        eprintln!(
-            "gemme-fast: {} seqs x {} cols; read {:.3}s, column stats {:.3}s, total {:.3}s",
-            ali.n_seqs,
-            ali.npos,
-            t_read,
-            stats_s,
-            t_start.elapsed().as_secs_f64()
-        );
-    }
     Ok(())
 }

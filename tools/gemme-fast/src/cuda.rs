@@ -80,6 +80,24 @@ unsafe fn sym<T: Copy>(h: *mut c_void, name: &str) -> Result<T, String> {
 }
 
 impl Gpu {
+    /// Quick filesystem/env check used by `--device auto` to avoid materializing an in-memory
+    /// `Alignment` matrix when no CUDA backend library is installed or `CUDA_VISIBLE_DEVICES=""`.
+    pub fn has_candidate_lib() -> bool {
+        if let Ok(v) = std::env::var("CUDA_VISIBLE_DEVICES") {
+            if v.trim().is_empty() {
+                return false;
+            }
+        }
+        for lib in LIBS {
+            for dir in candidate_dirs() {
+                if dir.join(lib).exists() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Load the first backend that opens `device`; on failure, the reason for each candidate.
     pub fn load(device: i32) -> Result<Gpu, String> {
         let mut why = Vec::new();
