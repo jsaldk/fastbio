@@ -33,9 +33,15 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-
 BASE_MODEL = "biohub/ESMC-6B"
+
+
+def __getattr__(name: str):
+    if name == "np":
+        import numpy as np
+        globals()[name] = np
+        return np
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 BASE_REVISION = "45b0fa5d7fb06faefbd5e3b89bdcef35d564e79a"
 DEFAULT_BF16_SNAPSHOT = os.environ.get("MONOYIELD_BF16_SNAPSHOT", "")
 _PINNED_DEFAULT_BF16_SHA256SUMS = "7a7db6835c0b2b8b3597faeac69d662440ae314ce8f21ec4f066bd9cb4ea8510"
@@ -94,13 +100,16 @@ def read_fasta(path: Path) -> list[tuple[str, str]]:
     records: list[tuple[str, str]] = []
     key: str | None = None
     chunks: list[str] = []
-    for line in path.read_text().splitlines():
-        if line.startswith(">"):
-            if key is not None:
-                records.append((key, "".join(chunks)))
-            key, chunks = line[1:].split()[0], []
-        elif line.strip():
-            chunks.append(line.strip().upper())
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if key is not None:
+                    records.append((key, "".join(chunks)))
+                key, chunks = line[1:].split()[0], []
+            else:
+                s = line.strip()
+                if s:
+                    chunks.append(s.upper())
     if key is not None:
         records.append((key, "".join(chunks)))
     return records
@@ -1047,6 +1056,8 @@ def main() -> int:
                 )
                 batch_preds.append(preds_kb)
                 batch_indices.append(idxs)
+
+        import numpy as np
 
         all_preds = torch.cat(batch_preds, dim=1).float().cpu().numpy()  # (K, N_unique)
         flat_order = [uidx for idxs in batch_indices for uidx in idxs]
