@@ -83,6 +83,24 @@ with open("input.fa", encoding="utf-8") as source:
 - Reads use 65,536 characters by default and extend to the end of the last line. Memory depends on the block and the longest line, plus one record for full sequences. No full-file copy or file-size assumption is needed. A list or dictionary built by a caller still costs memory.
 - Use only for stable input files. Streaming can expose an earlier valid record before a later read or decode error. Collect the result first if the caller needs all-or-nothing publication.
 
+## Optional fast-PDB and in-process FastGZ batch API (`pdb_batch`)
+
+For family-scale structure batches, `nextlib` also exposes an opt-in batch API (`discover_family_pdbs`, `iter_pdb_batch_bytes`, `load_pdb_batch_bytes`, `load_family_chains`, `DecompressionBudget`) that keeps plain `.pdb` as the default and makes `.pdb.gz` and mixed batches strictly opt-in (`allow_gz=True`):
+
+```python
+from nextlib import DecompressionBudget, iter_pdb_batch_bytes, load_family_chains
+
+budget = DecompressionBudget(max_file_bytes=16 * 1024 * 1024, max_total_bytes=512 * 1024 * 1024)
+for stem, raw in iter_pdb_batch_bytes("family_dir", allow_gz=True, workers=8, budget=budget):
+    process(stem, raw)
+
+chains = load_family_chains("family_dir", allow_gz=True, workers=8, budget=budget, fallback_parser=my_fallback)
+```
+
+- Canonical stems (`foo.pdb`, `foo.pdb.gz` -> `foo`) are sorted deterministically; duplicate stems in the same directory raise `ValueError`.
+- Building `tools/fastgz` (`cargo build --release --manifest-path tools/fastgz/Cargo.toml`) produces an optional in-process `libfastgz.so` (pure-Rust `zlib-rs` with thread-local inflate reuse and a fused GIL-free single-chain CA parser). Point `NEXTLIB_FASTGZ_LIB` to it or leave it in `tools/fastgz/target/release/libfastgz.so`; without it, `pdb_batch` falls back to pure-Python stdlib `gzip` with identical RFC 1952 multi-member, CRC32/ISIZE, truncated-stream, and trailing-garbage checks.
+- Complex structures (multi-model, multi-chain, altloc, noncanonical residue, or non-metadata records) raise `FastPdbFallbackRequired` or invoke `fallback_parser(stem, raw_bytes)`. Atomic loaders (`load_pdb_batch_bytes`, `load_family_chains`) cancel pending work on late failures without returning partial results.
+
 ## Check correctness and speed
 
 ```bash
