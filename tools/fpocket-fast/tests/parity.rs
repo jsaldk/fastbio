@@ -240,6 +240,63 @@ fn db_batch_parallel_matches_single_thread_and_preserves_order() {
             assert_eq!(a, b, "-d {} differs for {}", f, id);
         }
     }
+
+    // Two distinct structures sharing an output stem (`model.pdb` and `model.cif` -> `model_out/`):
+    // test both list orders so the larger structure (`3PTB.cif`) finishing after the smaller one
+    // (`1UBQ.pdb`) cannot race or overwrite in the wrong order.
+    for (tag, first_ext, second_ext) in [("pdb_then_cif", "pdb", "cif"), ("cif_then_pdb", "cif", "pdb")] {
+        for sub in ["mt", "st"] {
+            let dir = d.join(format!("{}_{}", tag, sub));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(data("1UBQ.pdb"), dir.join("model.pdb")).unwrap();
+            std::fs::copy(data("3PTB.cif"), dir.join("model.cif")).unwrap();
+            let list = format!(
+                "{}\n{}\n",
+                dir.join(format!("model.{}", first_ext)).display(),
+                dir.join(format!("model.{}", second_ext)).display(),
+            );
+            std::fs::write(dir.join("list.txt"), list).unwrap();
+        }
+        let mt_dir = d.join(format!("{}_mt", tag));
+        let st_dir = d.join(format!("{}_st", tag));
+        let o_mt = Command::new(bin())
+            .current_dir(&mt_dir)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(["-F", "list.txt", "-d", "--device", "cpu", "--threads", "2"])
+            .output()
+            .unwrap();
+        assert!(o_mt.status.success());
+        let o_st = Command::new(bin())
+            .current_dir(&st_dir)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(["-F", "list.txt", "-d", "--device", "cpu", "--threads", "1"])
+            .output()
+            .unwrap();
+        assert!(o_st.status.success());
+        assert_eq!(o_mt.stdout, o_st.stdout, "colliding-stem stdout mismatch ({})", tag);
+        for f in ["pocket1_vert.pqr", "pocket1_env_atm.pdb", "pocket1_atm.pdb"] {
+            let a = std::fs::read(mt_dir.join(format!("model_out/{}", f))).unwrap();
+            let b = std::fs::read(st_dir.join(format!("model_out/{}", f))).unwrap();
+            assert_eq!(a, b, "colliding-stem {} differs from serial order ({})", f, tag);
+        }
+    }
+
+    // Redirecting -F list -d --threads 2 stdout to /dev/full must fail closed (non-zero exit).
+    #[cfg(unix)]
+    if Path::new("/dev/full").exists() {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let st = Command::new(bin())
+            .current_dir(&d)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(["-F", "list_a.txt", "-d", "--device", "cpu", "--threads", "2"])
+            .stdout(std::process::Stdio::from(full))
+            .output()
+            .unwrap();
+        assert!(
+            !st.status.success(),
+            "batch -d must return non-zero when stdout write/flush fails on /dev/full"
+        );
+    }
 }
 
 #[test]

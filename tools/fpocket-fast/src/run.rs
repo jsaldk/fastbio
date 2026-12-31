@@ -248,32 +248,70 @@ pub fn detect(
     })
 }
 
-/// fpocket `process_pdb` for `-d` (database stdout) mode, returning formatted bytes
-/// so batch `-F list -d` runs can parallelize across files while preserving exact input order.
-pub fn process_db_to_vec(path: &str, p: &Params, threads: usize, mc: &dyn McBackend) -> Vec<u8> {
+pub struct DbResult {
+    pub table: Vec<u8>,
+    pub deferred: Option<(Detection, Vec<Vec<u32>>)>,
+}
+
+/// fpocket `process_pdb` for `-d` (database stdout) mode.
+/// When `defer_files` is true (used when multiple batch entries share an output stem),
+/// pocket files are deferred in `deferred` so the caller can write them in exact serial
+/// input order while keeping pocket detection parallel.
+pub fn process_db(
+    path: &str,
+    p: &Params,
+    threads: usize,
+    mc: &dyn McBackend,
+    defer_files: bool,
+) -> DbResult {
     if path.is_empty() || path.len() >= 300 {
         eprintln!("! Invalid length for the pdb file name. (Max: 300, Min 1)");
-        return Vec::new();
+        return DbResult {
+            table: Vec::new(),
+            deferred: None,
+        };
     }
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(_) => {
             eprintln!("! File {} does not exist", path);
             eprintln!("! PDB reading failed!");
-            return Vec::new();
+            return DbResult {
+                table: Vec::new(),
+                deferred: None,
+            };
         }
     };
     let det = match detect(path, &data, p, threads, mc) {
         Some(d) => d,
         None => {
             eprintln!("! PDB reading failed!");
-            return Vec::new();
+            return DbResult {
+                table: Vec::new(),
+                deferred: None,
+            };
         }
     };
     let env: Vec<Vec<u32>> = surrounding_atoms_batch(&det.pdb, &det.pockets, &det.verts);
-    let mut buf = Vec::with_capacity(det.pockets.len() * 256 + 128);
-    crate::output::write_db_mt(path, &det.pdb, &det.pockets, &det.verts, &env, &mut buf, threads);
-    buf
+    let table = crate::output::format_db_table(&det.pockets).into_bytes();
+    if defer_files {
+        DbResult {
+            table,
+            deferred: Some((det, env)),
+        }
+    } else {
+        crate::output::write_db_files(path, &det.pdb, &det.pockets, &det.verts, &env, threads);
+        DbResult {
+            table,
+            deferred: None,
+        }
+    }
+}
+
+/// fpocket `process_pdb` for `-d` (database stdout) mode, returning formatted bytes
+/// so batch `-F list -d` runs can parallelize across files while preserving exact input order.
+pub fn process_db_to_vec(path: &str, p: &Params, threads: usize, mc: &dyn McBackend) -> Vec<u8> {
+    process_db(path, p, threads, mc, false).table
 }
 
 /// fpocket `process_pdb`.

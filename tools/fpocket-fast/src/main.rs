@@ -1,7 +1,22 @@
 use fpocket_fast::gpu::{CudaMc, HybridMc};
 use fpocket_fast::params::{parse_args, Device, USAGE};
 use fpocket_fast::run::{self, CpuMc, McBackend};
+use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn out_dir_key(input: &str) -> PathBuf {
+    let (outdir, _) = fpocket_fast::output::out_dir(input);
+    let p = Path::new(&outdir);
+    let parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par,
+        _ => Path::new("."),
+    };
+    match (parent.canonicalize(), p.file_name()) {
+        (Ok(canon), Some(name)) => canon.join(name),
+        _ => PathBuf::from(outdir),
+    }
+}
 
 fn backend(dev: Device) -> Box<dyn McBackend> {
     match dev {
@@ -101,7 +116,8 @@ fn main() {
         });
     } else if batch && files.len() > 1 && p.db_run && threads > 1 {
         // Bounded-memory parallel batch execution in -d mode with largest-first chunk
-        // scheduling and exact deterministic input-order stdout.
+        // scheduling, exact deterministic input-order stdout, and serial output-file
+        // writes for any inputs sharing an output stem.
         let mc_ref: &dyn McBackend = mc.as_ref();
         let chunk_size = (threads * 8).max(128);
         let stdout = std::io::stdout();
@@ -111,6 +127,13 @@ fn main() {
             let end = (start + chunk_size).min(files.len());
             let slice = &files[start..end];
             let clen = slice.len();
+            let keys: Vec<PathBuf> = slice.iter().map(|f| out_dir_key(f)).collect();
+            let mut key_counts: HashMap<&PathBuf, usize> = HashMap::with_capacity(clen);
+            for k in &keys {
+                *key_counts.entry(k).or_insert(0) += 1;
+            }
+            let defer: Vec<bool> = keys.iter().map(|k| key_counts[k] > 1).collect();
+
             let mut order: Vec<usize> = (0..clen).collect();
             let sizes: Vec<u64> = slice
                 .iter()
@@ -120,20 +143,57 @@ fn main() {
             let outer = threads.min(clen);
             let inner = (threads / outer).max(1);
             let computed = run::par_map(outer, &order, |_, &local_i| {
-                (local_i, run::process_db_to_vec(&slice[local_i], &p, inner, mc_ref))
+                (
+                    local_i,
+                    run::process_db(&slice[local_i], &p, inner, mc_ref, defer[local_i]),
+                )
             });
-            let mut ordered: Vec<Vec<u8>> = vec![Vec::new(); clen];
-            for (local_i, buf) in computed {
-                ordered[local_i] = buf;
+            let mut ordered: Vec<Option<run::DbResult>> = (0..clen).map(|_| None).collect();
+            for (local_i, res) in computed {
+                ordered[local_i] = Some(res);
             }
-            for b in ordered {
-                if !b.is_empty() {
-                    let _ = out.write_all(&b);
+            for (local_i, item) in ordered.into_iter().enumerate() {
+                if let Some(res) = item {
+                    if !res.table.is_empty() {
+                        if let Err(e) = out.write_all(&res.table) {
+                            eprintln!("! Failed to write descriptor output: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    if let Some((det, env)) = res.deferred {
+                        fpocket_fast::output::write_db_files(
+                            &slice[local_i],
+                            &det.pdb,
+                            &det.pockets,
+                            &det.verts,
+                            &env,
+                            threads,
+                        );
+                    }
                 }
             }
             start = end;
         }
-        let _ = out.flush();
+        if let Err(e) = out.flush() {
+            eprintln!("! Failed to flush descriptor output: {}", e);
+            std::process::exit(1);
+        }
+    } else if p.db_run {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        for f in &files {
+            let res = run::process_db(f, &p, threads, mc.as_ref(), false);
+            if !res.table.is_empty() {
+                if let Err(e) = out.write_all(&res.table) {
+                    eprintln!("! Failed to write descriptor output: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Err(e) = out.flush() {
+            eprintln!("! Failed to flush descriptor output: {}", e);
+            std::process::exit(1);
+        }
     } else {
         for f in &files {
             run::process(f, &p, threads, mc.as_ref());
