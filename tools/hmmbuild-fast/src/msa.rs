@@ -2,7 +2,7 @@
 /// aligned FASTA, and Clustal formats.
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Chain, Cursor, Read};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -65,9 +65,19 @@ pub fn read_aligned_fasta_flat(path: &Path) -> Result<FlatMsa, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
     let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    read_aligned_fasta_flat_reader(file, default_name, file_len, path)
+}
 
-    let mut data: Vec<u8> = Vec::with_capacity(file_len);
+/// Streaming aligned FASTA reader over an already-opened stream (supports regular files and FIFOs).
+pub fn read_aligned_fasta_flat_reader<R: Read>(
+    stream: R,
+    default_name: String,
+    size_hint: usize,
+    display_path: &Path,
+) -> Result<FlatMsa, String> {
+    let mut reader = BufReader::with_capacity(256 * 1024, stream);
+
+    let mut data: Vec<u8> = Vec::with_capacity(size_hint);
     let mut nseq = 0usize;
     let mut alen = 0usize;
     let mut cur_len = 0usize;
@@ -78,7 +88,7 @@ pub fn read_aligned_fasta_flat(path: &Path) -> Result<FlatMsa, String> {
     loop {
         let buf = reader
             .fill_buf()
-            .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+            .map_err(|e| format!("failed to read MSA '{}': {e}", display_path.display()))?;
         if buf.is_empty() {
             break;
         }
@@ -189,36 +199,62 @@ pub fn read_aligned_fasta_flat(path: &Path) -> Result<FlatMsa, String> {
     })
 }
 
-/// Detect MSA format from the first non-empty line of a file without reading the entire file.
-pub fn detect_file_format(path: &Path) -> Result<String, String> {
+/// Open an MSA input once, detect its format from the buffered prefix when `informat` is `None`,
+/// and return a replayable stream (`Chain<Cursor<Vec<u8>>, File>`) plus a file-length hint so
+/// single-writer FIFOs and pipes are never opened twice.
+pub fn open_and_detect_format(
+    path: &Path,
+    informat: Option<&str>,
+) -> Result<(String, Chain<Cursor<Vec<u8>>, File>, usize), String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if let Some(f) = informat {
+        return Ok((
+            f.to_ascii_lowercase(),
+            Cursor::new(Vec::new()).chain(file),
+            file_len,
+        ));
+    }
+
     let mut reader = BufReader::with_capacity(8192, file);
-    let mut line = String::new();
+    let mut prefix = Vec::new();
+    let mut line = Vec::new();
+    let mut fmt = "fasta".to_string();
     loop {
         line.clear();
         let n = reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut line)
             .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
         if n == 0 {
             break;
         }
-        let t = line.trim();
+        prefix.extend_from_slice(&line);
+        let t = trim_ascii_bytes(&line);
         if t.is_empty() {
             continue;
         }
-        if t.starts_with("# STOCKHOLM") {
-            return Ok("stockholm".to_string());
-        }
-        if t.starts_with('>') {
-            return Ok("fasta".to_string());
-        }
-        if t.starts_with("CLUSTAL") || t.starts_with("MUSCLE") || t.starts_with("PROBCONS") {
-            return Ok("clustal".to_string());
+        if t.starts_with(b"# STOCKHOLM") {
+            fmt = "stockholm".to_string();
+        } else if t.starts_with(b">") {
+            fmt = "fasta".to_string();
+        } else if t.starts_with(b"CLUSTAL")
+            || t.starts_with(b"MUSCLE")
+            || t.starts_with(b"PROBCONS")
+        {
+            fmt = "clustal".to_string();
         }
         break;
     }
-    Ok("fasta".to_string())
+    prefix.extend_from_slice(reader.buffer());
+    let file = reader.into_inner();
+    Ok((fmt, Cursor::new(prefix).chain(file), file_len))
+}
+
+/// Detect MSA format from the first non-empty line of a file without reading the entire file.
+pub fn detect_file_format(path: &Path) -> Result<String, String> {
+    let (fmt, _, _) = open_and_detect_format(path, None)?;
+    Ok(fmt)
 }
 
 /// Split raw Stockholm file bytes into per-MSA record slices delimited by `//` lines.
@@ -442,21 +478,42 @@ pub fn read_msas(path: &Path, informat: Option<&str>) -> Result<Vec<Msa>, String
         .and_then(|s| s.to_str())
         .unwrap_or("unnamed")
         .to_string();
+    parse_msas_str(&data, &default_name, informat, path)
+}
 
+pub fn read_msas_from_reader<R: Read>(
+    mut stream: R,
+    default_name: &str,
+    informat: Option<&str>,
+    display_path: &Path,
+) -> Result<Vec<Msa>, String> {
+    let mut data = String::new();
+    stream
+        .read_to_string(&mut data)
+        .map_err(|e| format!("failed to read MSA '{}': {e}", display_path.display()))?;
+    parse_msas_str(&data, default_name, informat, display_path)
+}
+
+fn parse_msas_str(
+    data: &str,
+    default_name: &str,
+    informat: Option<&str>,
+    display_path: &Path,
+) -> Result<Vec<Msa>, String> {
     let fmt = match informat {
         Some(f) => f.to_ascii_lowercase(),
-        None => detect_format(&data),
+        None => detect_format(data),
     };
 
     let msas = match fmt.as_str() {
-        "stockholm" | "pfam" | "sto" => parse_stockholm(&data, &default_name)?,
-        "fasta" | "afa" | "a2m" => vec![parse_aligned_fasta(&data, &default_name)?],
-        "clustal" | "clustallike" | "aln" => vec![parse_clustal(&data, &default_name)?],
+        "stockholm" | "pfam" | "sto" => parse_stockholm(data, default_name)?,
+        "fasta" | "afa" | "a2m" => vec![parse_aligned_fasta(data, default_name)?],
+        "clustal" | "clustallike" | "aln" => vec![parse_clustal(data, default_name)?],
         other => return Err(format!("unsupported MSA format '{other}'")),
     };
 
     if msas.is_empty() {
-        return Err(format!("no alignments found in '{}'", path.display()));
+        return Err(format!("no alignments found in '{}'", display_path.display()));
     }
     Ok(msas)
 }

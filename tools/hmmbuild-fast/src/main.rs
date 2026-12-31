@@ -5,8 +5,8 @@ use hmmbuild_fast::fasta::read_fasta;
 use hmmbuild_fast::ffi::{self, Device};
 use hmmbuild_fast::hmm::HmmProfile;
 use hmmbuild_fast::msa::{
-    detect_file_format, parse_stockholm_block_flat, read_aligned_fasta_flat, read_msas,
-    split_stockholm_blocks, FlatMsa,
+    open_and_detect_format, parse_stockholm_block_flat, read_aligned_fasta_flat_reader,
+    read_msas_from_reader, split_stockholm_blocks, FlatMsa,
 };
 use hmmbuild_fast::pool;
 use hmmbuild_fast::profile_build::{
@@ -14,7 +14,7 @@ use hmmbuild_fast::profile_build::{
 };
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process;
 
@@ -183,15 +183,12 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("unnamed")
         .to_string();
-    let fmt = match informat.as_deref() {
-        Some(f) => f.to_ascii_lowercase(),
-        None => detect_file_format(msa_path)?,
-    };
+    let (fmt, mut stream, file_len) = open_and_detect_format(msa_path, informat.as_deref())?;
 
     type BuiltRow = (String, String, usize, usize, usize, f64);
     let built: Vec<Result<BuiltRow, String>> = match fmt.as_str() {
         "fasta" | "afa" | "a2m" => {
-            let flat = read_aligned_fasta_flat(msa_path)?;
+            let flat = read_aligned_fasta_flat_reader(stream, default_name, file_len, msa_path)?;
             let alen = flat.alen();
             vec![build_profile_flat(&flat, &opts).map(|prof| {
                 (
@@ -205,7 +202,9 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
             })]
         }
         "stockholm" | "pfam" | "sto" => {
-            let raw = fs::read(msa_path)
+            let mut raw = Vec::with_capacity(file_len);
+            stream
+                .read_to_end(&mut raw)
                 .map_err(|e| format!("failed to read MSA '{}': {e}", msa_path.display()))?;
             let blocks = split_stockholm_blocks(&raw);
             if blocks.is_empty() {
@@ -278,7 +277,7 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
             rows
         }
         _ => {
-            let msas = read_msas(msa_path, Some(&fmt))?;
+            let msas = read_msas_from_reader(stream, &default_name, Some(&fmt), msa_path)?;
             msas.iter()
                 .enumerate()
                 .map(|(idx, msa)| {

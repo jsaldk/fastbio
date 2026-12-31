@@ -20,7 +20,10 @@ mod tests {
         parse_aligned_fasta, parse_stockholm, parse_stockholm_block_flat, read_aligned_fasta_flat,
         split_stockholm_blocks, FlatMsa,
     };
-    use super::profile_build::{build_profile, build_profile_flat, BuildOpts, WeightMode};
+    use super::profile_build::{
+        build_profile, build_profile_flat, build_profile_legacy_ref, BuildOpts, PriorMode,
+        WeightMode,
+    };
 
     fn naive_crc32(bytes: &[u8]) -> u32 {
         let mut crc: u32 = 0xFFFF_FFFF;
@@ -101,7 +104,9 @@ a3  GCTAGCTA--GCTA
                 opts1.weight_mode = wmode;
                 opts1.cpu = 1;
                 opts1.simd = ffi::SIMD_SCALAR;
-                let h_leg = build_profile(leg, &opts1).unwrap().to_hmmer3_string();
+                let h_leg = build_profile_legacy_ref(leg, &opts1)
+                    .unwrap()
+                    .to_hmmer3_string();
                 let h_flat1 = build_profile_flat(&flat, &opts1).unwrap().to_hmmer3_string();
                 assert_eq!(h_leg, h_flat1);
 
@@ -147,7 +152,9 @@ a3  GCTAGCTA--GCTA
 
         let mut o1 = BuildOpts::default();
         o1.cpu = 1;
+        let s_leg = build_profile_legacy_ref(&leg, &o1).unwrap().to_hmmer3_string();
         let s1 = build_profile_flat(&flat, &o1).unwrap().to_hmmer3_string();
+        assert_eq!(s_leg, s1, "flat 1t != legacy on 5000-seq build");
         let mut o8 = BuildOpts::default();
         o8.cpu = 8;
         let s8 = build_profile_flat(&flat, &o8).unwrap().to_hmmer3_string();
@@ -249,5 +256,83 @@ ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY
         assert!(Alphabet::is_gap(b'.'));
         assert!(Alphabet::is_gap(b'_'));
         assert!(!Alphabet::is_gap(b'A'));
+    }
+
+    #[test]
+    fn test_symfrac_exact_half_threshold_preserves_consensus() {
+        let mut fa = String::new();
+        for i in 0..49 {
+            fa.push_str(&format!(">a{i}\nAC\n"));
+        }
+        for i in 0..49 {
+            fa.push_str(&format!(">b{i}\nA-\n"));
+        }
+        let leg = parse_aligned_fasta(&fa, "half").unwrap();
+        let flat = FlatMsa::from_msa(&leg);
+        let opts = BuildOpts::default();
+        let p_leg = build_profile_legacy_ref(&leg, &opts).unwrap();
+        let p_flat = build_profile_flat(&flat, &opts).unwrap();
+        assert_eq!(p_leg.length, 2);
+        assert_eq!(p_flat.length, 2);
+        assert_eq!(p_leg.to_hmmer3_string(), p_flat.to_hmmer3_string());
+    }
+
+    #[test]
+    fn test_alphabet_guess_samples_letters_past_64kib_gaps() {
+        let mut fa = String::new();
+        let gaps: String = std::iter::repeat('-').take(255).collect();
+        for i in 0..256 {
+            fa.push_str(&format!(">dna{i}\nA{gaps}\n"));
+        }
+        let e_row: String = std::iter::repeat('E').take(256).collect();
+        for i in 0..256 {
+            fa.push_str(&format!(">aa{i}\n{e_row}\n"));
+        }
+        let leg = parse_aligned_fasta(&fa, "gap_heavy").unwrap();
+        let flat = FlatMsa::from_msa(&leg);
+        let opts = BuildOpts::default();
+        let p_leg = build_profile_legacy_ref(&leg, &opts).unwrap();
+        let p_flat = build_profile_flat(&flat, &opts).unwrap();
+        assert_eq!(p_leg.alphabet, Alphabet::Amino);
+        assert_eq!(p_flat.alphabet, Alphabet::Amino);
+        assert_eq!(p_leg.to_hmmer3_string(), p_flat.to_hmmer3_string());
+    }
+
+    #[test]
+    fn test_sequential_weight_order_tiebreak_matches_legacy() {
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID tiebreak\n");
+        for i in 0..5000 {
+            sto.push_str(&format!("#=GS s{i} WT 0.1\n"));
+        }
+        for i in 0..2500 {
+            sto.push_str(&format!("s{i}  AAAAAAAAAAAAAAAAAAAA\n"));
+        }
+        for i in 2500..5000 {
+            sto.push_str(&format!("s{i}  CCCCCCCCCCCCCCCCCCCC\n"));
+        }
+        sto.push_str("//\n");
+
+        let leg = parse_stockholm(&sto, "tiebreak").unwrap().pop().unwrap();
+        let flat = parse_stockholm_block_flat(sto.as_bytes(), "tiebreak")
+            .unwrap()
+            .unwrap();
+
+        let mut opts1 = BuildOpts::default();
+        opts1.alphabet = Some(Alphabet::Dna);
+        opts1.weight_mode = WeightMode::Given;
+        opts1.prior_mode = PriorMode::None;
+        opts1.cpu = 1;
+
+        let p_leg = build_profile_legacy_ref(&leg, &opts1).unwrap();
+        let p_flat1 = build_profile_flat(&flat, &opts1).unwrap();
+        let mut opts8 = opts1.clone();
+        opts8.cpu = 8;
+        let p_flat8 = build_profile_flat(&flat, &opts8).unwrap();
+
+        assert_eq!(p_leg.cons[1], b'A');
+        assert_eq!(p_flat1.cons[1], b'A');
+        assert_eq!(p_flat8.cons[1], b'A');
+        assert_eq!(p_leg.to_hmmer3_string(), p_flat1.to_hmmer3_string());
+        assert_eq!(p_flat1.to_hmmer3_string(), p_flat8.to_hmmer3_string());
     }
 }
