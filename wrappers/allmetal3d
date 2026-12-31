@@ -1,36 +1,161 @@
-#!/usr/bin/env python3
-"""Portable drop-in AllMetal3D 0.7.3 CLI wrapper backed by allmetal3d-fast."""
-import argparse, os, shutil, sys
+#!/bin/sh
+# Portable drop-in AllMetal3D 0.7.3 CLI wrapper backed by allmetal3d-fast.
+set -eu
 
-BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "allmetal3d-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("allmetal3d-fast") or "allmetal3d-fast")
+if [ -n "${FASTBIO_BIN_DIR:-}" ]; then
+    BIN="${FASTBIO_BIN_DIR}/allmetal3d-fast"
+else
+    BIN="$(command -v allmetal3d-fast 2>/dev/null || printf '%s' allmetal3d-fast)"
+fi
 
-def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "predict":
-        os.execvp(BIN, [BIN] + sys.argv[1:])
-    p = argparse.ArgumentParser(prog="allmetal3d", description="Drop-in AllMetal3D 0.7.3 CLI backed by allmetal3d-fast")
-    p.add_argument("-i", "--input", required=True)
-    p.add_argument("-a", "--models", choices=["all", "water3d", "allmetal3d"], default="allmetal3d")
-    p.add_argument("-m", "--mode", choices=["fast", "all", "site"], default="fast")
-    p.add_argument("-c", "--central_residue", default=None)
-    p.add_argument("-r", "--radius", type=float, default=None)
-    p.add_argument("-t", "--threshold", type=float, default=None)
-    p.add_argument("-p", "--pthreshold", type=float, default=None)
-    p.add_argument("-b", "--batch_size", type=int, default=None)
-    p.add_argument("-o", "--output_dir", default=".")
-    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
-    p.add_argument("--threads", type=int, default=None)
-    p.add_argument("--no-cube", action="store_true")
-    p.add_argument("--weights-dir", default=None)
-    args, extra = p.parse_known_args()
-    cmd = [BIN, "predict", args.input, "-o", args.output_dir, "--device", args.device, "--mode", args.mode]
-    if args.models in ("all", "water3d"):
-        cmd.append("--water")
-    for flag, val in [("--central-residue", args.central_residue), ("--radius", args.radius), ("--threshold", args.threshold), ("--pthreshold", args.pthreshold), ("--batch-size", args.batch_size), ("--threads", args.threads), ("--weights-dir", args.weights_dir)]:
-        if val is not None:
-            cmd += [flag, str(val)]
-    if args.no_cube:
-        cmd.append("--no-cube")
-    os.execvp(BIN, cmd + extra)
+if [ "$#" -gt 0 ] && [ "$1" = "predict" ]; then
+    exec "$BIN" "$@"
+fi
 
-if __name__ == "__main__":
-    main()
+usage() {
+    cat <<'EOF'
+usage: allmetal3d [-h] -i INPUT [-a {all,water3d,allmetal3d}]
+                  [-m {fast,all,site}] [-c CENTRAL_RESIDUE] [-r RADIUS]
+                  [-t THRESHOLD] [-p PTHRESHOLD] [-b BATCH_SIZE]
+                  [-o OUTPUT_DIR] [--device {auto,cpu,cuda}]
+                  [--threads THREADS] [--no-cube] [--weights-dir WEIGHTS_DIR]
+
+Drop-in AllMetal3D 0.7.3 CLI backed by allmetal3d-fast
+EOF
+}
+
+INPUT=""
+MODELS="allmetal3d"
+MODE="fast"
+CENTRAL_RESIDUE=""
+HAS_CENTRAL=0
+RADIUS=""
+HAS_RADIUS=0
+THRESHOLD=""
+HAS_THRESHOLD=0
+PTHRESHOLD=""
+HAS_PTHRESHOLD=0
+BATCH_SIZE=""
+HAS_BATCH=0
+OUTPUT_DIR="."
+DEVICE="auto"
+THREADS=""
+HAS_THREADS=0
+NO_CUBE=0
+WEIGHTS_DIR=""
+HAS_WEIGHTS=0
+
+set -- "$@"
+EXTRA_COUNT=0
+EXTRA_PREFIX="__FB_EXTRA_"
+
+need_val() {
+    if [ "$1" -lt 2 ]; then
+        printf 'allmetal3d: error: argument %s: expected one argument\n' "$2" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -i|--input)
+            need_val "$#" "$arg"; INPUT="$2"; shift 2 ;;
+        --input=*)
+            INPUT="${arg#*=}"; shift ;;
+        -a|--models)
+            need_val "$#" "$arg"; MODELS="$2"; shift 2 ;;
+        --models=*)
+            MODELS="${arg#*=}"; shift ;;
+        -m|--mode)
+            need_val "$#" "$arg"; MODE="$2"; shift 2 ;;
+        --mode=*)
+            MODE="${arg#*=}"; shift ;;
+        -c|--central_residue)
+            need_val "$#" "$arg"; CENTRAL_RESIDUE="$2"; HAS_CENTRAL=1; shift 2 ;;
+        --central_residue=*)
+            CENTRAL_RESIDUE="${arg#*=}"; HAS_CENTRAL=1; shift ;;
+        -r|--radius)
+            need_val "$#" "$arg"; RADIUS="$2"; HAS_RADIUS=1; shift 2 ;;
+        --radius=*)
+            RADIUS="${arg#*=}"; HAS_RADIUS=1; shift ;;
+        -t|--threshold)
+            need_val "$#" "$arg"; THRESHOLD="$2"; HAS_THRESHOLD=1; shift 2 ;;
+        --threshold=*)
+            THRESHOLD="${arg#*=}"; HAS_THRESHOLD=1; shift ;;
+        -p|--pthreshold)
+            need_val "$#" "$arg"; PTHRESHOLD="$2"; HAS_PTHRESHOLD=1; shift 2 ;;
+        --pthreshold=*)
+            PTHRESHOLD="${arg#*=}"; HAS_PTHRESHOLD=1; shift ;;
+        -b|--batch_size)
+            need_val "$#" "$arg"; BATCH_SIZE="$2"; HAS_BATCH=1; shift 2 ;;
+        --batch_size=*)
+            BATCH_SIZE="${arg#*=}"; HAS_BATCH=1; shift ;;
+        -o|--output_dir)
+            need_val "$#" "$arg"; OUTPUT_DIR="$2"; shift 2 ;;
+        --output_dir=*)
+            OUTPUT_DIR="${arg#*=}"; shift ;;
+        --device)
+            need_val "$#" "$arg"; DEVICE="$2"; shift 2 ;;
+        --device=*)
+            DEVICE="${arg#*=}"; shift ;;
+        --threads)
+            need_val "$#" "$arg"; THREADS="$2"; HAS_THREADS=1; shift 2 ;;
+        --threads=*)
+            THREADS="${arg#*=}"; HAS_THREADS=1; shift ;;
+        --no-cube)
+            NO_CUBE=1; shift ;;
+        --weights-dir)
+            need_val "$#" "$arg"; WEIGHTS_DIR="$2"; HAS_WEIGHTS=1; shift 2 ;;
+        --weights-dir=*)
+            WEIGHTS_DIR="${arg#*=}"; HAS_WEIGHTS=1; shift ;;
+        *)
+            EXTRA_COUNT=$((EXTRA_COUNT + 1))
+            eval "${EXTRA_PREFIX}${EXTRA_COUNT}=\$arg"
+            shift ;;
+    esac
+done
+
+if [ -z "$INPUT" ]; then
+    printf 'allmetal3d: error: the following arguments are required: -i/--input\n' >&2
+    exit 2
+fi
+
+case "$MODELS" in
+    all|water3d|allmetal3d) ;;
+    *) printf "allmetal3d: error: argument -a/--models: invalid choice: '%s'\n" "$MODELS" >&2; exit 2 ;;
+esac
+case "$MODE" in
+    fast|all|site) ;;
+    *) printf "allmetal3d: error: argument -m/--mode: invalid choice: '%s'\n" "$MODE" >&2; exit 2 ;;
+esac
+case "$DEVICE" in
+    auto|cpu|cuda) ;;
+    *) printf "allmetal3d: error: argument --device: invalid choice: '%s'\n" "$DEVICE" >&2; exit 2 ;;
+esac
+
+set -- predict "$INPUT" -o "$OUTPUT_DIR" --device "$DEVICE" --mode "$MODE"
+if [ "$MODELS" = "all" ] || [ "$MODELS" = "water3d" ]; then
+    set -- "$@" --water
+fi
+if [ "$HAS_CENTRAL" -eq 1 ]; then set -- "$@" --central-residue "$CENTRAL_RESIDUE"; fi
+if [ "$HAS_RADIUS" -eq 1 ]; then set -- "$@" --radius "$RADIUS"; fi
+if [ "$HAS_THRESHOLD" -eq 1 ]; then set -- "$@" --threshold "$THRESHOLD"; fi
+if [ "$HAS_PTHRESHOLD" -eq 1 ]; then set -- "$@" --pthreshold "$PTHRESHOLD"; fi
+if [ "$HAS_BATCH" -eq 1 ]; then set -- "$@" --batch-size "$BATCH_SIZE"; fi
+if [ "$HAS_THREADS" -eq 1 ]; then set -- "$@" --threads "$THREADS"; fi
+if [ "$HAS_WEIGHTS" -eq 1 ]; then set -- "$@" --weights-dir "$WEIGHTS_DIR"; fi
+if [ "$NO_CUBE" -eq 1 ]; then set -- "$@" --no-cube; fi
+
+i=1
+while [ "$i" -le "$EXTRA_COUNT" ]; do
+    eval "val=\${${EXTRA_PREFIX}${i}}"
+    set -- "$@" "$val"
+    i=$((i + 1))
+done
+
+exec "$BIN" "$@"

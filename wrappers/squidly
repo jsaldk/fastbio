@@ -1,45 +1,161 @@
-#!/usr/bin/env python3
-"""Portable drop-in Squidly CLI wrapper backed by squidly-fast."""
-import argparse, os, shutil, sys
+#!/bin/sh
+# Portable drop-in Squidly CLI wrapper backed by squidly-fast.
+set -eu
 
-BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "squidly-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("squidly-fast") or "squidly-fast")
+if [ -n "${FASTBIO_BIN_DIR:-}" ]; then
+    BIN="${FASTBIO_BIN_DIR}/squidly-fast"
+else
+    BIN="$(command -v squidly-fast 2>/dev/null || printf '%s' squidly-fast)"
+fi
 
-def main() -> None:
-    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help"):
-        print("Usage: squidly run [OPTIONS] FASTA_FILE ESM2_MODEL [OUTPUT_FOLDER] [RUN_NAME]\n"
-              "       squidly -i FASTA -o OUT [native squidly-fast flags]")
-        sys.exit(0)
-    if sys.argv[1] != "run":
-        os.execvp(BIN, [BIN] + sys.argv[1:])
-    p = argparse.ArgumentParser(prog="squidly run")
-    p.add_argument("fasta_file")
-    p.add_argument("esm2_model")
-    p.add_argument("output_folder", nargs="?", default=".")
-    p.add_argument("run_name", nargs="?", default="squidly")
-    p.add_argument("--mean-prob", type=float, default=0.6)
-    p.add_argument("--mean-var", type=float, default=0.225)
-    p.add_argument("--chunk", type=int, default=0)
-    p.add_argument("--blast-threshold", type=float, default=0.3)
-    p.add_argument("--filter-blast", dest="filter_blast", action="store_true", default=True)
-    p.add_argument("--no-filter-blast", dest="filter_blast", action="store_false")
-    p.add_argument("--single-model", dest="single_model", action="store_true", default=False)
-    p.add_argument("--no-single-model", dest="single_model", action="store_false")
-    p.add_argument("--as-threshold", type=float, default=0.95)
-    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    p.add_argument("--precision", default="fp16", choices=["fp16", "bf16", "tf32", "fp32"])
-    p.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
-    p.add_argument("--max-tokens", type=int, default=4096)
-    args, extra = p.parse_known_args(sys.argv[2:])
-    if "15b" in args.esm2_model.lower():
-        sys.stderr.write(f"Error: squidly-fast supports esm2_t36_3B_UR50D only; '{args.esm2_model}' is not supported.\n")
-        sys.exit(2)
-    os.makedirs(args.output_folder, exist_ok=True)
-    out_csv = os.path.join(args.output_folder, f"{args.run_name}_input_fasta_squidly_ensemble_predictions_only.csv")
-    cmd = [BIN, "-i", args.fasta_file, "-o", out_csv, "--format", "csv",
-           "--mean-prob", str(args.mean_prob), "--mean-var", str(args.mean_var),
-           "--device", args.device, "--precision", args.precision,
-           "--threads", str(args.threads), "--max-tokens", str(args.max_tokens)] + extra
-    os.execvp(BIN, cmd)
+if [ "$#" -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    printf 'Usage: squidly run [OPTIONS] FASTA_FILE ESM2_MODEL [OUTPUT_FOLDER] [RUN_NAME]\n       squidly -i FASTA -o OUT [native squidly-fast flags]\n'
+    exit 0
+fi
 
-if __name__ == "__main__":
-    main()
+if [ "$1" != "run" ]; then
+    exec "$BIN" "$@"
+fi
+shift
+
+usage_run() {
+    cat <<'EOF'
+usage: squidly run [-h] [--mean-prob MEAN_PROB] [--mean-var MEAN_VAR]
+                   [--chunk CHUNK] [--blast-threshold BLAST_THRESHOLD]
+                   [--filter-blast] [--no-filter-blast] [--single-model]
+                   [--no-single-model] [--as-threshold AS_THRESHOLD]
+                   [--device {auto,cuda,cpu}]
+                   [--precision {fp16,bf16,tf32,fp32}] [--threads THREADS]
+                   [--max-tokens MAX_TOKENS]
+                   fasta_file esm2_model [output_folder] [run_name]
+EOF
+}
+
+MEAN_PROB="0.6"
+MEAN_VAR="0.225"
+DEVICE="auto"
+PRECISION="fp16"
+THREADS=""
+MAX_TOKENS="4096"
+
+POS_COUNT=0
+FASTA_FILE=""
+ESM2_MODEL=""
+OUTPUT_FOLDER="."
+RUN_NAME="squidly"
+
+EXTRA_COUNT=0
+EXTRA_PREFIX="__FB_EXTRA_"
+
+need_val() {
+    if [ "$1" -lt 2 ]; then
+        printf 'squidly run: error: argument %s: expected one argument\n' "$2" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+        -h|--help)
+            usage_run
+            exit 0
+            ;;
+        --mean-prob)
+            need_val "$#" "$arg"; MEAN_PROB="$2"; shift 2 ;;
+        --mean-prob=*)
+            MEAN_PROB="${arg#*=}"; shift ;;
+        --mean-var)
+            need_val "$#" "$arg"; MEAN_VAR="$2"; shift 2 ;;
+        --mean-var=*)
+            MEAN_VAR="${arg#*=}"; shift ;;
+        --chunk|--blast-threshold|--as-threshold)
+            need_val "$#" "$arg"; shift 2 ;;
+        --chunk=*|--blast-threshold=*|--as-threshold=*)
+            shift ;;
+        --filter-blast|--no-filter-blast|--single-model|--no-single-model)
+            shift ;;
+        --device)
+            need_val "$#" "$arg"; DEVICE="$2"; shift 2 ;;
+        --device=*)
+            DEVICE="${arg#*=}"; shift ;;
+        --precision)
+            need_val "$#" "$arg"; PRECISION="$2"; shift 2 ;;
+        --precision=*)
+            PRECISION="${arg#*=}"; shift ;;
+        --threads)
+            need_val "$#" "$arg"; THREADS="$2"; shift 2 ;;
+        --threads=*)
+            THREADS="${arg#*=}"; shift ;;
+        --max-tokens)
+            need_val "$#" "$arg"; MAX_TOKENS="$2"; shift 2 ;;
+        --max-tokens=*)
+            MAX_TOKENS="${arg#*=}"; shift ;;
+        -*)
+            EXTRA_COUNT=$((EXTRA_COUNT + 1))
+            eval "${EXTRA_PREFIX}${EXTRA_COUNT}=\$arg"
+            shift ;;
+        *)
+            POS_COUNT=$((POS_COUNT + 1))
+            case "$POS_COUNT" in
+                1) FASTA_FILE="$arg" ;;
+                2) ESM2_MODEL="$arg" ;;
+                3) OUTPUT_FOLDER="$arg" ;;
+                4) RUN_NAME="$arg" ;;
+                *)
+                    EXTRA_COUNT=$((EXTRA_COUNT + 1))
+                    eval "${EXTRA_PREFIX}${EXTRA_COUNT}=\$arg"
+                    ;;
+            esac
+            shift ;;
+    esac
+done
+
+if [ -z "$FASTA_FILE" ] || [ -z "$ESM2_MODEL" ]; then
+    printf 'squidly run: error: the following arguments are required: fasta_file, esm2_model\n' >&2
+    exit 2
+fi
+
+case "$DEVICE" in
+    auto|cuda|cpu) ;;
+    *) printf "squidly run: error: argument --device: invalid choice: '%s'\n" "$DEVICE" >&2; exit 2 ;;
+esac
+case "$PRECISION" in
+    fp16|bf16|tf32|fp32) ;;
+    *) printf "squidly run: error: argument --precision: invalid choice: '%s'\n" "$PRECISION" >&2; exit 2 ;;
+esac
+
+case "$ESM2_MODEL" in
+    *15[bB]*)
+        printf "Error: squidly-fast supports esm2_t36_3B_UR50D only; '%s' is not supported.\n" "$ESM2_MODEL" >&2
+        exit 2
+        ;;
+esac
+
+if [ -z "$THREADS" ]; then
+    NCPU="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1')"
+    if [ "$NCPU" -gt 8 ] 2>/dev/null; then
+        THREADS=8
+    elif [ "$NCPU" -lt 1 ] 2>/dev/null; then
+        THREADS=1
+    else
+        THREADS="$NCPU"
+    fi
+fi
+
+mkdir -p "$OUTPUT_FOLDER"
+OUT_CSV="${OUTPUT_FOLDER}/${RUN_NAME}_input_fasta_squidly_ensemble_predictions_only.csv"
+
+set -- -i "$FASTA_FILE" -o "$OUT_CSV" --format csv \
+    --mean-prob "$MEAN_PROB" --mean-var "$MEAN_VAR" \
+    --device "$DEVICE" --precision "$PRECISION" \
+    --threads "$THREADS" --max-tokens "$MAX_TOKENS"
+
+i=1
+while [ "$i" -le "$EXTRA_COUNT" ]; do
+    eval "val=\${${EXTRA_PREFIX}${i}}"
+    set -- "$@" "$val"
+    i=$((i + 1))
+done
+
+exec "$BIN" "$@"
