@@ -10,7 +10,7 @@
 
 use super::cov::can_be_covered;
 use super::hash::{seq_hash, xxh64_u64};
-use super::reduced::ReducedAlphabet;
+use super::reduced::{Mat, ReducedAlphabet};
 use crate::params::Params;
 use crate::prefilter::PrefHit;
 use crate::seqdb::SeqDb;
@@ -177,6 +177,8 @@ impl KmerParams {
 
 pub(crate) struct ExtractScratch {
     num: Vec<u8>,
+    probabilities: Vec<f32>,
+    scales: Vec<f64>,
     /// Valid k-mers collected for current sequence: `(idx, pos, hash16)`.
     /// Stored in descending `pos` order for contiguous k-mers (iterated `.rev()`),
     /// or ascending `pos` order for spaced k-mers.
@@ -186,7 +188,10 @@ pub(crate) struct ExtractScratch {
 
 impl ExtractScratch {
     pub(crate) fn new() -> Self {
-        Self { num: Vec::with_capacity(1024), kmers: Vec::with_capacity(1024), heap: Vec::with_capacity(64) }
+        Self {
+            num: Vec::with_capacity(1024), kmers: Vec::with_capacity(1024), heap: Vec::with_capacity(64),
+            probabilities: Vec::new(), scales: Vec::new(),
+        }
     }
 }
 
@@ -294,15 +299,31 @@ pub(crate) fn sequence_kmers_fast<F: FnMut(u64, u32)>(
     base: u64,
     mul_top: &[u64; 32],
     kp: &KmerParams,
+    mask: Option<(&Mat, f32)>,
     scratch: &mut ExtractScratch,
     mut emit: F,
 ) {
     let l = raw.len();
     scratch.num.resize(l, 0);
     translate_aa_simd(raw, &mut scratch.num, lut27, &red.aa2num);
+    if let Some((ratios, threshold)) = mask {
+        // Mask after reducing the alphabet and before selecting the lowest
+        // hashes. Modifying the alignment sequences would also change scores.
+        if l > 0 {
+            crate::prefilter::tantan::probabilities_ws(
+                &scratch.num, ratios, &mut scratch.probabilities, &mut scratch.scales,
+            );
+            for (letter, &prob) in scratch.num.iter_mut().zip(&scratch.probabilities) {
+                if prob >= threshold {
+                    *letter = red.x_code;
+                }
+            }
+        }
+    } else {
+        // Preserve the clustering and unmasked fast paths.
+        emit(xxh64_u64(seq_hash(&scratch.num), kp.hash_shift), 0);
+    }
     let num = &scratch.num;
-    let seq_hash_v = xxh64_u64(seq_hash(num), kp.hash_shift);
-    emit(seq_hash_v, 0);
 
     let k = kp.kmer_size;
     let span = *pat.last().unwrap();
@@ -646,7 +667,7 @@ pub fn kmermatcher_device(db: &SeqDb, kp: &KmerParams, threads: usize, device: &
                         for id in start..end {
                             let raw = db.raw_seq(id);
                             let seq_len = raw.len() as u16;
-                            sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, &mut scratch, |kmer, pos| {
+                            sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, None, &mut scratch, |kmer, pos| {
                                 hist[kmer_bucket(kmer)] += 1;
                                 buf.push(KmerPos16 { kmer, id: id as u32, seq_len, pos: pos as u16 });
                             });
@@ -960,7 +981,7 @@ fn kmermatcher_wide(db: &SeqDb, kp: &KmerParams, threads: usize) -> Vec<Vec<Pref
         for id in c * 1024..((c + 1) * 1024).min(n) {
             let raw = db.raw_seq(id);
             let sl = raw.len() as i32;
-            sequence_kmers_fast(raw, &red, &lut27, &pat, contiguous, base, &mul_top, kp, &mut scratch, |kmer, pos| {
+            sequence_kmers_fast(raw, &red, &lut27, &pat, contiguous, base, &mul_top, kp, None, &mut scratch, |kmer, pos| {
                 out.push(KpWide { kmer, id: id as u32, seq_len: sl, pos: pos as i32 });
             });
         }

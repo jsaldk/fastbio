@@ -120,7 +120,10 @@ pub fn parse(args: &[String], mut params: Params) -> Result<Parsed, String> {
             "--min-ungapped-score" => p.min_ungapped_score = int(&v)? as i32,
             "--comp-bias-corr" => p.comp_bias_corr = int(&v)? != 0,
             "--comp-bias-corr-scale" => p.comp_bias_corr_scale = flt(&v)? as f32,
-            "--mask" => p.mask = int(&v)? != 0,
+            "--mask" => {
+                p.mask = int(&v)? != 0;
+                p.linsearch_target_mask = p.mask;
+            }
             "--mask-prob" => p.mask_prob = flt(&v)?,
             "--mask-lower-case" => p.mask_lower_case = int(&v)? != 0,
             "--spaced-kmer-mode" => p.spaced_kmer = int(&v)? != 0,

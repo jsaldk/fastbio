@@ -19,7 +19,7 @@ use crate::align::evalue::Evaluer;
 use crate::align::{self, AlignOpts, AlnHit};
 use crate::cluster::cov::can_be_covered;
 use crate::cluster::kmermatcher::{build_lut27, sequence_kmers_fast, spaced_pattern, ExtractScratch, KmerParams};
-use crate::cluster::reduced::ReducedAlphabet;
+use crate::cluster::reduced::{Mat, ReducedAlphabet};
 use crate::cluster::LINCLUST_ALPH_SIZE;
 use crate::params::Params;
 use crate::prefilter::PrefHit;
@@ -154,6 +154,7 @@ fn extract_all_kmers(
     base: u64,
     mul_top: &[u64; 32],
     kp: &KmerParams,
+    mask: Option<(&Mat, f32)>,
     threads: usize,
 ) -> Vec<SmallOcc> {
     let n = db.n();
@@ -173,7 +174,7 @@ fn extract_all_kmers(
                 let mut scratch = ExtractScratch::new();
                 for id in lo..hi {
                     let raw = db.raw_seq(id);
-                    sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, &mut scratch, |kmer, pos| {
+                    sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, mask, &mut scratch, |kmer, pos| {
                         buf.push(SmallOcc { kmer, id: id as u32, pos });
                     });
                 }
@@ -200,7 +201,10 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
     let t0 = Instant::now();
     let threads = effective_threads(p.threads);
     let kp = KmerParams::resolve(p, LINCLUST_ALPH_SIZE, t.total_residues());
-    let red = ReducedAlphabet::blosum62(kp.alph_size);
+    let mut ratios = (p.mask || p.linsearch_target_mask).then(Mat::default);
+    let red = ReducedAlphabet::build(kp.alph_size, ratios.as_mut());
+    let mask = ratios.as_ref().map(|lr| (lr, p.mask_prob as f32));
+    let query_mask = mask.filter(|_| p.mask);
     let lut27 = build_lut27(&red.aa2num, red.x_code);
     let pat = spaced_pattern(kp.kmer_size, kp.spaced);
     let contiguous = !kp.spaced;
@@ -214,7 +218,10 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
     // Index the smaller DB in an L2/L3-resident Bloom+hash table and stream the larger DB against it.
     let index_q = q.total_residues() <= t.total_residues();
     let (small_db, large_db) = if index_q { (q, t) } else { (t, q) };
-    let small_occs = extract_all_kmers(small_db, &red, &lut27, &pat, contiguous, base, &mul_top, &kp, threads);
+    // Stock always indexes T. FastBio may index Q instead, but the mask
+    // belongs to the logical database and must follow it in either case.
+    let (small_mask, large_mask) = if index_q { (query_mask, mask) } else { (mask, query_mask) };
+    let small_occs = extract_all_kmers(small_db, &red, &lut27, &pat, contiguous, base, &mul_top, &kp, small_mask, threads);
     let idx = SmallKmerIndex::build(small_occs);
     let t_idx = t0.elapsed().as_secs_f64();
 
@@ -245,7 +252,7 @@ pub fn linsearch_prefilter(q: &SeqDb, t: &SeqDb, p: &Params) -> Vec<Vec<PrefHit>
                     for lid in start..end {
                         let raw = large_db.raw_seq(lid);
                         let llen = raw.len() as f32;
-                        sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, &mut scratch, |kmer, lpos| {
+                        sequence_kmers_fast(raw, red, lut27, pat, contiguous, base, mul_top, kp, large_mask, &mut scratch, |kmer, lpos| {
                             let hits = idx.lookup(kmer);
                             if hits.is_empty() {
                                 return;
@@ -423,7 +430,8 @@ pub fn run_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &crat
                     target: ti as u32,
                     score: h.score,
                     raw: h.raw,
-                    seq_id: h.seq_id,
+                    // swapresults reparses and serializes the stored identity.
+                    seq_id: align::fast_seq_id_f32(h.seq_id),
                     evalue: new_eval,
                     qstart: h.tstart,
                     qend: h.tend,

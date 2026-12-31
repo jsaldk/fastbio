@@ -49,6 +49,8 @@ pub struct Params {
     pub filter_hits: bool,
     pub hash_shift: u32,
     // linsearch
+    /// The implicit easy-linsearch target index uses masking independently of the query.
+    pub linsearch_target_mask: bool,
     pub pick_n_sim_kmer: usize,
     pub result_direction: u8,
     // output
@@ -99,6 +101,7 @@ impl Default for Params {
             rescore_mode: 0,
             filter_hits: false,
             hash_shift: 67,
+            linsearch_target_mask: false,
             pick_n_sim_kmer: 1,
             result_direction: 1,
             format_mode: 0,
@@ -113,11 +116,19 @@ impl Params {
         Params { sensitivity: 5.7, alignment_mode: 3, ..Default::default() }
     }
 
-    /// Defaults applied by `mmseqs easy-linsearch` (contiguous reduced-alphabet k-mers,
-    /// BLOSUM62 reduced alphabet 13, alignment_mode 3).
+    /// Stock easy-linsearch builds a spaced, masked target index. Its query
+    /// inherits the spacing, but masking stays off unless explicitly requested.
     pub fn easy_linsearch() -> Self {
+        Params { spaced_kmer: true, linsearch_target_mask: true, ..Self::linsearch() }
+    }
+
+    /// Ordinary DB-mode linsearch with a default createlinindex index.
+    pub fn linsearch() -> Self {
         Params {
             alignment_mode: 3,
+            // Stock kmersearch has no per-query top-300 cutoff. A positive
+            // --max-seqs can still opt into the previous FastBio limit.
+            max_seqs: 0,
             spaced_kmer: false,
             mask: false,
             kmer_size: 0,
@@ -130,8 +141,4 @@ impl Params {
         }
     }
 
-    /// Defaults applied by `mmseqs linsearch` (matches `easy-linsearch`: exact seq_id & parity).
-    pub fn linsearch() -> Self {
-        Self::easy_linsearch()
-    }
 }

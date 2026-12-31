@@ -39,6 +39,18 @@ engages automatically for Smith-Waterman alignment when `>= 80,000` non-self pai
 CPU SIMD path runs. As upstream does, `easy-search` and `easy-linsearch` turn on backtraces
 (`-a`) automatically when `--format-output` asks for `cigar`, `qaln`, `taln` or `ppos`.
 
+Linear search (`easy-linsearch` and `linsearch`) keeps all prefilter candidates
+by default. Use `--max-seqs 300` to restore the previous limit per query.
+Removing the limit can increase memory and alignment time on repetitive inputs.
+The default for ordinary `search` and `easy-search` remains 300.
+
+With FASTA input, `easy-linsearch` uses spaced seeds and masks low-complexity
+regions on targets before seed selection. DB-mode `linsearch` defaults to
+contiguous seeds and no masking. Explicit `--mask 0` disables masking on
+both sides and `--mask 1` masks both. Alignment always uses the original
+sequences. Use `--spaced-kmer-mode 0 --mask 0 --max-seqs 300` for the
+previous candidate settings. The v0.3.0 tables below predate these changes.
+
 ### Unsupported options
 
 These options are rejected up front: `mmseqs-fast` prints `Error: ...` on stderr and exits
@@ -54,7 +66,8 @@ with code 1, without running a different computation and without writing output.
 | `--prefilter-mode` 3 or higher | easy-search / search |
 | `--prefilter-mode` 1 or 2 | easy-cluster |
 | `--cluster-reassign 1`, `--single-step-clustering`, `--cluster-steps 0` | easy-cluster |
-| `--mask 1` | easy-linclust, easy-linsearch / linsearch |
+| `--mask 1` | easy-linclust |
+| `--mask-lower-case 1`, spaced seeds with `-k` 1–3 | easy-linsearch / linsearch |
 | `--pick-n-sim-kmer` other than 1, `--result-direction` other than 0 or 1, `--mask-n-repeat` other than 0 | easy-linsearch / linsearch |
 | `--format-mode` other than 0 or 4; `--format-output` columns `qset`, `qsetid`, `tset`, `tsetid`, `taxid`, `taxname`, `taxlineage` | easy-search, easy-linsearch, convertalis |
 | unknown option names | all |
