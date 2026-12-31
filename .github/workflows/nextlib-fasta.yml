@@ -1,0 +1,34 @@
+name: NextLib FASTA readers
+on:
+  pull_request:
+    paths:
+      - 'nextlib/**'
+      - 'tools/*/*.py'
+      - '.github/workflows/nextlib-fasta.yml'
+  push:
+    branches: [perf/nextlib-fasta-261228]
+    paths:
+      - 'nextlib/**'
+      - '.github/workflows/nextlib-fasta.yml'
+permissions:
+  contents: read
+jobs:
+  compare-readers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PYTHONPATH: nextlib/src
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compare portable readers with the existing runners
+        run: |
+          python3 -c 'from nextlib.fasta import BACKEND; assert BACKEND == "python"'
+          python3 -m unittest discover -s nextlib/tests -v
+      - name: Build the native scanner and repeat the comparisons
+        run: |
+          gcc -O2 -Wall -shared -fPIC $(python3-config --includes) nextlib/src/nextlib/_fasta.c \
+            -o "nextlib/src/nextlib/_fasta$(python3-config --extension-suffix)"
+          python3 -c 'from nextlib.fasta import BACKEND; assert BACKEND == "native"'
+          python3 -m unittest discover -s nextlib/tests -v

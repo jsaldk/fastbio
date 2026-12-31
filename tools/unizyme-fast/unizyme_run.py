@@ -32,6 +32,17 @@ GNN_MAX_BATCH = int(os.environ.get("UZ_GNN_BATCH", "64"))
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
+    mode = os.environ.get("NEXTLIB_FASTA", "auto")
+    if mode == "auto":
+        try:
+            from nextlib.fasta import BACKEND as mode
+        except ImportError:
+            mode = None
+    if mode in ("native", "1"):
+        from nextlib.fasta import records as stream_records
+        with path.open() as source:
+            return [(name, seq.upper())
+                    for name, seq in stream_records(source, header="id", splitlines=True)]
     records, key, chunks = [], None, []
     for line in path.read_text().splitlines():
         if line.startswith(">"):
