@@ -1,10 +1,12 @@
 /// Profile HMM construction: consensus column assignment, Henikoff PB
 /// weighting (SIMD / optional CUDA), effective sequence number entropy
 /// targeting, Laplace / Dirichlet-scaled priors, and E-value stats calibration.
-use crate::alphabet::Alphabet;
+use crate::alphabet::{Alphabet, IS_GAP_LUT};
 use crate::ffi::{self, Device};
-use crate::hmm::{crc32_seqs, HmmProfile, T_DD, T_DM, T_II, T_IM, T_MD, T_MI, T_MM};
-use crate::msa::Msa;
+use crate::hmm::{
+    crc32_combine, crc32_slice, HmmProfile, T_DD, T_DM, T_II, T_IM, T_MD, T_MI, T_MM,
+};
+use crate::msa::{FlatMsa, Msa};
 use crate::pool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,16 +66,147 @@ impl Default for BuildOpts {
 }
 
 pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> {
+    let flat = FlatMsa::from_msa(msa);
+    build_profile_flat(&flat, opts)
+}
+
+/// Fast row-major, zero-`cols_cm` (on CPU) profile HMM builder over a contiguous [`FlatMsa`].
+/// Produces bit-exact identical HMMER3/f models across `1..N` threads and `--simd` levels.
+pub fn build_profile_flat(msa: &FlatMsa, opts: &BuildOpts) -> Result<HmmProfile, String> {
     let nseq = msa.nseq();
     let alen = msa.alen();
     if nseq == 0 || alen == 0 {
         return Err("cannot build HMM from empty MSA".to_string());
     }
+    let data = &msa.data;
+    if data.len() != nseq * alen {
+        return Err(format!(
+            "flat MSA buffer mismatch: {} != {} * {}",
+            data.len(),
+            nseq,
+            alen
+        ));
+    }
 
-    let seq_refs: Vec<&[u8]> = msa.seqs.iter().map(|s| s.as_slice()).collect();
-    let alph = opts.alphabet.unwrap_or_else(|| Alphabet::guess(&seq_refs));
+    let alph = opts
+        .alphabet
+        .unwrap_or_else(|| Alphabet::guess_flat(&data[..data.len().min(64 * 1024)]));
     let k_alpha = alph.k();
+    let stride = k_alpha + 1;
+    let enc_lut = alph.encode_lut();
     let bg = alph.bg();
+
+    // Pass 1 (row-major, parallel across `--cpu`):
+    // - Compute exact slice-by-8 CRC32 per row chunk (combined via exact GF(2) crc32_combine).
+    // - Compute per-column non-gap counts (`nres`) if `!opts.hand`.
+    // - When `alen <= 512`, fuse raw symbol counts (`col_counts`) into the exact same pass!
+    let fuse_counts = alen <= 512;
+    let workers = opts.cpu.max(1).min(nseq.div_ceil(128).max(1));
+    let chunk_rows = nseq.div_ceil(workers);
+
+    let pass1_parts: Vec<(u32, usize, Vec<u32>, Vec<u32>)> = if workers <= 1 {
+        let mut nres = if opts.hand { Vec::new() } else { vec![0u32; alen] };
+        let mut raw_cnt = if fuse_counts {
+            vec![0u32; alen * stride]
+        } else {
+            Vec::new()
+        };
+        let crc = crc32_slice(data);
+        if fuse_counts {
+            for row in data.chunks_exact(alen) {
+                if !opts.hand {
+                    for (c, &b) in row.iter().enumerate() {
+                        nres[c] += (IS_GAP_LUT[b as usize] ^ 1) as u32;
+                        let a = enc_lut[b as usize] as usize;
+                        raw_cnt[c * stride + a] += 1;
+                    }
+                } else {
+                    for (c, &b) in row.iter().enumerate() {
+                        let a = enc_lut[b as usize] as usize;
+                        raw_cnt[c * stride + a] += 1;
+                    }
+                }
+            }
+        } else if !opts.hand {
+            for row in data.chunks_exact(alen) {
+                for (c, &b) in row.iter().enumerate() {
+                    nres[c] += (IS_GAP_LUT[b as usize] ^ 1) as u32;
+                }
+            }
+        }
+        vec![(crc, data.len(), nres, raw_cnt)]
+    } else {
+        let ranges: Vec<(usize, usize)> = (0..workers)
+            .filter_map(|tid| {
+                let s = tid * chunk_rows;
+                let e = (s + chunk_rows).min(nseq);
+                if s < e { Some((s, e)) } else { None }
+            })
+            .collect();
+        pool::parallel_map_with_state(
+            &ranges,
+            ranges.len(),
+            || (),
+            |_, &(s, e)| {
+                let slice = &data[s * alen..e * alen];
+                let crc = crc32_slice(slice);
+                let mut nres = if opts.hand { Vec::new() } else { vec![0u32; alen] };
+                let mut raw_cnt = if fuse_counts {
+                    vec![0u32; alen * stride]
+                } else {
+                    Vec::new()
+                };
+                if fuse_counts {
+                    for row in slice.chunks_exact(alen) {
+                        if !opts.hand {
+                            for (c, &b) in row.iter().enumerate() {
+                                nres[c] += (IS_GAP_LUT[b as usize] ^ 1) as u32;
+                                let a = enc_lut[b as usize] as usize;
+                                raw_cnt[c * stride + a] += 1;
+                            }
+                        } else {
+                            for (c, &b) in row.iter().enumerate() {
+                                let a = enc_lut[b as usize] as usize;
+                                raw_cnt[c * stride + a] += 1;
+                            }
+                        }
+                    }
+                } else if !opts.hand {
+                    for row in slice.chunks_exact(alen) {
+                        for (c, &b) in row.iter().enumerate() {
+                            nres[c] += (IS_GAP_LUT[b as usize] ^ 1) as u32;
+                        }
+                    }
+                }
+                (crc, slice.len(), nres, raw_cnt)
+            },
+        )
+    };
+
+    let mut cksum = 0u32;
+    let mut nres_tot = if opts.hand { Vec::new() } else { vec![0u32; alen] };
+    let mut raw_cnt_tot = if fuse_counts {
+        vec![0u32; alen * stride]
+    } else {
+        Vec::new()
+    };
+    for (i, (crc, byte_len, nr, rc)) in pass1_parts.into_iter().enumerate() {
+        cksum = if i == 0 {
+            crc
+        } else {
+            crc32_combine(cksum, crc, byte_len)
+        };
+        if !opts.hand {
+            for c in 0..alen {
+                nres_tot[c] += nr[c];
+            }
+        }
+        if fuse_counts {
+            for idx in 0..raw_cnt_tot.len() {
+                raw_cnt_tot[idx] += rc[idx];
+            }
+        }
+    }
 
     // Determine match (consensus) columns
     let mut is_match = vec![false; alen];
@@ -89,14 +222,9 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
             is_match[c] = !Alphabet::is_gap(rf[c]);
         }
     } else {
+        let inv_n = 1.0 / (nseq as f64);
         for c in 0..alen {
-            let mut nres = 0usize;
-            for i in 0..nseq {
-                if !Alphabet::is_gap(msa.seqs[i][c]) {
-                    nres += 1;
-                }
-            }
-            if (nres as f64) / (nseq as f64) >= opts.symfrac {
+            if (nres_tot[c] as f64) * inv_n >= opts.symfrac {
                 is_match[c] = true;
             }
         }
@@ -108,21 +236,48 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
         return Err("no consensus match columns met --symfrac threshold".to_string());
     }
 
-    // Build column-major encoded matrix for match columns (M * nseq bytes)
-    let mut cols_cm = vec![0u8; m_len * nseq];
-    for (mk, &c) in match_cols.iter().enumerate() {
-        let dst = &mut cols_cm[mk * nseq..(mk + 1) * nseq];
-        for i in 0..nseq {
-            dst[i] = alph.encode(msa.seqs[i][c]);
+    // Extract or compute match-column symbol counts (zero `cols_cm` allocation on CPU!)
+    let mut col_counts = vec![0u32; m_len * stride];
+    if fuse_counts {
+        for (mk, &c) in match_cols.iter().enumerate() {
+            col_counts[mk * stride..(mk + 1) * stride]
+                .copy_from_slice(&raw_cnt_tot[c * stride..(c + 1) * stride]);
         }
-    }
-
-    // Per-column counts (using C11 helper)
-    let mut col_counts = vec![0u32; m_len * (k_alpha + 1)];
-    for mk in 0..m_len {
-        let col = &cols_cm[mk * nseq..(mk + 1) * nseq];
-        let cnt = &mut col_counts[mk * (k_alpha + 1)..(mk + 1) * (k_alpha + 1)];
-        ffi::col_count(col, cnt, k_alpha, opts.simd);
+    } else if workers <= 1 {
+        for row in data.chunks_exact(alen) {
+            for (mk, &c) in match_cols.iter().enumerate() {
+                let a = enc_lut[row[c] as usize] as usize;
+                col_counts[mk * stride + a] += 1;
+            }
+        }
+    } else {
+        let ranges: Vec<(usize, usize)> = (0..workers)
+            .filter_map(|tid| {
+                let s = tid * chunk_rows;
+                let e = (s + chunk_rows).min(nseq);
+                if s < e { Some((s, e)) } else { None }
+            })
+            .collect();
+        let parts = pool::parallel_map_with_state(
+            &ranges,
+            ranges.len(),
+            || (),
+            |_, &(s, e)| {
+                let mut local = vec![0u32; m_len * stride];
+                for row in data[s * alen..e * alen].chunks_exact(alen) {
+                    for (mk, &c) in match_cols.iter().enumerate() {
+                        let a = enc_lut[row[c] as usize] as usize;
+                        local[mk * stride + a] += 1;
+                    }
+                }
+                local
+            },
+        );
+        for local in parts {
+            for idx in 0..col_counts.len() {
+                col_counts[idx] += local[idx];
+            }
+        }
     }
 
     // Sequence weighting
@@ -137,16 +292,16 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
             }
         }
         WeightMode::Pb => {
-            let mut score_luts = vec![0.0f32; m_len * (k_alpha + 1)];
+            let mut score_luts = vec![0.0f32; m_len * stride];
             for mk in 0..m_len {
-                let cnt = &col_counts[mk * (k_alpha + 1)..(mk + 1) * (k_alpha + 1)];
+                let cnt = &col_counts[mk * stride..(mk + 1) * stride];
                 let mut distinct = 0u32;
                 for a in 0..k_alpha {
                     if cnt[a] > 0 {
                         distinct += 1;
                     }
                 }
-                let lut = &mut score_luts[mk * (k_alpha + 1)..(mk + 1) * (k_alpha + 1)];
+                let lut = &mut score_luts[mk * stride..(mk + 1) * stride];
                 if distinct > 0 {
                     let df = distinct as f64;
                     for a in 0..k_alpha {
@@ -159,35 +314,66 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
 
             let mut w_f32 = vec![0.0f32; nseq];
             if opts.device == Device::Gpu {
+                let mut cols_cm = vec![0u8; m_len * nseq];
+                for (mk, &c) in match_cols.iter().enumerate() {
+                    let dst = &mut cols_cm[mk * nseq..(mk + 1) * nseq];
+                    for i in 0..nseq {
+                        dst[i] = enc_lut[data[i * alen + c] as usize];
+                    }
+                }
                 let cuda = ffi::load_cuda()?;
                 cuda.henikoff_weights(&cols_cm, &score_luts, &mut w_f32, m_len, nseq, k_alpha)?;
             } else {
-                // Deterministic column-order accumulation: chunk sequences across threads
-                // so every sequence receives column additions in exact order mk = 0..m_len.
-                let workers = opts.cpu.max(1).min(nseq.div_ceil(64).max(1));
-                if workers <= 1 || nseq < 128 {
-                    for mk in 0..m_len {
-                        let col = &cols_cm[mk * nseq..(mk + 1) * nseq];
-                        let lut = &score_luts[mk * (k_alpha + 1)..(mk + 1) * (k_alpha + 1)];
-                        ffi::henikoff_col_accum(col, lut, &mut w_f32, k_alpha, opts.simd);
-                    }
-                } else {
-                    let chunk = nseq.div_ceil(workers);
-                    let w_ptr = w_f32.as_mut_ptr() as usize;
-                    pool::parallel_for_range(workers, workers, |tid| {
-                        let start = tid * chunk;
-                        let end = (start + chunk).min(nseq);
-                        if start >= end {
-                            return;
+                // Row-major Henikoff accumulation in exact ascending `mk = 0..m_len` order:
+                // 100% bit-identical f32 weights to `henikoff_col_accum`, zero `cols_cm` matrix!
+                let all_match = m_len == alen;
+                let w_ptr = w_f32.as_mut_ptr() as usize;
+                let compute_slice = |start: usize, end: usize| {
+                    let w_out = unsafe {
+                        std::slice::from_raw_parts_mut((w_ptr as *mut f32).add(start), end - start)
+                    };
+                    if all_match {
+                        for (loc_i, row) in data[start * alen..end * alen].chunks_exact(alen).enumerate() {
+                            let mut w = 0.0f32;
+                            let mut mk = 0usize;
+                            while mk + 4 <= m_len {
+                                let a0 = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(mk) as usize) } as usize;
+                                let a1 = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(mk + 1) as usize) } as usize;
+                                let a2 = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(mk + 2) as usize) } as usize;
+                                let a3 = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(mk + 3) as usize) } as usize;
+                                let b0 = mk * stride;
+                                w += unsafe { *score_luts.get_unchecked(b0 + a0) };
+                                w += unsafe { *score_luts.get_unchecked(b0 + stride + a1) };
+                                w += unsafe { *score_luts.get_unchecked(b0 + 2 * stride + a2) };
+                                w += unsafe { *score_luts.get_unchecked(b0 + 3 * stride + a3) };
+                                mk += 4;
+                            }
+                            while mk < m_len {
+                                let a = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(mk) as usize) } as usize;
+                                w += unsafe { *score_luts.get_unchecked(mk * stride + a) };
+                                mk += 1;
+                            }
+                            w_out[loc_i] = w;
                         }
-                        let len = end - start;
-                        let slice = unsafe {
-                            std::slice::from_raw_parts_mut((w_ptr as *mut f32).add(start), len)
-                        };
-                        for mk in 0..m_len {
-                            let col = &cols_cm[mk * nseq + start..mk * nseq + end];
-                            let lut = &score_luts[mk * (k_alpha + 1)..(mk + 1) * (k_alpha + 1)];
-                            ffi::henikoff_col_accum(col, lut, slice, k_alpha, opts.simd);
+                    } else {
+                        for (loc_i, row) in data[start * alen..end * alen].chunks_exact(alen).enumerate() {
+                            let mut w = 0.0f32;
+                            for (mk, &c) in match_cols.iter().enumerate() {
+                                let a = unsafe { *enc_lut.get_unchecked(*row.get_unchecked(c) as usize) } as usize;
+                                w += unsafe { *score_luts.get_unchecked(mk * stride + a) };
+                            }
+                            w_out[loc_i] = w;
+                        }
+                    }
+                };
+                if workers <= 1 {
+                    compute_slice(0, nseq);
+                } else {
+                    pool::parallel_for_range(workers, workers, |tid| {
+                        let start = tid * chunk_rows;
+                        let end = (start + chunk_rows).min(nseq);
+                        if start < end {
+                            compute_slice(start, end);
                         }
                     });
                 }
@@ -203,87 +389,137 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
         }
     }
 
-    // Collect weighted match emission counts
-    let mut mc = vec![0.0f64; m_len * k_alpha];
-    for mk in 0..m_len {
-        let col = &cols_cm[mk * nseq..(mk + 1) * nseq];
-        let dst = &mut mc[mk * k_alpha..(mk + 1) * k_alpha];
-        for i in 0..nseq {
-            let a = col[i] as usize;
-            if a < k_alpha {
-                dst[a] += weights_f64[i];
-            }
-        }
-    }
-
-    // Collect weighted transition counts and insert emission counts
-    let mut tc = vec![0.0f64; (m_len + 1) * 7];
-    let mut ic = vec![0.0f64; (m_len + 1) * k_alpha];
-    let mut col_to_node = vec![0usize; alen];
+    // Pass 3: Fused weighted match emission (`mc`), transition (`tc`), and insert emission (`ic`)
+    // counts over fixed-size deterministic sequence blocks (`BLOCK_SEQS = 4096`) merged in exact
+    // block order so `1t == 8t == 16t` is 100% deterministic and cache-friendly.
+    let mut col_to_node = vec![0u32; alen];
     for (mk, &c) in match_cols.iter().enumerate() {
-        col_to_node[c] = mk + 1;
+        col_to_node[c] = (mk + 1) as u32;
     }
+    let all_match = m_len == alen;
 
-    for i in 0..nseq {
-        let w = weights_f64[i];
-        let seq = &msa.seqs[i];
-        // State: 0 = B/M, 1 = I, 2 = D
-        let mut prev_state = 0usize;
-        let mut prev_node = 0usize;
-
-        for c in 0..alen {
-            let is_res = !Alphabet::is_gap(seq[c]);
-            let node = col_to_node[c];
-            if node > 0 {
-                // Match column `node`
-                if is_res {
-                    // Transition prev_state -> M(node)
-                    let t_idx = match prev_state {
-                        0 => T_MM,
-                        1 => T_IM,
-                        _ => T_DM,
-                    };
-                    tc[prev_node * 7 + t_idx] += w;
-                    prev_state = 0;
-                    prev_node = node;
-                } else {
-                    // Transition prev_state -> D(node)
-                    let t_idx = match prev_state {
-                        0 => T_MD,
-                        1 => T_IM, // rare I->D mapped to I->M
-                        _ => T_DD,
-                    };
-                    tc[prev_node * 7 + t_idx] += w;
-                    prev_state = 2;
-                    prev_node = node;
+    let accum_block = |start: usize, end: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut mc = vec![0.0f64; m_len * k_alpha];
+        let mut tc = vec![0.0f64; (m_len + 1) * 7];
+        let mut ic = vec![0.0f64; (m_len + 1) * k_alpha];
+        if all_match {
+            for i in start..end {
+                let w = weights_f64[i];
+                let row = &data[i * alen..(i + 1) * alen];
+                let mut prev_state = 0usize; // 0 = B/M, 2 = D
+                for (mk, &b) in row.iter().enumerate() {
+                    let is_res = IS_GAP_LUT[b as usize] == 0;
+                    if is_res {
+                        let a = enc_lut[b as usize] as usize;
+                        if a < k_alpha {
+                            mc[mk * k_alpha + a] += w;
+                        }
+                        let t_idx = if prev_state == 0 { T_MM } else { T_DM };
+                        tc[mk * 7 + t_idx] += w;
+                        prev_state = 0;
+                    } else {
+                        let t_idx = if prev_state == 0 { T_MD } else { T_DD };
+                        tc[mk * 7 + t_idx] += w;
+                        prev_state = 2;
+                    }
                 }
-            } else if is_res {
-                // Insert column belonging to `prev_node`
-                let a = alph.encode(seq[c]) as usize;
-                if a < k_alpha {
-                    ic[prev_node * k_alpha + a] += w;
+                let end_t = if prev_state == 0 { T_MM } else { T_DM };
+                tc[m_len * 7 + end_t] += w;
+            }
+        } else {
+            for i in start..end {
+                let w = weights_f64[i];
+                let row = &data[i * alen..(i + 1) * alen];
+                let mut prev_state = 0usize; // 0 = B/M, 1 = I, 2 = D
+                let mut prev_node = 0usize;
+                for c in 0..alen {
+                    let b = row[c];
+                    let is_res = IS_GAP_LUT[b as usize] == 0;
+                    let node = col_to_node[c] as usize;
+                    if node > 0 {
+                        if is_res {
+                            let a = enc_lut[b as usize] as usize;
+                            if a < k_alpha {
+                                mc[(node - 1) * k_alpha + a] += w;
+                            }
+                            let t_idx = match prev_state {
+                                0 => T_MM,
+                                1 => T_IM,
+                                _ => T_DM,
+                            };
+                            tc[prev_node * 7 + t_idx] += w;
+                            prev_state = 0;
+                            prev_node = node;
+                        } else {
+                            let t_idx = match prev_state {
+                                0 => T_MD,
+                                1 => T_IM,
+                                _ => T_DD,
+                            };
+                            tc[prev_node * 7 + t_idx] += w;
+                            prev_state = 2;
+                            prev_node = node;
+                        }
+                    } else if is_res {
+                        let a = enc_lut[b as usize] as usize;
+                        if a < k_alpha {
+                            ic[prev_node * k_alpha + a] += w;
+                        }
+                        if prev_state == 0 {
+                            tc[prev_node * 7 + T_MI] += w;
+                            prev_state = 1;
+                        } else if prev_state == 1 {
+                            tc[prev_node * 7 + T_II] += w;
+                        } else {
+                            tc[prev_node * 7 + T_DM] += w;
+                            prev_state = 1;
+                        }
+                    }
                 }
                 if prev_state == 0 {
-                    tc[prev_node * 7 + T_MI] += w;
-                    prev_state = 1;
+                    tc[m_len * 7 + T_MM] += w;
                 } else if prev_state == 1 {
-                    tc[prev_node * 7 + T_II] += w;
+                    tc[m_len * 7 + T_IM] += w;
                 } else {
-                    // rare D->I mapped to D->M
-                    tc[prev_node * 7 + T_DM] += w;
-                    prev_state = 1;
+                    tc[m_len * 7 + T_DM] += w;
                 }
             }
         }
-        // End transition from final node
-        if prev_state == 0 {
-            tc[m_len * 7 + T_MM] += w;
-        } else if prev_state == 1 {
-            tc[m_len * 7 + T_IM] += w;
-        } else {
-            tc[m_len * 7 + T_DM] += w;
+        (mc, tc, ic)
+    };
+
+    const BLOCK_SEQS: usize = 4096;
+    let (mc, tc, ic) = if nseq <= BLOCK_SEQS {
+        accum_block(0, nseq)
+    } else {
+        let blocks: Vec<(usize, usize)> = (0..nseq)
+            .step_by(BLOCK_SEQS)
+            .map(|s| (s, (s + BLOCK_SEQS).min(nseq)))
+            .collect();
+        let parts = pool::parallel_map_with_state(
+            &blocks,
+            opts.cpu.max(1).min(blocks.len()),
+            || (),
+            |_, &(s, e)| accum_block(s, e),
+        );
+        let mut mc_tot = vec![0.0f64; m_len * k_alpha];
+        let mut tc_tot = vec![0.0f64; (m_len + 1) * 7];
+        let mut ic_tot = vec![0.0f64; (m_len + 1) * k_alpha];
+        for (lmc, ltc, lic) in parts {
+            for idx in 0..mc_tot.len() {
+                mc_tot[idx] += lmc[idx];
+            }
+            for idx in 0..tc_tot.len() {
+                tc_tot[idx] += ltc[idx];
+            }
+            if !all_match {
+                for idx in 0..ic_tot.len() {
+                    ic_tot[idx] += lic[idx];
+                }
+            }
         }
-    }
+        (mc_tot, tc_tot, ic_tot)
+    };
 
     // Prior strength (alpha_prior) for emissions
     let alpha_prior: f64 = match opts.prior_mode {
@@ -477,7 +713,6 @@ pub fn build_profile(msa: &Msa, opts: &BuildOpts) -> Result<HmmProfile, String> 
     let fwd_tau = -0.58 * ln_m - 2.66;
 
     let name = opts.name.clone().unwrap_or_else(|| msa.name.clone());
-    let cksum = crc32_seqs(&msa.seqs);
 
     Ok(HmmProfile {
         name,

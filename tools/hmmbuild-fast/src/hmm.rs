@@ -426,17 +426,127 @@ pub fn parse_hmmer3(text: &str) -> Result<Vec<HmmProfile>, String> {
     Ok(models)
 }
 
-/// Deterministic CRC32 checksum over sequence bytes (compatible format for CKSUM).
-pub fn crc32_seqs(seqs: &[Vec<u8>]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for s in seqs {
-        for &b in s {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut b = 0;
+        while b < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            b += 1;
         }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1usize;
+    while k < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = t[k - 1][j];
+            t[k][j] = t[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            j += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+static CRC32_T: [[u32; 256]; 8] = build_crc32_tables();
+
+#[inline]
+pub fn crc32_update(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    crc = !crc;
+    let t = &CRC32_T;
+    while bytes.len() >= 8 {
+        let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ crc;
+        let hi = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
+        bytes = &bytes[8..];
+    }
+    for &b in bytes {
+        crc = t[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[inline]
+pub fn crc32_slice(bytes: &[u8]) -> u32 {
+    crc32_update(0, bytes)
+}
+
+#[inline]
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+#[inline]
+fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for n in 0..32 {
+        square[n] = gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+/// Exact GF(2) CRC-32 combine: returns `crc32(A || B)` given `crc1 = crc32(A)`, `crc2 = crc32(B)`,
+/// and `len2 = B.len()`, matching sequential byte-by-byte CRC-32 bit for bit.
+pub fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    for slot in &mut odd[1..32] {
+        *slot = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+
+    while len2 > 0 {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+    }
+    crc1 ^ crc2
+}
+
+/// Deterministic CRC32 checksum over sequence bytes (compatible format for CKSUM).
+pub fn crc32_seqs(seqs: &[Vec<u8>]) -> u32 {
+    let mut crc = 0u32;
+    for s in seqs {
+        crc = crc32_update(crc, s);
+    }
+    crc
 }

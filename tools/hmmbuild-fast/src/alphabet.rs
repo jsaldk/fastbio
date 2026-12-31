@@ -35,6 +35,70 @@ pub const AMINO_CHARS: [u8; 20] = *b"ACDEFGHIKLMNPQRSTVWY";
 pub const DNA_CHARS: [u8; 4] = *b"ACGT";
 pub const RNA_CHARS: [u8; 4] = *b"ACGU";
 
+const fn build_amino_lut() -> [u8; 256] {
+    let mut lut = [20u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let u = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+        lut[i] = match u {
+            b'A' => 0,
+            b'C' => 1,
+            b'D' => 2,
+            b'E' => 3,
+            b'F' => 4,
+            b'G' => 5,
+            b'H' => 6,
+            b'I' => 7,
+            b'K' => 8,
+            b'L' => 9,
+            b'M' => 10,
+            b'N' => 11,
+            b'P' => 12,
+            b'Q' => 13,
+            b'R' => 14,
+            b'S' => 15,
+            b'T' => 16,
+            b'V' => 17,
+            b'W' => 18,
+            b'Y' => 19,
+            _ => 20,
+        };
+        i += 1;
+    }
+    lut
+}
+
+const fn build_nuc_lut() -> [u8; 256] {
+    let mut lut = [4u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let u = if b >= b'a' && b <= b'z' { b - 32 } else { b };
+        lut[i] = match u {
+            b'A' => 0,
+            b'C' => 1,
+            b'G' => 2,
+            b'T' | b'U' => 3,
+            _ => 4,
+        };
+        i += 1;
+    }
+    lut
+}
+
+const fn build_gap_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    lut[b'-' as usize] = 1;
+    lut[b'.' as usize] = 1;
+    lut[b'_' as usize] = 1;
+    lut
+}
+
+pub const ENCODE_AMINO_LUT: [u8; 256] = build_amino_lut();
+pub const ENCODE_NUC_LUT: [u8; 256] = build_nuc_lut();
+pub const IS_GAP_LUT: [u8; 256] = build_gap_lut();
+
 impl Alphabet {
     #[inline]
     pub fn k(self) -> usize {
@@ -87,54 +151,29 @@ impl Alphabet {
         }
     }
 
+    /// 256-byte encoding LUT mapping ASCII byte -> `0..K-1` or `K` (gap/ambiguous/unknown).
+    #[inline]
+    pub fn encode_lut(self) -> &'static [u8; 256] {
+        match self {
+            Alphabet::Amino => &ENCODE_AMINO_LUT,
+            Alphabet::Dna | Alphabet::Rna => &ENCODE_NUC_LUT,
+        }
+    }
+
     /// Encode ASCII residue to `0..K-1`, or `K` for gap/ambiguous/unknown.
     #[inline]
     pub fn encode(self, b: u8) -> u8 {
-        let u = b.to_ascii_uppercase();
-        match self {
-            Alphabet::Amino => match u {
-                b'A' => 0,
-                b'C' => 1,
-                b'D' => 2,
-                b'E' => 3,
-                b'F' => 4,
-                b'G' => 5,
-                b'H' => 6,
-                b'I' => 7,
-                b'K' => 8,
-                b'L' => 9,
-                b'M' => 10,
-                b'N' => 11,
-                b'P' => 12,
-                b'Q' => 13,
-                b'R' => 14,
-                b'S' => 15,
-                b'T' => 16,
-                b'V' => 17,
-                b'W' => 18,
-                b'Y' => 19,
-                _ => 20,
-            },
-            Alphabet::Dna => match u {
-                b'A' => 0,
-                b'C' => 1,
-                b'G' => 2,
-                b'T' | b'U' => 3,
-                _ => 4,
-            },
-            Alphabet::Rna => match u {
-                b'A' => 0,
-                b'C' => 1,
-                b'G' => 2,
-                b'U' | b'T' => 3,
-                _ => 4,
-            },
-        }
+        self.encode_lut()[b as usize]
     }
 
     #[inline]
     pub fn is_gap(b: u8) -> bool {
-        matches!(b, b'-' | b'.' | b'_')
+        IS_GAP_LUT[b as usize] != 0
+    }
+
+    /// Guess alphabet from a flat contiguous byte slice (matches `guess`).
+    pub fn guess_flat(data: &[u8]) -> Self {
+        Self::guess(&[data])
     }
 
     /// Guess alphabet from sequence bytes (matches standard nucleic fraction heuristic).

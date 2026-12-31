@@ -1021,6 +1021,14 @@ static void viterbi_dp_batch8_avx2(
     int32_t out_best_k[8]
 ) {
     const float neg_inf = -1.0e20f;
+    if (m_len <= 0) {
+        for (int s = 0; s < 8; ++s) {
+            out_scores[s] = neg_inf;
+            out_best_i[s] = 0;
+            out_best_k[s] = 1;
+        }
+        return;
+    }
     const size_t stride = (size_t)m_len + 1u;
     const size_t row_floats = stride * 8u;
     const size_t tb_row_stride = stride * 8u;
@@ -1048,9 +1056,15 @@ static void viterbi_dp_batch8_avx2(
     }
 
     const __m256i v_seq_lens = _mm256_loadu_si256((const __m256i *)seq_lens);
+    float best_score_arr[8];
+    int32_t best_i_arr[8];
+    int32_t best_k_arr[8];
+    for (int s = 0; s < 8; ++s) {
+        best_score_arr[s] = neg_inf;
+        best_i_arr[s] = 0;
+        best_k_arr[s] = 1;
+    }
     __m256 v_best_score = v_neginf;
-    __m256i v_best_i = v_zero;
-    __m256i v_best_k = v_one;
 
     for (int32_t i = 1; i <= max_len; ++i) {
         const uint8_t *ab = encoded_batch + (size_t)(i - 1) * 8u;
@@ -1058,7 +1072,6 @@ static void viterbi_dp_batch8_avx2(
         const size_t a4 = ab[4], a5 = ab[5], a6 = ab[6], a7 = ab[7];
 
         const __m256i v_active = _mm256_cmpgt_epi32(v_seq_lens, _mm256_set1_epi32(i - 1));
-        const __m256i v_i = _mm256_set1_epi32(i);
 
         uint8_t *tb_row = tb_batch + (size_t)i * tb_row_stride;
 
@@ -1066,16 +1079,63 @@ static void viterbi_dp_batch8_avx2(
         _mm256_storeu_ps(i_curr, v_neginf);
         _mm256_storeu_ps(d_curr, v_neginf);
 
-        __m256 v_mp_prev = v_neginf;
-        __m256 v_ip_prev = v_neginf;
-        __m256 v_dp_prev = v_neginf;
-        __m256 v_mc_prev = v_neginf;
-        __m256 v_dk_prev = v_neginf;
-
+        __m256 v_row_max = v_neginf;
         const float *em_ptr = emit_m_ka + (size_t)em_stride;
         const float *ei_ptr = emit_i_ka + (size_t)em_stride;
 
-        for (int32_t k = 1; k <= m_len; ++k) {
+        /* Hoisted k == 1 step (eliminates branch from inner loop). */
+        __m256 v_mp_prev = _mm256_loadu_ps(m_prev + 8u);
+        __m256 v_ip_prev = _mm256_loadu_ps(i_prev + 8u);
+        __m256 v_dp_prev = _mm256_loadu_ps(d_prev + 8u);
+        __m256 v_mc_prev;
+        __m256 v_dk_prev = v_neginf;
+        {
+            __m256 sm = _mm256_add_ps(v_neginf, _mm256_set1_ps(t_mm[0]));
+            __m256 si = _mm256_add_ps(v_neginf, _mm256_set1_ps(t_im[0]));
+            __m256 sd = _mm256_add_ps(v_neginf, _mm256_set1_ps(t_dm[0]));
+            __m256 best = sm;
+            __m256i src = v_zero;
+            __m256 m_i = _mm256_cmp_ps(si, best, _CMP_GT_OQ);
+            best = _mm256_blendv_ps(best, si, m_i);
+            src  = _mm256_blendv_epi8(src, v_one, _mm256_castps_si256(m_i));
+            __m256 m_d = _mm256_cmp_ps(sd, best, _CMP_GT_OQ);
+            best = _mm256_blendv_ps(best, sd, m_d);
+            src  = _mm256_blendv_epi8(src, v_two, _mm256_castps_si256(m_d));
+            __m256 m_e = _mm256_cmp_ps(v_entry, best, _CMP_GT_OQ);
+            best = _mm256_blendv_ps(best, v_entry, m_e);
+            src  = _mm256_blendv_epi8(src, v_thr, _mm256_castps_si256(m_e));
+
+            __m256 v_em = _mm256_set_ps(
+                em_ptr[a7], em_ptr[a6], em_ptr[a5], em_ptr[a4],
+                em_ptr[a3], em_ptr[a2], em_ptr[a1], em_ptr[a0]);
+            __m256 mc = _mm256_add_ps(best, v_em);
+            _mm256_storeu_ps(m_curr + 8u, mc);
+            v_row_max = _mm256_max_ps(v_row_max, mc);
+            v_mc_prev = mc;
+
+            __m256 im = _mm256_add_ps(v_mp_prev, _mm256_set1_ps(t_mi[1]));
+            __m256 ii = _mm256_add_ps(v_ip_prev, _mm256_set1_ps(t_ii[1]));
+            __m256 m_ii = _mm256_cmp_ps(ii, im, _CMP_GT_OQ);
+            __m256 v_ei = _mm256_set_ps(
+                ei_ptr[a7], ei_ptr[a6], ei_ptr[a5], ei_ptr[a4],
+                ei_ptr[a3], ei_ptr[a2], ei_ptr[a1], ei_ptr[a0]);
+            __m256 ic = _mm256_add_ps(_mm256_blendv_ps(im, ii, m_ii), v_ei);
+            _mm256_storeu_ps(i_curr + 8u, ic);
+            _mm256_storeu_ps(d_curr + 8u, v_neginf);
+
+            __m256i isrc = _mm256_blendv_epi8(v_zero, v_four, _mm256_castps_si256(m_ii));
+            __m256i packed = _mm256_or_si256(src, isrc);
+            __m256i p16 = _mm256_packus_epi32(packed, packed);
+            __m128i lo = _mm256_castsi256_si128(p16);
+            __m128i hi = _mm256_extracti128_si256(p16, 1);
+            __m128i p8 = _mm_packus_epi16(_mm_unpacklo_epi64(lo, hi), _mm_setzero_si128());
+            _mm_storel_epi64((__m128i *)(tb_row + 8u), p8);
+
+            em_ptr += em_stride;
+            ei_ptr += em_stride;
+        }
+
+        for (int32_t k = 2; k <= m_len; ++k) {
             const size_t k8 = (size_t)k * 8u;
 
             __m256 sm = _mm256_add_ps(v_mp_prev, _mm256_set1_ps(t_mm[k - 1]));
@@ -1102,6 +1162,7 @@ static void viterbi_dp_batch8_avx2(
                 em_ptr[a3], em_ptr[a2], em_ptr[a1], em_ptr[a0]);
             __m256 mc = _mm256_add_ps(best, v_em);
             _mm256_storeu_ps(m_curr + k8, mc);
+            v_row_max = _mm256_max_ps(v_row_max, mc);
 
             __m256 v_mp_k = _mm256_loadu_ps(m_prev + k8);
             __m256 v_ip_k = _mm256_loadu_ps(i_prev + k8);
@@ -1119,31 +1180,19 @@ static void viterbi_dp_batch8_avx2(
             __m256i isrc = _mm256_blendv_epi8(v_zero, v_four, _mm256_castps_si256(m_ii));
             __m256i packed = _mm256_or_si256(src, isrc);
 
-            if (k == 1) {
-                v_dk_prev = v_neginf;
-                _mm256_storeu_ps(d_curr + 8u, v_neginf);
-            } else {
-                __m256 dm = _mm256_add_ps(v_mc_prev, _mm256_set1_ps(t_md[k - 1]));
-                __m256 dd = _mm256_add_ps(v_dk_prev, _mm256_set1_ps(t_dd[k - 1]));
-                __m256 m_dd = _mm256_cmp_ps(dd, dm, _CMP_GT_OQ);
-                v_dk_prev = _mm256_blendv_ps(dm, dd, m_dd);
-                _mm256_storeu_ps(d_curr + k8, v_dk_prev);
-                __m256i dsrc = _mm256_blendv_epi8(v_zero, v_eight, _mm256_castps_si256(m_dd));
-                packed = _mm256_or_si256(packed, dsrc);
-            }
+            __m256 dm = _mm256_add_ps(v_mc_prev, _mm256_set1_ps(t_md[k - 1]));
+            __m256 dd = _mm256_add_ps(v_dk_prev, _mm256_set1_ps(t_dd[k - 1]));
+            __m256 m_dd = _mm256_cmp_ps(dd, dm, _CMP_GT_OQ);
+            v_dk_prev = _mm256_blendv_ps(dm, dd, m_dd);
+            _mm256_storeu_ps(d_curr + k8, v_dk_prev);
+            __m256i dsrc = _mm256_blendv_epi8(v_zero, v_eight, _mm256_castps_si256(m_dd));
+            packed = _mm256_or_si256(packed, dsrc);
 
             __m256i p16 = _mm256_packus_epi32(packed, packed);
             __m128i lo = _mm256_castsi256_si128(p16);
             __m128i hi = _mm256_extracti128_si256(p16, 1);
             __m128i p8 = _mm_packus_epi16(_mm_unpacklo_epi64(lo, hi), _mm_setzero_si128());
             _mm_storel_epi64((__m128i *)(tb_row + k8), p8);
-
-            __m256 m_gt = _mm256_and_ps(
-                _mm256_cmp_ps(mc, v_best_score, _CMP_GT_OQ),
-                _mm256_castsi256_ps(v_active));
-            v_best_score = _mm256_blendv_ps(v_best_score, mc, m_gt);
-            v_best_i = _mm256_blendv_epi8(v_best_i, v_i, _mm256_castps_si256(m_gt));
-            v_best_k = _mm256_blendv_epi8(v_best_k, _mm256_set1_epi32(k), _mm256_castps_si256(m_gt));
 
             v_mp_prev = v_mp_k;
             v_ip_prev = v_ip_k;
@@ -1153,15 +1202,40 @@ static void viterbi_dp_batch8_avx2(
             ei_ptr += em_stride;
         }
 
+        int improve_mask = _mm256_movemask_ps(_mm256_and_ps(
+            _mm256_cmp_ps(v_row_max, v_best_score, _CMP_GT_OQ),
+            _mm256_castsi256_ps(v_active)));
+        if (improve_mask != 0) {
+            for (int s = 0; s < 8; ++s) {
+                if ((improve_mask >> s) & 1) {
+                    float bs = best_score_arr[s];
+                    int32_t bk = best_k_arr[s];
+                    for (int32_t kb = 1; kb <= m_len; ++kb) {
+                        float v = m_curr[(size_t)kb * 8u + (size_t)s];
+                        if (v > bs) {
+                            bs = v;
+                            bk = kb;
+                        }
+                    }
+                    best_score_arr[s] = bs;
+                    best_i_arr[s] = i;
+                    best_k_arr[s] = bk;
+                }
+            }
+            v_best_score = _mm256_loadu_ps(best_score_arr);
+        }
+
         float *tmp;
         tmp = m_prev; m_prev = m_curr; m_curr = tmp;
         tmp = i_prev; i_prev = i_curr; i_curr = tmp;
         tmp = d_prev; d_prev = d_curr; d_curr = tmp;
     }
 
-    _mm256_storeu_ps(out_scores, v_best_score);
-    _mm256_storeu_si256((__m256i *)out_best_i, v_best_i);
-    _mm256_storeu_si256((__m256i *)out_best_k, v_best_k);
+    for (int s = 0; s < 8; ++s) {
+        out_scores[s] = best_score_arr[s];
+        out_best_i[s] = best_i_arr[s];
+        out_best_k[s] = best_k_arr[s];
+    }
 }
 #endif
 

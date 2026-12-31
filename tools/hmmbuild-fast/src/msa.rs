@@ -1,7 +1,8 @@
 /// Multiple sequence alignment parser supporting Stockholm (multi-MSA),
 /// aligned FASTA, and Clustal formats.
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -11,6 +12,414 @@ pub struct Msa {
     pub seqs: Vec<Vec<u8>>,
     pub rf: Option<Vec<u8>>,
     pub weights: Option<Vec<f64>>,
+}
+
+/// Compact contiguous row-major MSA (`data.len() == nseq * alen`) with zero per-sequence heap
+/// allocations and no unused sequence-name allocations.
+#[derive(Clone, Debug)]
+pub struct FlatMsa {
+    pub name: String,
+    pub nseq: usize,
+    pub alen: usize,
+    pub data: Vec<u8>,
+    pub rf: Option<Vec<u8>>,
+    pub weights: Option<Vec<f64>>,
+}
+
+impl FlatMsa {
+    #[inline]
+    pub fn nseq(&self) -> usize {
+        self.nseq
+    }
+
+    #[inline]
+    pub fn alen(&self) -> usize {
+        self.alen
+    }
+
+    pub fn from_msa(msa: &Msa) -> Self {
+        let nseq = msa.nseq();
+        let alen = msa.alen();
+        let mut data = Vec::with_capacity(nseq * alen);
+        for s in &msa.seqs {
+            data.extend_from_slice(s);
+        }
+        Self {
+            name: msa.name.clone(),
+            nseq,
+            alen,
+            data,
+            rf: msa.rf.clone(),
+            weights: msa.weights.clone(),
+        }
+    }
+}
+
+/// Streaming zero-name-allocation aligned FASTA reader producing a contiguous [`FlatMsa`].
+pub fn read_aligned_fasta_flat(path: &Path) -> Result<FlatMsa, String> {
+    let default_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed")
+        .to_string();
+    let file = File::open(path)
+        .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut data: Vec<u8> = Vec::with_capacity(file_len);
+    let mut nseq = 0usize;
+    let mut alen = 0usize;
+    let mut cur_len = 0usize;
+    let mut in_header = false;
+    let mut line_start = true;
+    let mut started = false;
+
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+        if buf.is_empty() {
+            break;
+        }
+        let buf_len = buf.len();
+        let mut idx = 0usize;
+
+        while idx < buf_len {
+            if in_header {
+                if let Some(rel) = buf[idx..].iter().position(|&b| b == b'\n') {
+                    in_header = false;
+                    line_start = true;
+                    idx += rel + 1;
+                } else {
+                    idx = buf_len;
+                }
+                continue;
+            }
+            if line_start {
+                let b = buf[idx];
+                if b == b'>' {
+                    if started {
+                        if nseq == 1 {
+                            alen = cur_len;
+                        } else if cur_len != alen {
+                            return Err(format!(
+                                "aligned FASTA length mismatch at seq {}: {} != {alen}",
+                                nseq, cur_len
+                            ));
+                        }
+                    }
+                    started = true;
+                    nseq += 1;
+                    cur_len = 0;
+                    in_header = true;
+                    line_start = false;
+                    idx += 1;
+                    continue;
+                }
+                if b.is_ascii_whitespace() {
+                    idx += 1;
+                    continue;
+                }
+                if !started {
+                    // Skip non-header leading bytes before first '>' (matches parse_aligned_fasta).
+                    if let Some(rel) = buf[idx..].iter().position(|&b| b == b'\n') {
+                        idx += rel + 1;
+                        line_start = true;
+                    } else {
+                        idx = buf_len;
+                    }
+                    continue;
+                }
+                line_start = false;
+            }
+
+            let seg = &buf[idx..];
+            let (line_end, hit_nl) = match seg.iter().position(|&b| b == b'\n') {
+                Some(rel) => (rel, true),
+                None => (seg.len(), false),
+            };
+            let mut line = &seg[..line_end];
+            while let Some(&last) = line.last() {
+                if last.is_ascii_whitespace() {
+                    line = &line[..line.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            // Fast path: all bytes > ' ' guarantees zero ASCII whitespace (auto-vectorizable).
+            if !line.iter().any(|&b| b <= b' ') {
+                data.extend_from_slice(line);
+                cur_len += line.len();
+            } else {
+                for &b in line {
+                    if !b.is_ascii_whitespace() {
+                        data.push(b);
+                        cur_len += 1;
+                    }
+                }
+            }
+            idx += if hit_nl { line_end + 1 } else { line_end };
+            if hit_nl {
+                line_start = true;
+            }
+        }
+        reader.consume(buf_len);
+    }
+
+    if nseq == 0 {
+        return Err("empty FASTA alignment".to_string());
+    }
+    if nseq == 1 {
+        alen = cur_len;
+    } else if cur_len != alen {
+        return Err(format!(
+            "aligned FASTA length mismatch at seq {}: {} != {alen}",
+            nseq, cur_len
+        ));
+    }
+
+    Ok(FlatMsa {
+        name: default_name,
+        nseq,
+        alen,
+        data,
+        rf: None,
+        weights: None,
+    })
+}
+
+/// Detect MSA format from the first non-empty line of a file without reading the entire file.
+pub fn detect_file_format(path: &Path) -> Result<String, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(8192, file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read MSA '{}': {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("# STOCKHOLM") {
+            return Ok("stockholm".to_string());
+        }
+        if t.starts_with('>') {
+            return Ok("fasta".to_string());
+        }
+        if t.starts_with("CLUSTAL") || t.starts_with("MUSCLE") || t.starts_with("PROBCONS") {
+            return Ok("clustal".to_string());
+        }
+        break;
+    }
+    Ok("fasta".to_string())
+}
+
+/// Split raw Stockholm file bytes into per-MSA record slices delimited by `//` lines.
+pub fn split_stockholm_blocks(data: &[u8]) -> Vec<&[u8]> {
+    let mut blocks = Vec::new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    let len = data.len();
+
+    while pos < len {
+        let line_end = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|r| pos + r)
+            .unwrap_or(len);
+        let mut s = pos;
+        let mut e = line_end;
+        while s < e && data[s].is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && data[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        let next_pos = if line_end < len { line_end + 1 } else { len };
+        if e - s == 2 && data[s] == b'/' && data[s + 1] == b'/' {
+            let blk = &data[start..pos];
+            if blk.iter().any(|&b| !b.is_ascii_whitespace()) {
+                blocks.push(blk);
+            }
+            start = next_pos;
+        }
+        pos = next_pos;
+    }
+    if start < len && data[start..].iter().any(|&b| !b.is_ascii_whitespace()) {
+        blocks.push(&data[start..]);
+    }
+    blocks
+}
+
+#[inline]
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[inline]
+fn split_first_two_tokens(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0usize;
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let s1 = i;
+    while i < s.len() && !s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == s1 {
+        return None;
+    }
+    let tok1 = &s[s1..i];
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let s2 = i;
+    while i < s.len() && !s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == s2 {
+        return None;
+    }
+    Some((tok1, &s[s2..i]))
+}
+
+/// Fast zero-name-allocation parser for one Stockholm MSA block into [`FlatMsa`].
+/// Uses borrowed `&[u8]` name keys plus a sequential interleaved-block cursor that avoids
+/// `HashMap` lookups on blocks 2..N of standard wrapped Stockholm alignments.
+pub fn parse_stockholm_block_flat(block: &[u8], default_name: &str) -> Result<Option<FlatMsa>, String> {
+    let mut name_order: Vec<&[u8]> = Vec::new();
+    let mut name_idx: HashMap<&[u8], usize> = HashMap::new();
+    let mut seqs: Vec<Vec<u8>> = Vec::new();
+    let mut wt_map: HashMap<&[u8], f64> = HashMap::new();
+    let mut rf: Vec<u8> = Vec::new();
+    let mut msa_name: Option<String> = None;
+    let mut block_cursor = 0usize;
+
+    let mut pos = 0usize;
+    let len = block.len();
+    while pos < len {
+        let line_end = block[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|r| pos + r)
+            .unwrap_or(len);
+        let line = trim_ascii_bytes(&block[pos..line_end]);
+        pos = if line_end < len { line_end + 1 } else { len };
+
+        if line.is_empty() {
+            block_cursor = 0;
+            continue;
+        }
+        if line[0] == b'#' {
+            if let Some(rest) = line.strip_prefix(b"#=GF ID") {
+                let id = trim_ascii_bytes(rest);
+                if !id.is_empty() {
+                    msa_name = Some(String::from_utf8_lossy(id).into_owned());
+                }
+            } else if let Some(rest) = line.strip_prefix(b"#=GS") {
+                if let Some((sname, after)) = split_first_two_tokens(rest) {
+                    if after == b"WT" {
+                        // Find third token after "WT"
+                        let rest_str = std::str::from_utf8(rest).unwrap_or("");
+                        let mut parts = rest_str.split_whitespace();
+                        if let (Some(_), Some("WT"), Some(val)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            if let Ok(w) = val.parse::<f64>() {
+                                wt_map.insert(sname, w);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix(b"#=GC RF") {
+                rf.extend_from_slice(trim_ascii_bytes(rest));
+            }
+            continue;
+        }
+
+        let Some((name, seq_chunk)) = split_first_two_tokens(line) else {
+            continue;
+        };
+
+        // Fast O(1) cursor check for interleaved Stockholm blocks (same sequence order each block).
+        if block_cursor < name_order.len() && name_order[block_cursor] == name {
+            seqs[block_cursor].extend_from_slice(seq_chunk);
+            block_cursor += 1;
+            continue;
+        }
+
+        if let Some(&idx) = name_idx.get(name) {
+            seqs[idx].extend_from_slice(seq_chunk);
+            block_cursor = idx + 1;
+        } else {
+            let idx = name_order.len();
+            name_order.push(name);
+            name_idx.insert(name, idx);
+            let mut v = Vec::with_capacity(seq_chunk.len().max(256));
+            v.extend_from_slice(seq_chunk);
+            seqs.push(v);
+            block_cursor = idx + 1;
+        }
+    }
+
+    if seqs.is_empty() {
+        return Ok(None);
+    }
+
+    let nseq = seqs.len();
+    let alen = seqs[0].len();
+    let mut data = Vec::with_capacity(nseq * alen);
+    for (i, s) in seqs.iter().enumerate() {
+        if s.len() != alen {
+            let nm = String::from_utf8_lossy(name_order[i]);
+            return Err(format!(
+                "Stockholm alignment length mismatch for '{nm}': {} != {alen}",
+                s.len()
+            ));
+        }
+        data.extend_from_slice(s);
+    }
+
+    let weights = if wt_map.len() == nseq {
+        Some(
+            name_order
+                .iter()
+                .map(|nm| *wt_map.get(nm).unwrap_or(&1.0))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    Ok(Some(FlatMsa {
+        name: msa_name.unwrap_or_else(|| default_name.to_string()),
+        nseq,
+        alen,
+        data,
+        rf: if rf.is_empty() { None } else { Some(rf) },
+        weights,
+    }))
 }
 
 impl Msa {
