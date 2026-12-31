@@ -9,8 +9,14 @@ use std::io::Read;
 
 #[derive(Default, Clone, Debug)]
 pub struct SeqBatch {
-    pub names: Vec<String>,
-    pub descs: Vec<String>,
+    /// Concatenated sequence names (one contiguous UTF-8 arena; zero per-sequence heap allocs).
+    pub name_data: String,
+    /// Byte offsets into `name_data` (length = `n() + 1` once populated, or empty when empty).
+    pub name_off: Vec<usize>,
+    /// Concatenated sequence descriptions (one contiguous UTF-8 arena).
+    pub desc_data: String,
+    /// Byte offsets into `desc_data` (length = `n() + 1` once populated, or empty when empty).
+    pub desc_off: Vec<usize>,
     pub off: Vec<usize>,
     pub len: Vec<usize>,
     pub dsq: Vec<u8>,
@@ -19,8 +25,17 @@ pub struct SeqBatch {
 }
 
 impl SeqBatch {
+    #[inline]
     pub fn n(&self) -> usize {
-        self.names.len()
+        self.len.len()
+    }
+    #[inline]
+    pub fn name(&self, i: usize) -> &str {
+        &self.name_data[self.name_off[i]..self.name_off[i + 1]]
+    }
+    #[inline]
+    pub fn desc(&self, i: usize) -> &str {
+        &self.desc_data[self.desc_off[i]..self.desc_off[i + 1]]
     }
     /// 1-indexed digital sequence with sentinels at 0 and L+1.
     #[inline]
@@ -31,8 +46,12 @@ impl SeqBatch {
         self.len.iter().sum()
     }
     fn clear(&mut self) {
-        self.names.clear();
-        self.descs.clear();
+        self.name_data.clear();
+        self.name_off.clear();
+        self.name_off.push(0);
+        self.desc_data.clear();
+        self.desc_off.clear();
+        self.desc_off.push(0);
         self.off.clear();
         self.len.clear();
         self.dsq.clear();
@@ -43,6 +62,7 @@ impl SeqBatch {
 pub struct FastaReader {
     src: Box<dyn Read + Send>,
     buf: Vec<u8>,
+    hdr: Vec<u8>,
     pos: usize,
     end: usize,
     eof: bool,
@@ -71,7 +91,7 @@ impl FastaReader {
             }
             Box::new(f)
         };
-        Ok(FastaReader { src, buf: vec![0; 1 << 22], pos: 0, end: 0, eof: false, path: path.to_string(), line: 1, nread: 0, started: false })
+        Ok(FastaReader { src, buf: vec![0; 1 << 22], hdr: Vec::with_capacity(256), pos: 0, end: 0, eof: false, path: path.to_string(), line: 1, nread: 0, started: false })
     }
 
     #[inline]
@@ -147,8 +167,8 @@ impl FastaReader {
                 }
             }
             self.started = true;
-            // header line
-            let mut hdr: Vec<u8> = Vec::with_capacity(128);
+            // header line (reuses self.hdr buffer; zero per-sequence heap allocs)
+            self.hdr.clear();
             loop {
                 match self.peek()? {
                     None => break,
@@ -164,21 +184,25 @@ impl FastaReader {
                         let nl = self.buf[s..e].iter().position(|&c| c == b'\n');
                         match nl {
                             Some(p) => {
-                                hdr.extend_from_slice(&self.buf[s..s + p]);
+                                self.hdr.extend_from_slice(&self.buf[s..s + p]);
                                 self.pos = s + p;
                             }
                             None => {
-                                hdr.extend_from_slice(&self.buf[s..e]);
+                                self.hdr.extend_from_slice(&self.buf[s..e]);
                                 self.pos = e;
                             }
                         }
                     }
                 }
             }
-            let (name, desc) = parse_header(&hdr);
-            if name.is_empty() {
+            let (ns, ne, ds, de) = parse_header_spans(&self.hdr);
+            if ns == ne {
                 return Err(SeqError(format!("Parse failed (sequence file {}):\nLine {}: no FASTA name found", self.path, self.line - 1)));
             }
+            push_lossy_utf8(&mut batch.name_data, &self.hdr[ns..ne]);
+            batch.name_off.push(batch.name_data.len());
+            push_lossy_utf8(&mut batch.desc_data, &self.hdr[ds..de]);
+            batch.desc_off.push(batch.desc_data.len());
             // residues until next '>' at line start or EOF
             let start = batch.dsq.len();
             let mut at_line_start = true;
@@ -224,8 +248,6 @@ impl FastaReader {
             batch.dsq.push(SENTINEL);
             batch.off.push(start - 1);
             batch.len.push(l);
-            batch.names.push(name);
-            batch.descs.push(desc);
             nres += l;
             self.nread += 1;
         }
@@ -235,7 +257,8 @@ impl FastaReader {
 
 /// Easel header_fasta(): name = up to first whitespace; desc = rest of line after
 /// spaces/tabs, cut at CR or ctrl-A.
-fn parse_header(h: &[u8]) -> (String, String) {
+#[inline]
+fn parse_header_spans(h: &[u8]) -> (usize, usize, usize, usize) {
     let mut i = 0;
     while i < h.len() && (h[i] == b' ' || h[i] == b'\t') {
         i += 1;
@@ -244,7 +267,7 @@ fn parse_header(h: &[u8]) -> (String, String) {
     while i < h.len() && !h[i].is_ascii_whitespace() {
         i += 1;
     }
-    let name = String::from_utf8_lossy(&h[ns..i]).into_owned();
+    let ne = i;
     while i < h.len() && (h[i] == b' ' || h[i] == b'\t') {
         i += 1;
     }
@@ -252,8 +275,16 @@ fn parse_header(h: &[u8]) -> (String, String) {
     while i < h.len() && h[i] != b'\r' && h[i] != 1 && h[i] != b'\n' {
         i += 1;
     }
-    let desc = String::from_utf8_lossy(&h[ds..i]).into_owned();
-    (name, desc)
+    (ns, ne, ds, i)
+}
+
+#[inline]
+fn push_lossy_utf8(dst: &mut String, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        dst.push_str(s);
+    } else {
+        dst.push_str(&String::from_utf8_lossy(bytes));
+    }
 }
 
 /// Read a whole FASTA file into one batch (used for small query sets).
@@ -262,4 +293,44 @@ pub fn read_all(path: &str) -> Result<SeqBatch, SeqError> {
     let mut b = SeqBatch::default();
     r.read_batch(&mut b, usize::MAX, usize::MAX)?;
     Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seqbatch_flat_arena_roundtrip_and_reuse() {
+        let mut fa = Vec::new();
+        fa.extend_from_slice(b">seq1   alpha description\x01ignored\r\nACDEFGHIK\n");
+        fa.extend_from_slice(b">seq2\nLMNPQRSTVWY\n");
+        fa.extend_from_slice(b">seq3 bad\xffutf8\nACDE\n");
+        let mut rdr = FastaReader {
+            src: Box::new(std::io::Cursor::new(fa)),
+            buf: vec![0; 64],
+            hdr: Vec::with_capacity(16),
+            pos: 0,
+            end: 0,
+            eof: false,
+            path: "mem.fa".into(),
+            line: 1,
+            nread: 0,
+            started: false,
+        };
+        let mut b = SeqBatch::default();
+        assert!(rdr.read_batch(&mut b, 10, 2).unwrap());
+        assert_eq!(b.n(), 2);
+        assert_eq!(b.name(0), "seq1");
+        assert_eq!(b.desc(0), "alpha description");
+        assert_eq!(b.name(1), "seq2");
+        assert_eq!(b.desc(1), "");
+        assert_eq!(b.len, vec![9, 11]);
+        // Reuse the same SeqBatch across batches
+        assert!(rdr.read_batch(&mut b, 100, 10).unwrap());
+        assert_eq!(b.n(), 1);
+        assert_eq!(b.first_index, 2);
+        assert_eq!(b.name(0), "seq3");
+        assert_eq!(b.desc(0), "bad\u{FFFD}utf8");
+        assert!(!rdr.read_batch(&mut b, 100, 10).unwrap());
+    }
 }

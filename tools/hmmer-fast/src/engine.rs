@@ -222,7 +222,7 @@ impl Engine {
                             let l = batch.len[s];
                             bg.set_length(l);
                             fb.reconfig_length(l);
-                            let desc = &batch.descs[s];
+                            let desc = batch.desc(s);
                             let mut zcfg;
                             let pcfg = if cfg.z_set_by_option {
                                 cfg
@@ -240,9 +240,9 @@ impl Engine {
                                 &ctx.gm,
                                 bg,
                                 pcfg,
-                                &batch.names[s],
+                                batch.name(s),
                                 None,
-                                if desc.is_empty() { None } else { Some(desc.as_str()) },
+                                if desc.is_empty() { None } else { Some(desc) },
                                 batch.dsq(s),
                                 l,
                                 sv.nullsc,
@@ -317,7 +317,7 @@ impl Engine {
                                 let l = batch.len[s];
                                 bg.set_length(l);
                                 fb.reconfig_length(l);
-                                let desc = &batch.descs[s];
+                                let desc = batch.desc(s);
                                 let mut zcfg;
                                 let pcfg = if cfg.z_set_by_option {
                                     cfg
@@ -335,9 +335,9 @@ impl Engine {
                                     &ctx.gm,
                                     &bg,
                                     pcfg,
-                                    &batch.names[s],
+                                    batch.name(s),
                                     None,
-                                    if desc.is_empty() { None } else { Some(desc.as_str()) },
+                                    if desc.is_empty() { None } else { Some(desc) },
                                     batch.dsq(s),
                                     l,
                                     sv.nullsc,
@@ -358,7 +358,7 @@ impl Engine {
                                 let l = batch.len[s];
                                 bg.set_length(l);
                                 fb.reconfig_length(l);
-                                let desc = &batch.descs[s];
+                                let desc = batch.desc(s);
                                 let mut zcfg;
                                 let pcfg = if cfg.z_set_by_option {
                                     cfg
@@ -376,9 +376,9 @@ impl Engine {
                                     &ctx.gm,
                                     &bg,
                                     pcfg,
-                                    &batch.names[s],
+                                    batch.name(s),
                                     None,
-                                    if desc.is_empty() { None } else { Some(desc.as_str()) },
+                                    if desc.is_empty() { None } else { Some(desc) },
                                     batch.dsq(s),
                                     l,
                                     sv.nullsc,
@@ -502,7 +502,7 @@ fn run_post_task(
         let l = batch.len[s];
         bg.set_length(l);
         fb.reconfig_length(l);
-        let desc = &batch.descs[s];
+        let desc = batch.desc(s);
         let zcfg;
         let pcfg = if cfg.z_set_by_option { cfg } else { zcfg = running_z(cfg, ctx, seq_index_base + s); &zcfg };
         let ti = if crate::prof::enabled() { Some(std::time::Instant::now()) } else { None };
@@ -512,9 +512,9 @@ fn run_post_task(
             &ctx.gm,
             bg,
             pcfg,
-            &batch.names[s],
+            batch.name(s),
             None,
-            if desc.is_empty() { None } else { Some(desc.as_str()) },
+            if desc.is_empty() { None } else { Some(desc) },
             batch.dsq(s),
             l,
             sv.nullsc,
