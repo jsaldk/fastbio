@@ -493,3 +493,225 @@ fn test_even_k_palindrome_deletion_and_determinism() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_edge_coverage_exceeds_u16_max() {
+    let base = std::env::temp_dir().join(format!("idba_fast_cov65536_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let fa_path = base.join("cov65536.fa");
+    let mut fa = String::with_capacity(65_536 * 22);
+    for i in 0..65_536usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(fa, ">r{}\nACGGTAGCTAAC", i);
+    }
+    std::fs::write(&fa_path, fa).unwrap();
+
+    let out1 = base.join("out1");
+    let out4 = base.join("out4");
+    for (out, t) in [(&out1, 1usize), (&out4, 4usize)] {
+        run_idba_ud(&IdbaConfig {
+            read_path: fa_path.to_string_lossy().into(),
+            long_read_path: None,
+            out_dir: out.to_string_lossy().into(),
+            mink: 11,
+            maxk: 11,
+            step: 1,
+            min_count: 2,
+            min_support: 1,
+            seed_kmer: 11,
+            min_contig: 12,
+            similar: 0.95,
+            min_pairs: 3,
+            no_bubble: false,
+            no_coverage: false,
+            num_threads: t,
+            device: DeviceMode::Cpu,
+        })
+        .unwrap();
+    }
+
+    let c1 = std::fs::read_to_string(out1.join("contig.fa")).unwrap();
+    let c4 = std::fs::read_to_string(out4.join("contig.fa")).unwrap();
+    assert_eq!(c1, c4, "1t vs 4t high-coverage contig.fa mismatch");
+    assert!(
+        c1.contains("length_12 read_count_65536"),
+        "expected read_count_65536 without u16 saturation, got:\n{}",
+        c1
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_isolated_cycle_polya_emits_closing_edge() {
+    let base = std::env::temp_dir().join(format!("idba_fast_cycle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let fa_path = base.join("polya.fa");
+    let mut fa = String::new();
+    for i in 0..10usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(fa, ">a{}\nAAAAAAAAAAAA", i);
+    }
+    std::fs::write(&fa_path, fa).unwrap();
+
+    let out1 = base.join("out1");
+    let out4 = base.join("out4");
+    for (out, t) in [(&out1, 1usize), (&out4, 4usize)] {
+        run_idba_ud(&IdbaConfig {
+            read_path: fa_path.to_string_lossy().into(),
+            long_read_path: None,
+            out_dir: out.to_string_lossy().into(),
+            mink: 11,
+            maxk: 11,
+            step: 1,
+            min_count: 2,
+            min_support: 1,
+            seed_kmer: 11,
+            min_contig: 12,
+            similar: 0.95,
+            min_pairs: 3,
+            no_bubble: false,
+            no_coverage: false,
+            num_threads: t,
+            device: DeviceMode::Cpu,
+        })
+        .unwrap();
+    }
+
+    let c1 = std::fs::read_to_string(out1.join("contig.fa")).unwrap();
+    let c4 = std::fs::read_to_string(out4.join("contig.fa")).unwrap();
+    assert_eq!(c1, c4);
+    let headers: Vec<&str> = c1.lines().filter(|l| l.starts_with('>')).collect();
+    assert_eq!(headers.len(), 1, "expected 1 poly-A cycle contig, got:\n{}", c1);
+    assert!(
+        c1.contains("length_12 read_count_10\nAAAAAAAAAAAA\n"),
+        "unexpected poly-A contig output:\n{}",
+        c1
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sequential_plain_fifo_merge_no_deadlock() {
+    use std::io::Write;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let base = std::env::temp_dir().join(format!("idba_fast_plain_fifo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let mut big_fq1 = Vec::with_capacity(340_000);
+    let mut big_fq2 = Vec::with_capacity(340_000);
+    let n_reads = 4200usize;
+    for idx in 0..n_reads {
+        use std::fmt::Write as _;
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        let _ = writeln!(s1, "@pf{idx}/1\nACGTACGTACGTACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII");
+        let _ = writeln!(s2, "@pf{idx}/2\nTGCATGCATGCATGCATGCATGCATGCATGCA\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII");
+        big_fq1.extend_from_slice(s1.as_bytes());
+        big_fq2.extend_from_slice(s2.as_bytes());
+    }
+    assert!(big_fq1.len() >= 300 * 1024 && big_fq2.len() >= 300 * 1024);
+
+    for reverse_order in [false, true] {
+        let f1 = base.join(format!("r1_{}.fifo", reverse_order));
+        let f2 = base.join(format!("r2_{}.fifo", reverse_order));
+        let out_fa = base.join(format!("out_{}.fa", reverse_order));
+        assert!(Command::new("mkfifo").arg(&f1).status().unwrap().success());
+        assert!(Command::new("mkfifo").arg(&f2).status().unwrap().success());
+
+        let (p_first, d_first, p_second, d_second) = if reverse_order {
+            (f2.clone(), big_fq2.clone(), f1.clone(), big_fq1.clone())
+        } else {
+            (f1.clone(), big_fq1.clone(), f2.clone(), big_fq2.clone())
+        };
+        let prod = std::thread::spawn(move || {
+            {
+                let mut w = std::fs::OpenOptions::new().write(true).open(&p_first).unwrap();
+                w.write_all(&d_first).unwrap();
+                w.flush().unwrap();
+            }
+            {
+                let mut w = std::fs::OpenOptions::new().write(true).open(&p_second).unwrap();
+                w.write_all(&d_second).unwrap();
+                w.flush().unwrap();
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let s1 = f1.to_string_lossy().into_owned();
+        let s2 = f2.to_string_lossy().into_owned();
+        let sout = out_fa.to_string_lossy().into_owned();
+        let cons = std::thread::spawn(move || {
+            let res = seqio::run_fq2fa(true, false, false, &[s1, s2], &sout);
+            let _ = tx.send(res);
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("sequential 300 KiB plain FIFO fq2fa --merge deadlocked")
+            .unwrap();
+        prod.join().unwrap();
+        cons.join().unwrap();
+
+        let text = std::fs::read_to_string(&out_fa).unwrap();
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with('>')).count(),
+            n_reads * 2
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_min_count_zero_ignores_empty_slots() {
+    let mut short_lib = ReadLib::new();
+    short_lib.push_ascii(b"ACGT");
+    assert!(count_edges_cpu(&short_lib, &[], 11, 0, 1).is_empty());
+    assert!(count_edges_cpu(&short_lib, &[], 11, 0, 4).is_empty());
+
+    let base = std::env::temp_dir().join(format!("idba_fast_mincnt0_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let fa_path = base.join("single.fa");
+    std::fs::write(&fa_path, ">r0\nACGGTAGCTAAC\n").unwrap();
+    let out1 = base.join("out1");
+    let out4 = base.join("out4");
+    for (out, t) in [(&out1, 1usize), (&out4, 4usize)] {
+        run_idba_ud(&IdbaConfig {
+            read_path: fa_path.to_string_lossy().into(),
+            long_read_path: None,
+            out_dir: out.to_string_lossy().into(),
+            mink: 11,
+            maxk: 11,
+            step: 1,
+            min_count: 0,
+            min_support: 1,
+            seed_kmer: 11,
+            min_contig: 12,
+            similar: 0.95,
+            min_pairs: 3,
+            no_bubble: false,
+            no_coverage: false,
+            num_threads: t,
+            device: DeviceMode::Cpu,
+        })
+        .unwrap();
+    }
+    let c1 = std::fs::read_to_string(out1.join("contig.fa")).unwrap();
+    let c4 = std::fs::read_to_string(out4.join("contig.fa")).unwrap();
+    assert_eq!(c1, c4);
+    assert_eq!(c1.lines().filter(|l| l.starts_with('>')).count(), 1);
+    assert!(c1.contains("length_12 read_count_1\n"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

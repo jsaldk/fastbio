@@ -107,6 +107,9 @@ impl<K: KmerKey> FlatCountTable<K> {
 
     #[inline(always)]
     fn insert_max(&mut self, key: K, weight: u32) {
+        if weight == 0 {
+            return;
+        }
         if self.len * 10 >= self.keys.len() * 7 {
             self.grow();
         }
@@ -132,7 +135,7 @@ impl<K: KmerKey> FlatCountTable<K> {
     fn drain_filtered(self, min_count: u32) -> Vec<(K, u32)> {
         let mut out = Vec::with_capacity(self.len);
         for (k, c) in self.keys.into_iter().zip(self.counts.into_iter()) {
-            if c >= min_count {
+            if c > 0 && c >= min_count {
                 out.push((k, c));
             }
         }
@@ -745,13 +748,13 @@ fn merge_sorted_edges_typed<K: KmerKey>(a: Vec<(K, u32)>, b: Vec<(K, u32)>) -> V
 struct HalfEdge<K: KmerKey> {
     key: K,
     slot: u8,
-    cnt: u16,
+    cnt: u32,
 }
 
 /// One L2/L3-cache-friendly shard of the canonical bidirected de Bruijn graph.
 struct DbgShard<K: KmerKey> {
     keys: Vec<K>,
-    edges: Vec<[u16; 8]>,
+    edges: Vec<[u32; 8]>,
     ht: Vec<u32>,
     ht_mask: usize,
 }
@@ -792,7 +795,7 @@ impl<K: KmerKey> DbgShard<K> {
             let idx = self.ht[slot];
             if idx == EMPTY {
                 let new_id = self.keys.len() as u32;
-                let mut e = [0u16; 8];
+                let mut e = [0u32; 8];
                 e[he.slot as usize] = he.cnt;
                 self.keys.push(he.key);
                 self.edges.push(e);
@@ -893,20 +896,19 @@ impl<K: KmerKey> ShardedDbg<K> {
             let mut total_e = 0usize;
             for cs in count_shards {
                 for (can, cnt) in cs.keys.into_iter().zip(cs.counts.into_iter()) {
-                    if cnt < min_count {
+                    if cnt == 0 || cnt < min_count {
                         continue;
                     }
                     total_e += 1;
-                    let cnt16 = cnt.min(u16::MAX as u32) as u16;
                     let rc_edge = can.revcomp(k + 1);
                     let u_raw = can.edge_prefix();
                     let u_rc = rc_edge.edge_suffix(k);
                     let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
                     let u_base = can.last_base();
                     let usi = shard_of_hash(u_can.fast_hash());
-                    owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
+                    owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt });
                     if u_raw == u_rc {
-                        owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+                        owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt });
                     }
 
                     if rc_edge != can {
@@ -915,9 +917,9 @@ impl<K: KmerKey> ShardedDbg<K> {
                         let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
                         let v_base = revcomp_base(can.first_base(k + 1));
                         let vsi = shard_of_hash(v_can.fast_hash());
-                        owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
+                        owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt });
                         if v_raw == v_rc {
-                            owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                            owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt });
                         }
                     }
                 }
@@ -950,23 +952,22 @@ impl<K: KmerKey> ShardedDbg<K> {
                     let mut local_e = 0usize;
                     for cs in g {
                         for (can, cnt) in cs.keys.into_iter().zip(cs.counts.into_iter()) {
-                            if cnt < min_count {
+                            if cnt == 0 || cnt < min_count {
                                 continue;
                             }
                             local_e += 1;
-                            let cnt16 = cnt.min(u16::MAX as u32) as u16;
                             let rc_edge = can.revcomp(k + 1);
                             let u_raw = can.edge_prefix();
                             let u_rc = rc_edge.edge_suffix(k);
                             let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
                             let u_base = can.last_base();
                             let usi = shard_of_hash(u_can.fast_hash());
-                            bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
+                            bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt });
                             if bufs[usi].len() == bufs[usi].capacity() {
                                 flush_he_buf(&dbg_ref[usi], &mut bufs[usi]);
                             }
                             if u_raw == u_rc {
-                                bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+                                bufs[usi].push(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt });
                                 if bufs[usi].len() == bufs[usi].capacity() {
                                     flush_he_buf(&dbg_ref[usi], &mut bufs[usi]);
                                 }
@@ -978,12 +979,12 @@ impl<K: KmerKey> ShardedDbg<K> {
                                 let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
                                 let v_base = revcomp_base(can.first_base(k + 1));
                                 let vsi = shard_of_hash(v_can.fast_hash());
-                                bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
+                                bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt });
                                 if bufs[vsi].len() == bufs[vsi].capacity() {
                                     flush_he_buf(&dbg_ref[vsi], &mut bufs[vsi]);
                                 }
                                 if v_raw == v_rc {
-                                    bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                                    bufs[vsi].push(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt });
                                     if bufs[vsi].len() == bufs[vsi].capacity() {
                                         flush_he_buf(&dbg_ref[vsi], &mut bufs[vsi]);
                                     }
@@ -1027,16 +1028,18 @@ impl<K: KmerKey> ShardedDbg<K> {
             .map(|_| DbgShard::with_capacity(est_per_shard))
             .collect();
         for (can, cnt) in edges_in {
-            let cnt16 = cnt.min(u16::MAX as u32) as u16;
+            if cnt == 0 {
+                continue;
+            }
             let rc_edge = can.revcomp(k + 1);
             let u_raw = can.edge_prefix();
             let u_rc = rc_edge.edge_suffix(k);
             let (u_can, u_fwd) = u_raw.canonical_with_rc(u_rc);
             let u_base = can.last_base();
             let usi = shard_of_hash(u_can.fast_hash());
-            owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt: cnt16 });
+            owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 0 } else { 4 }) + u_base, cnt });
             if u_raw == u_rc {
-                owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt: cnt16 });
+                owned[usi].add_half_edge(HalfEdge { key: u_can, slot: (if u_fwd { 4 } else { 0 }) + u_base, cnt });
             }
             if rc_edge != can {
                 let v_raw = can.edge_suffix(k);
@@ -1044,9 +1047,9 @@ impl<K: KmerKey> ShardedDbg<K> {
                 let (v_can, v_fwd) = v_raw.canonical_with_rc(v_rc);
                 let v_base = revcomp_base(can.first_base(k + 1));
                 let vsi = shard_of_hash(v_can.fast_hash());
-                owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt: cnt16 });
+                owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 0 } else { 4 }) + v_base, cnt });
                 if v_raw == v_rc {
-                    owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt: cnt16 });
+                    owned[vsi].add_half_edge(HalfEdge { key: v_can, slot: (if !v_fwd { 4 } else { 0 }) + v_base, cnt });
                 }
             }
         }
@@ -1087,7 +1090,7 @@ impl<K: KmerKey> ShardedDbg<K> {
     }
 
     #[inline(always)]
-    fn first_base(&self, si: usize, li: usize, fwd: bool) -> (u8, u16) {
+    fn first_base(&self, si: usize, li: usize, fwd: bool) -> (u8, u32) {
         let e = &self.shards[si].edges[li];
         let off = if fwd { 0 } else { 4 };
         for b in 0..4usize {
@@ -1149,13 +1152,13 @@ impl<K: KmerKey> ShardedDbg<K> {
                     if deg < 2 {
                         continue;
                     }
-                    let max_c = c0.max(c1).max(c2).max(c3) as u32;
+                    let max_c = c0.max(c1).max(c2).max(c3);
                     if max_c < 8 {
                         continue;
                     }
                     let thresh = (max_c / 8).max(min_count);
                     for b in 0..4u8 {
-                        let c = e[off + b as usize] as u32;
+                        let c = e[off + b as usize];
                         if c > 0 && c < thresh && c <= 16 {
                             to_remove.push((si, li, fwd, b));
                         }
@@ -1177,7 +1180,7 @@ impl<K: KmerKey> ShardedDbg<K> {
 struct UEdge {
     to: u32,
     to_fwd: bool,
-    cnt: u16,
+    cnt: u32,
 }
 
 #[derive(Clone)]
@@ -1250,7 +1253,7 @@ impl UnitigGraph {
                 }
 
                 let uid = nodes.len() as u32;
-                let mut kmer_seq: Vec<(usize, usize, bool, u16)> = vec![(start_si, start_li, true, 0)];
+                let mut kmer_seq: Vec<(usize, usize, bool, u32)> = vec![(start_si, start_li, true, 0)];
                 node_of[start_si][start_li] = uid;
                 node_fwd[start_si][start_li] = true;
 
@@ -1281,7 +1284,7 @@ impl UnitigGraph {
                     }
                 }
 
-                let mut prefix: Vec<(usize, usize, bool, u16)> = Vec::new();
+                let mut prefix: Vec<(usize, usize, bool, u32)> = Vec::new();
                 if in_d == 1 {
                     let mut csi = start_si;
                     let mut cli = start_li;
@@ -1309,7 +1312,7 @@ impl UnitigGraph {
                     }
                 }
 
-                let mut full: Vec<(usize, usize, bool, u16)> =
+                let mut full: Vec<(usize, usize, bool, u32)> =
                     Vec::with_capacity(prefix.len() + kmer_seq.len());
                 for item in prefix.into_iter().rev() {
                     full.push(item);
@@ -1364,11 +1367,12 @@ impl UnitigGraph {
                     continue;
                 }
                 let uid = nodes.len() as u32;
-                let mut full: Vec<(usize, usize, bool, u16)> = Vec::new();
+                let mut full: Vec<(usize, usize, bool, u32)> = Vec::new();
                 let mut csi = start_si;
                 let mut cli = start_li;
                 let mut cf = true;
-                let mut prev_ecnt = 0u16;
+                let mut prev_ecnt = 0u32;
+                let mut closing_edge: Option<(u8, u32)> = None;
                 loop {
                     if node_of[csi][cli] != EMPTY {
                         break;
@@ -1382,6 +1386,10 @@ impl UnitigGraph {
                     let (b, ecnt) = dbg.first_base(csi, cli, cf);
                     let (nkey, nf, _) = dbg.step(csi, cli, cf, b);
                     let Some((nsi, nli)) = dbg.find(nkey) else { break };
+                    if node_of[nsi][nli] == uid {
+                        closing_edge = Some((b, ecnt));
+                        break;
+                    }
                     csi = nsi;
                     cli = nli;
                     cf = nf;
@@ -1397,7 +1405,7 @@ impl UnitigGraph {
                     dbg.shards[fsi].keys[fli].revcomp(k)
                 };
                 let mut seq = first_km.to_2bit_vec(k);
-                seq.reserve(full.len() - 1);
+                seq.reserve(full.len());
                 let mut cov_sum = 0u64;
                 let mut edge_cnt = 0u64;
                 for &(ksi, kli, kf, ecnt) in &full[1..] {
@@ -1407,6 +1415,11 @@ impl UnitigGraph {
                         dbg.shards[ksi].keys[kli].revcomp(k)
                     };
                     seq.push(km.last_base());
+                    cov_sum += ecnt as u64;
+                    edge_cnt += 1;
+                }
+                if let Some((cb, ecnt)) = closing_edge {
+                    seq.push(cb);
                     cov_sum += ecnt as u64;
                     edge_cnt += 1;
                 }
@@ -1633,13 +1646,13 @@ impl UnitigGraph {
                 if outs.len() < 2 {
                     continue;
                 }
-                let max_c = outs.iter().map(|e| e.cnt as u32).max().unwrap_or(0);
+                let max_c = outs.iter().map(|e| e.cnt).max().unwrap_or(0);
                 if max_c < 8 {
                     continue;
                 }
                 let thresh = (max_c / 8).max(min_count);
                 for e in outs {
-                    let c = e.cnt as u32;
+                    let c = e.cnt;
                     if c > 0 && c < thresh && c <= 16 {
                         to_remove.push((u as u32, u_fwd, e.to, e.to_fwd));
                     }

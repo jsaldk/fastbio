@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::mpsc;
 
 use crate::gzip;
 use crate::simd;
@@ -490,6 +492,105 @@ fn trim_line_end(buf: &mut Vec<u8>) {
     }
 }
 
+type FqBatch = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn stream_fq_to_channel(path: &Path, tx: mpsc::Sender<Result<FqBatch, String>>) {
+    const BATCH_CAP: usize = 256;
+    let opened = match open_input_single(path) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = tx.send(Err(e));
+            return;
+        }
+    };
+    match opened {
+        OpenedInput::Plain(mut br, _) => {
+            let mut rec = StreamFqRecord::new();
+            let mut batch = Vec::with_capacity(BATCH_CAP);
+            loop {
+                match rec.next_from(&mut br) {
+                    Ok(true) => {
+                        batch.push((rec.header[1..].to_vec(), rec.seq.clone()));
+                        if batch.len() >= BATCH_CAP {
+                            let send_batch = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_CAP));
+                            if tx.send(Ok(send_batch)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        if !batch.is_empty() {
+                            let _ = tx.send(Ok(batch));
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+            }
+        }
+        OpenedInput::Inflated(raw) => {
+            let recs = match parse_fastq_records(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut batch = Vec::with_capacity(BATCH_CAP);
+            for r in recs {
+                batch.push((r.header.to_vec(), r.seq.to_vec()));
+                if batch.len() >= BATCH_CAP {
+                    let send_batch = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_CAP));
+                    if tx.send(Ok(send_batch)).is_err() {
+                        return;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(Ok(batch));
+            }
+        }
+    }
+}
+
+struct ChannelFqIter {
+    rx: mpsc::Receiver<Result<FqBatch, String>>,
+    buf: VecDeque<(Vec<u8>, Vec<u8>)>,
+    eof: bool,
+}
+
+impl ChannelFqIter {
+    fn new(rx: mpsc::Receiver<Result<FqBatch, String>>) -> Self {
+        Self {
+            rx,
+            buf: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    fn next_rec(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        loop {
+            if let Some(item) = self.buf.pop_front() {
+                return Ok(Some(item));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.rx.recv() {
+                Ok(Ok(batch)) => self.buf.extend(batch),
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 pub fn run_fq2fa(
     merge: bool,
     paired: bool,
@@ -505,58 +606,83 @@ pub fn run_fq2fa(
         if inputs.len() != 2 {
             return Err("fq2fa --merge requires exactly 2 input FASTQ files".to_string());
         }
-        // Open and probe BOTH input streams independently on concurrent threads so neither
-        // paired single-producer FIFOs (open R1, open R2, write both) nor sequential >64 KiB
-        // compressed FIFO producers (write+close R1 >pipe cap, then open R2) can deadlock.
         let p1 = Path::new(&inputs[0]);
         let p2 = Path::new(&inputs[1]);
-        let (in1, in2) = std::thread::scope(|s| {
-            let h1 = s.spawn(|| open_input_single(p1));
-            let r2 = open_input_single(p2);
-            let r1 = h1
-                .join()
-                .map_err(|_| "worker panicked while opening/probing R1".to_string())?;
-            Ok::<_, String>((r1?, r2?))
-        })?;
-        match (in1, in2) {
-            (OpenedInput::Plain(mut br1, _), OpenedInput::Plain(mut br2, _)) => {
-                let mut a = StreamFqRecord::new();
-                let mut b = StreamFqRecord::new();
-                while a.next_from(&mut br1)? && b.next_from(&mut br2)? {
-                    if filter && (contains_n(&a.seq) || contains_n(&b.seq)) {
-                        continue;
-                    }
-                    write_fa_record(&mut w, &a.header[1..], &a.seq)?;
-                    write_fa_record(&mut w, &b.header[1..], &b.seq)?;
-                }
-            }
-            (in1, in2) => {
-                let to_vec = |o: OpenedInput, p: &str| -> Result<Vec<u8>, String> {
-                    match o {
-                        OpenedInput::Inflated(v) => Ok(v),
-                        OpenedInput::Plain(mut br, _) => {
-                            let mut v = Vec::new();
-                            br.read_to_end(&mut v)
-                                .map_err(|e| format!("failed to read {}: {}", p, e))?;
-                            Ok(v)
+        let m1 = std::fs::metadata(p1)
+            .map_err(|e| format!("failed to open {}: {}", p1.display(), e))?;
+        let m2 = std::fs::metadata(p2)
+            .map_err(|e| format!("failed to open {}: {}", p2.display(), e))?;
+
+        if m1.is_file() && m2.is_file() {
+            match (open_input_single(p1)?, open_input_single(p2)?) {
+                (OpenedInput::Plain(mut br1, _), OpenedInput::Plain(mut br2, _)) => {
+                    let mut a = StreamFqRecord::new();
+                    let mut b = StreamFqRecord::new();
+                    while a.next_from(&mut br1)? && b.next_from(&mut br2)? {
+                        if filter && (contains_n(&a.seq) || contains_n(&b.seq)) {
+                            continue;
                         }
+                        write_fa_record(&mut w, &a.header[1..], &a.seq)?;
+                        write_fa_record(&mut w, &b.header[1..], &b.seq)?;
                     }
-                };
-                let r1 = to_vec(in1, &inputs[0])?;
-                let r2 = to_vec(in2, &inputs[1])?;
-                let recs1 = parse_fastq_records(&r1)?;
-                let recs2 = parse_fastq_records(&r2)?;
-                let count = recs1.len().min(recs2.len());
-                for i in 0..count {
-                    let a = &recs1[i];
-                    let b = &recs2[i];
-                    if filter && (contains_n(a.seq) || contains_n(b.seq)) {
-                        continue;
+                }
+                (in1, in2) => {
+                    let to_vec = |o: OpenedInput, p: &str| -> Result<Vec<u8>, String> {
+                        match o {
+                            OpenedInput::Inflated(v) => Ok(v),
+                            OpenedInput::Plain(mut br, _) => {
+                                let mut v = Vec::new();
+                                br.read_to_end(&mut v)
+                                    .map_err(|e| format!("failed to read {}: {}", p, e))?;
+                                Ok(v)
+                            }
+                        }
+                    };
+                    let r1 = to_vec(in1, &inputs[0])?;
+                    let r2 = to_vec(in2, &inputs[1])?;
+                    let recs1 = parse_fastq_records(&r1)?;
+                    let recs2 = parse_fastq_records(&r2)?;
+                    let count = recs1.len().min(recs2.len());
+                    for i in 0..count {
+                        let a = &recs1[i];
+                        let b = &recs2[i];
+                        if filter && (contains_n(a.seq) || contains_n(b.seq)) {
+                            continue;
+                        }
+                        write_fa_record(&mut w, a.header, a.seq)?;
+                        write_fa_record(&mut w, b.header, b.seq)?;
                     }
-                    write_fa_record(&mut w, a.header, a.seq)?;
-                    write_fa_record(&mut w, b.header, b.seq)?;
                 }
             }
+        } else {
+            // Non-regular inputs (FIFOs/pipes): drain both streams concurrently on independent
+            // reader threads so neither sequential (>pipe-buffer) plain/gzip producers nor
+            // paired single-producer FIFOs can deadlock while waiting for the peer stream.
+            std::thread::scope(|s| -> Result<(), String> {
+                let (tx1, rx1) = mpsc::channel();
+                let (tx2, rx2) = mpsc::channel();
+                let h1 = s.spawn(move || stream_fq_to_channel(p1, tx1));
+                let h2 = s.spawn(move || stream_fq_to_channel(p2, tx2));
+                let mut it1 = ChannelFqIter::new(rx1);
+                let mut it2 = ChannelFqIter::new(rx2);
+                let loop_res: Result<(), String> = (|| {
+                    while let (Some((h1_b, s1_b)), Some((h2_b, s2_b))) =
+                        (it1.next_rec()?, it2.next_rec()?)
+                    {
+                        if filter && (contains_n(&s1_b) || contains_n(&s2_b)) {
+                            continue;
+                        }
+                        write_fa_record(&mut w, &h1_b, &s1_b)?;
+                        write_fa_record(&mut w, &h2_b, &s2_b)?;
+                    }
+                    Ok(())
+                })();
+                drop(it1);
+                drop(it2);
+                let _ = h1.join();
+                let _ = h2.join();
+                loop_res
+            })?;
         }
     } else if paired {
         if inputs.len() != 1 {
