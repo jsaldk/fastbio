@@ -212,15 +212,67 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let n_threads = rayon::current_num_threads().min(avail_cpus).max(1);
     let max_w = max_len.div_ceil(64).max(1);
     let work_est = (n as u64) * (n as u64) * (max_w as u64);
-    // 128-bit pair masks fit in L1/L2 for W<=4 and amortize over large remaining target sets.
     let use_pm_isa = unsafe { crate::lcs::famsa_cpu_detect_isa() == 1 };
-    let pm_max_w: usize = if use_pm_isa { 4 } else { 0 };
+    let pm_max_w: usize = if use_pm_isa {
+        std::env::var("FAMSA_CPU_PM_MAX_W")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .min(10)
+    } else {
+        0
+    };
+    let disable_comp_filter = std::env::var("FAMSA_CPU_NO_COMP_FILTER")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let prof_cpu = std::env::var("FAMSA_CPU_PROF")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    // Precompute exact 20-AA histograms (symbols 0..19, matching famsa_cpu_build_bitmasks_u64)
+    // for exact L1 LCS upper-bound pruning: LCS(A,B) <= sum_{c<20} min(cnt_A[c], cnt_B[c]).
+    let (all_hist, use_comp_filter): (Vec<[u8; 32]>, bool) = if !disable_comp_filter {
+        let mut hists = vec![[0u8; 32]; n];
+        let mut ok = true;
+        for (i, s) in seqs.iter().enumerate() {
+            let mut cnt = [0u32; 20];
+            for &sym in &s.data {
+                if sym < 20 {
+                    cnt[sym as usize] += 1;
+                }
+            }
+            for c in 0..20 {
+                if cnt[c] > 255 {
+                    ok = false;
+                    break;
+                }
+                hists[i][c] = cnt[c] as u8;
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            (hists, true)
+        } else {
+            (Vec::new(), false)
+        }
+    } else {
+        (Vec::new(), false)
+    };
+    let lut_c_ptr: *const f64 = if measure == DistanceMeasure::Indel075DivLcs {
+        pow075_lut.as_ptr()
+    } else {
+        std::ptr::null()
+    };
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn compact_partition(
         my_u: &mut Vec<u32>,
         my_len: &mut Vec<u32>,
         my_ptr: &mut Vec<*const u8>,
+        my_hist: &mut Vec<[u8; 32]>,
         my_d: &mut Vec<f64>,
         my_k: &mut Vec<u64>,
         my_p: &mut Vec<u32>,
@@ -229,12 +281,16 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         if *removed * 4 < my_len.len() || *removed < 32 {
             return;
         }
+        let has_hist = !my_hist.is_empty();
         let mut dst = 0usize;
         for src in 0..my_len.len() {
             if my_len[src] != u32::MAX {
                 my_u[dst] = my_u[src];
                 my_len[dst] = my_len[src];
                 my_ptr[dst] = my_ptr[src];
+                if has_hist {
+                    my_hist[dst] = my_hist[src];
+                }
                 my_d[dst] = my_d[src];
                 my_k[dst] = my_k[src];
                 my_p[dst] = my_p[src];
@@ -244,6 +300,9 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         my_u.truncate(dst);
         my_len.truncate(dst);
         my_ptr.truncate(dst);
+        if has_hist {
+            my_hist.truncate(dst);
+        }
         my_d.truncate(dst);
         my_k.truncate(dst);
         my_p.truncate(dst);
@@ -281,6 +340,11 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let mut rem_u: Vec<u32> = (1..n as u32).collect();
         let mut rem_len: Vec<u32> = (1..n).map(|i| lens[i]).collect();
         let mut rem_ptr: Vec<*const u8> = (1..n).map(|i| seqs[i].data.as_ptr()).collect();
+        let mut rem_hist: Vec<[u8; 32]> = if use_comp_filter {
+            (1..n).map(|i| all_hist[i]).collect()
+        } else {
+            Vec::new()
+        };
         let mut rem_d: Vec<f64> = vec![f64::MAX; n - 1];
         let mut rem_k: Vec<u64> = vec![u64::MAX; n - 1];
         let mut rem_p: Vec<u32> = vec![0u32; n - 1];
@@ -289,10 +353,13 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let mut cur: usize = 0;
         let mut u_buf = Vec::<u64>::new();
         let mut pair_buf = Vec::<u64>::new();
-        let mut ptrs_buf = Vec::<*const u8>::new();
-        let mut lens_buf = Vec::<u32>::new();
+        let mut ptrs_buf = vec![std::ptr::null::<u8>(); n - 1];
+        let mut lens_buf = vec![0u32; n - 1];
         let mut lcs_buf = Vec::<u32>::new();
-        let mut idx_buf = Vec::<usize>::new();
+        let mut idx_buf = vec![0u32; n - 1];
+        let mut tot_pass_len = 0u64;
+        let mut tot_pass_comp = 0u64;
+        let mut pm_steps = 0u64;
 
         for _step in 0..(n - 1) {
             let gid = dup_group[cur] as usize;
@@ -307,29 +374,53 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
                 }
 
-                ptrs_buf.clear();
-                lens_buf.clear();
-                idx_buf.clear();
-                // rem_len is monotonically non-increasing: cache min_dist_lut across equal-length runs.
-                let mut prev_l = u32::MAX;
-                let mut lb = 0.0f64;
-                for pos in 0..rem_len.len() {
-                    let l_u = rem_len[pos];
-                    if l_u == u32::MAX {
-                        continue;
+                let kept: usize = if use_comp_filter {
+                    let mut plen = 0u64;
+                    let k = unsafe {
+                        crate::lcs::famsa_cpu_filter_prim_u8(
+                            all_hist[cur].as_ptr(),
+                            q_len,
+                            rem_hist.as_ptr() as *const u8,
+                            rem_len.as_ptr(),
+                            rem_ptr.as_ptr(),
+                            rem_d.as_ptr(),
+                            rem_len.len() as u32,
+                            lut_c_ptr,
+                            idx_buf.as_mut_ptr(),
+                            ptrs_buf.as_mut_ptr(),
+                            lens_buf.as_mut_ptr(),
+                            &mut plen,
+                        ) as usize
+                    };
+                    tot_pass_len += plen;
+                    tot_pass_comp += k as u64;
+                    k
+                } else {
+                    let mut k = 0usize;
+                    let mut prev_l = u32::MAX;
+                    let mut lb = 0.0f64;
+                    for pos in 0..rem_len.len() {
+                        let l_u = rem_len[pos];
+                        if l_u == u32::MAX {
+                            continue;
+                        }
+                        if l_u != prev_l {
+                            prev_l = l_u;
+                            lb = min_dist_lut(q_len, l_u, measure, &pow075_lut);
+                        }
+                        if lb <= rem_d[pos] {
+                            idx_buf[k] = pos as u32;
+                            ptrs_buf[k] = rem_ptr[pos];
+                            lens_buf[k] = l_u;
+                            k += 1;
+                        }
                     }
-                    if l_u != prev_l {
-                        prev_l = l_u;
-                        lb = min_dist_lut(q_len, l_u, measure, &pow075_lut);
-                    }
-                    if lb <= rem_d[pos] {
-                        idx_buf.push(pos);
-                        ptrs_buf.push(rem_ptr[pos]);
-                        lens_buf.push(l_u);
-                    }
-                }
-                if !idx_buf.is_empty() {
-                    let pm_ptr = if (w as usize) <= pm_max_w && idx_buf.len() >= 512 {
+                    tot_pass_len += k as u64;
+                    tot_pass_comp += k as u64;
+                    k
+                };
+                if kept > 0 {
+                    let pm_ptr = if (w as usize) <= pm_max_w && kept >= 512 {
                         pair_buf.resize(24 * 24 * (w as usize) * 2, 0);
                         unsafe {
                             crate::lcs::famsa_cpu_build_pair_masks_u128(
@@ -338,11 +429,12 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 pair_buf.as_mut_ptr(),
                             );
                         }
+                        pm_steps += 1;
                         pair_buf.as_ptr()
                     } else {
                         std::ptr::null()
                     };
-                    lcs_buf.resize(idx_buf.len(), 0);
+                    lcs_buf.resize(kept, 0);
                     unsafe {
                         crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                             u_buf.as_ptr(),
@@ -350,12 +442,12 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                             w,
                             ptrs_buf.as_ptr(),
                             lens_buf.as_ptr(),
-                            idx_buf.len() as u32,
+                            kept as u32,
                             lcs_buf.as_mut_ptr(),
                         );
                     }
-                    for k in 0..idx_buf.len() {
-                        let pos = idx_buf[k];
+                    for k in 0..kept {
+                        let pos = idx_buf[k] as usize;
                         let u = rem_u[pos];
                         let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, &pow075_lut);
                         let key = pack_pair_key(cur as u32, u);
@@ -372,9 +464,20 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
             rem_len[best_pos] = u32::MAX;
             rem_d[best_pos] = f64::INFINITY;
             removed += 1;
-            compact_partition(&mut rem_u, &mut rem_len, &mut rem_ptr, &mut rem_d, &mut rem_k, &mut rem_p, &mut removed);
+            compact_partition(&mut rem_u, &mut rem_len, &mut rem_ptr, &mut rem_hist, &mut rem_d, &mut rem_k, &mut rem_p, &mut removed);
             edges.push(MstEdge { u: par.min(next_u), v: par.max(next_u), dist: d_edge });
             cur = next_u as usize;
+        }
+        if prof_cpu {
+            let pct = if tot_pass_len > 0 {
+                100.0 * (1.0 - (tot_pass_comp as f64) / (tot_pass_len as f64))
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[famsa_cpu_prof] mode=1t n={} pass_len={} pass_comp={} comp_pruned={:.2}% pm_steps={}",
+                n, tot_pass_len, tot_pass_comp, pct, pm_steps
+            );
         }
         return edges;
     }
@@ -389,6 +492,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let n_workers = n_threads.min(n / 64).max(1);
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_len: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
+    let mut part_hist: Vec<Vec<[u8; 32]>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
     let mut part_k: Vec<Vec<u64>> = vec![Vec::new(); n_workers];
     let mut part_p: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
@@ -396,6 +500,9 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let w_id = (i - 1) % n_workers;
         part_u[w_id].push(i as u32);
         part_len[w_id].push(lens[i]);
+        if use_comp_filter {
+            part_hist[w_id].push(all_hist[i]);
+        }
         part_d[w_id].push(f64::MAX);
         part_k[w_id].push(u64::MAX);
         part_p[w_id].push(0u32);
@@ -407,6 +514,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let shared_cur = AtomicUsize::new(0);
     let shared_w = AtomicUsize::new(1);
     let shared_has_pm = AtomicBool::new(false);
+    let shared_use_comp = AtomicBool::new(use_comp_filter);
     let shared_noop = AtomicBool::new(false);
     let shared_epoch = AtomicUsize::new(0);
     let shared_stop = AtomicBool::new(false);
@@ -439,46 +547,71 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     let pm_buf_ptr = shared_pm_buf.as_ptr() as usize;
     let bests_ptr = worker_bests.as_mut_ptr() as usize;
     let lut_ref = pow075_lut.as_slice();
+    let lut_ptr_usize = lut_c_ptr as usize;
+    let all_hist_ref = all_hist.as_slice();
     let lens_ref = lens.as_slice();
 
     let mut main_u = std::mem::take(&mut part_u[0]);
     let mut main_len = std::mem::take(&mut part_len[0]);
+    let mut main_hist = std::mem::take(&mut part_hist[0]);
     let mut main_ptr: Vec<*const u8> = main_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
     let mut main_d = std::mem::take(&mut part_d[0]);
     let mut main_k = std::mem::take(&mut part_k[0]);
     let mut main_p = std::mem::take(&mut part_p[0]);
     let mut main_removed = 0usize;
 
+    let prof_pass_len: Vec<std::sync::atomic::AtomicU64> =
+        (0..n_workers).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let prof_pass_comp: Vec<std::sync::atomic::AtomicU64> =
+        (0..n_workers).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let prof_work_ns: Vec<std::sync::atomic::AtomicU64> =
+        (0..n_workers).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let mut prof_pm_steps = 0u64;
+
     std::thread::scope(|s| {
         for wid in 1..n_workers {
             let mut my_u = std::mem::take(&mut part_u[wid]);
             let mut my_len = std::mem::take(&mut part_len[wid]);
+            let mut my_hist = std::mem::take(&mut part_hist[wid]);
             let mut my_d = std::mem::take(&mut part_d[wid]);
             let mut my_k = std::mem::take(&mut part_k[wid]);
             let mut my_p = std::mem::take(&mut part_p[wid]);
             let shared_cur = &shared_cur;
             let shared_w = &shared_w;
             let shared_has_pm = &shared_has_pm;
+            let shared_use_comp = &shared_use_comp;
             let shared_noop = &shared_noop;
             let shared_epoch = &shared_epoch;
             let shared_stop = &shared_stop;
             let shared_remove_worker = &shared_remove_worker;
             let shared_remove_pos = &shared_remove_pos;
+            let prof_pl = &prof_pass_len[wid];
+            let prof_pc = &prof_pass_comp[wid];
+            let prof_ns = &prof_work_ns[wid];
 
             s.spawn(move || {
                 let mut my_ptr: Vec<*const u8> = my_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
                 let mut removed = 0usize;
-                let mut ptrs_buf = Vec::<*const u8>::with_capacity(my_u.len());
-                let mut lens_buf = Vec::<u32>::with_capacity(my_u.len());
-                let mut lcs_buf = Vec::<u32>::with_capacity(my_u.len());
-                let mut idx_buf = Vec::<usize>::with_capacity(my_u.len());
+                let cap = my_u.len();
+                let mut ptrs_buf = vec![std::ptr::null::<u8>(); cap];
+                let mut lens_buf = vec![0u32; cap];
+                let mut lcs_buf = Vec::<u32>::with_capacity(cap);
+                let mut idx_buf = vec![0u32; cap];
                 let mut local_epoch = 0usize;
                 let mut cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
+                let mut w_pass_len = 0u64;
+                let mut w_pass_comp = 0u64;
+                let mut w_work_ns = 0u64;
 
                 loop {
                     let mut spins = 0u32;
                     while shared_epoch.load(Ordering::Acquire) == local_epoch {
                         if shared_stop.load(Ordering::Relaxed) {
+                            if prof_cpu {
+                                prof_pl.store(w_pass_len, Ordering::Relaxed);
+                                prof_pc.store(w_pass_comp, Ordering::Relaxed);
+                                prof_ns.store(w_work_ns, Ordering::Relaxed);
+                            }
                             return;
                         }
                         spins = spins.wrapping_add(1);
@@ -488,6 +621,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                             std::hint::spin_loop();
                         }
                     }
+                    let t_step = if prof_cpu { Some(std::time::Instant::now()) } else { None };
                     local_epoch += 1;
 
                     let is_remove_me = shared_remove_worker.load(Ordering::Relaxed) == wid;
@@ -496,7 +630,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         my_len[rpos] = u32::MAX;
                         my_d[rpos] = f64::INFINITY;
                         removed += 1;
-                        compact_partition(&mut my_u, &mut my_len, &mut my_ptr, &mut my_d, &mut my_k, &mut my_p, &mut removed);
+                        compact_partition(&mut my_u, &mut my_len, &mut my_ptr, &mut my_hist, &mut my_d, &mut my_k, &mut my_p, &mut removed);
                     }
 
                     if shared_noop.load(Ordering::Relaxed) {
@@ -510,6 +644,9 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 (*slot).u = cached_best.3;
                                 (*slot).par = cached_best.4;
                             }
+                        }
+                        if let Some(ts) = t_step {
+                            w_work_ns += ts.elapsed().as_nanos() as u64;
                         }
                         unsafe {
                             let slot = (bests_ptr as *const WorkerBest).add(wid);
@@ -528,30 +665,55 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                         std::ptr::null()
                     };
 
-                    ptrs_buf.clear();
-                    lens_buf.clear();
-                    idx_buf.clear();
-                    let mut prev_l = u32::MAX;
-                    let mut lb = 0.0f64;
-                    for pos in 0..my_len.len() {
-                        let l_u = my_len[pos];
-                        if l_u == u32::MAX {
-                            continue;
+                    let kept: usize = if shared_use_comp.load(Ordering::Relaxed) {
+                        let mut plen = 0u64;
+                        let k = unsafe {
+                            crate::lcs::famsa_cpu_filter_prim_u8(
+                                all_hist_ref[cur].as_ptr(),
+                                q_len,
+                                my_hist.as_ptr() as *const u8,
+                                my_len.as_ptr(),
+                                my_ptr.as_ptr(),
+                                my_d.as_ptr(),
+                                my_len.len() as u32,
+                                lut_ptr_usize as *const f64,
+                                idx_buf.as_mut_ptr(),
+                                ptrs_buf.as_mut_ptr(),
+                                lens_buf.as_mut_ptr(),
+                                &mut plen,
+                            ) as usize
+                        };
+                        w_pass_len += plen;
+                        w_pass_comp += k as u64;
+                        k
+                    } else {
+                        let mut k = 0usize;
+                        let mut prev_l = u32::MAX;
+                        let mut lb = 0.0f64;
+                        for pos in 0..my_len.len() {
+                            let l_u = my_len[pos];
+                            if l_u == u32::MAX {
+                                continue;
+                            }
+                            if l_u != prev_l {
+                                prev_l = l_u;
+                                lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                            }
+                            if lb <= my_d[pos] {
+                                idx_buf[k] = pos as u32;
+                                ptrs_buf[k] = my_ptr[pos];
+                                lens_buf[k] = l_u;
+                                k += 1;
+                            }
                         }
-                        if l_u != prev_l {
-                            prev_l = l_u;
-                            lb = min_dist_lut(q_len, l_u, measure, lut_ref);
-                        }
-                        if lb <= my_d[pos] {
-                            idx_buf.push(pos);
-                            ptrs_buf.push(my_ptr[pos]);
-                            lens_buf.push(l_u);
-                        }
-                    }
+                        w_pass_len += k as u64;
+                        w_pass_comp += k as u64;
+                        k
+                    };
 
                     let mut best_dirty = false;
-                    if !idx_buf.is_empty() {
-                        lcs_buf.resize(idx_buf.len(), 0);
+                    if kept > 0 {
+                        lcs_buf.resize(kept, 0);
                         unsafe {
                             crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                                 u_ptr,
@@ -559,13 +721,13 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 w,
                                 ptrs_buf.as_ptr(),
                                 lens_buf.as_ptr(),
-                                idx_buf.len() as u32,
+                                kept as u32,
                                 lcs_buf.as_mut_ptr(),
                             );
                         }
                         if !is_remove_me {
-                            for k in 0..idx_buf.len() {
-                                let pos = idx_buf[k];
+                            for k in 0..kept {
+                                let pos = idx_buf[k] as usize;
                                 let u = my_u[pos];
                                 let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
                                 let key = pack_pair_key(cur as u32, u);
@@ -580,8 +742,8 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 }
                             }
                         } else {
-                            for k in 0..idx_buf.len() {
-                                let pos = idx_buf[k];
+                            for k in 0..kept {
+                                let pos = idx_buf[k] as usize;
                                 let u = my_u[pos];
                                 let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
                                 let key = pack_pair_key(cur as u32, u);
@@ -597,6 +759,9 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     if is_remove_me {
                         cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
                         best_dirty = true;
+                    }
+                    if let Some(ts) = t_step {
+                        w_work_ns += ts.elapsed().as_nanos() as u64;
                     }
                     unsafe {
                         let slot = (bests_ptr as *mut WorkerBest).add(wid);
@@ -614,11 +779,21 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         }
 
         // Coordinator + partition 0 on main thread
-        let mut ptrs_buf = Vec::<*const u8>::with_capacity(main_u.len());
-        let mut lens_buf = Vec::<u32>::with_capacity(main_u.len());
-        let mut lcs_buf = Vec::<u32>::with_capacity(main_u.len());
-        let mut idx_buf = Vec::<usize>::with_capacity(main_u.len());
+        let main_cap = main_u.len();
+        let mut ptrs_buf = vec![std::ptr::null::<u8>(); main_cap];
+        let mut lens_buf = vec![0u32; main_cap];
+        let mut lcs_buf = Vec::<u32>::with_capacity(main_cap);
+        let mut idx_buf = vec![0u32; main_cap];
         let mut main_cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
+        let mut m_pass_len = 0u64;
+        let mut m_pass_comp = 0u64;
+        let mut m_work_ns = 0u64;
+        let mut non_noop_steps = 0usize;
+        let mut probe_steps = 0usize;
+        let mut probe_pass_len = 0u64;
+        let mut probe_pass_comp = 0u64;
+        let mut comp_active = false;
+        let mut comp_probing = use_comp_filter;
 
         let mut cur: usize = 0;
         let mut epoch: usize = 0;
@@ -635,7 +810,7 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     main_d[prev_best_pos] = f64::INFINITY;
                     main_removed += 1;
                     compact_partition(
-                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_u, &mut main_len, &mut main_ptr, &mut main_hist,
                         &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
                     );
                     main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
@@ -690,7 +865,20 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                             pm_buf_ptr as *mut u64,
                         );
                     }
+                    prof_pm_steps += 1;
                 }
+
+                non_noop_steps += 1;
+                // Periodically probe the 20-AA composition filter for 32 steps every 1024 non-noop steps
+                // (when not already enabled). Keeps ~2.1x speedup on tight families like rvp while paying
+                // <3% probe cost on divergent families where composition pruning < 10%.
+                if use_comp_filter && !comp_active && !comp_probing && (non_noop_steps & 1023) == 512 {
+                    comp_probing = true;
+                    probe_steps = 0;
+                    probe_pass_len = 0;
+                    probe_pass_comp = 0;
+                }
+                let step_use_comp = comp_active || comp_probing;
 
                 shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
                 shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
@@ -698,48 +886,87 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 shared_cur.store(cur, Ordering::Relaxed);
                 shared_w.store(w as usize, Ordering::Relaxed);
                 shared_has_pm.store(has_pm, Ordering::Relaxed);
+                shared_use_comp.store(step_use_comp, Ordering::Relaxed);
                 epoch += 1;
                 shared_epoch.store(epoch, Ordering::Release);
 
                 // Process partition 0 on the main thread while helpers process 1..n_workers
+                let t_step = if prof_cpu { Some(std::time::Instant::now()) } else { None };
                 let is_remove_me = prev_best_w == 0;
                 if is_remove_me {
                     main_len[prev_best_pos] = u32::MAX;
                     main_d[prev_best_pos] = f64::INFINITY;
                     main_removed += 1;
                     compact_partition(
-                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_u, &mut main_len, &mut main_ptr, &mut main_hist,
                         &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
                     );
                 }
-                ptrs_buf.clear();
-                lens_buf.clear();
-                idx_buf.clear();
-                let mut prev_l = u32::MAX;
-                let mut lb = 0.0f64;
-                for pos in 0..main_len.len() {
-                    let l_u = main_len[pos];
-                    if l_u == u32::MAX {
-                        continue;
+                let kept: usize = if step_use_comp {
+                    let mut plen = 0u64;
+                    let k = unsafe {
+                        crate::lcs::famsa_cpu_filter_prim_u8(
+                            all_hist_ref[cur].as_ptr(),
+                            q_len,
+                            main_hist.as_ptr() as *const u8,
+                            main_len.as_ptr(),
+                            main_ptr.as_ptr(),
+                            main_d.as_ptr(),
+                            main_len.len() as u32,
+                            lut_ptr_usize as *const f64,
+                            idx_buf.as_mut_ptr(),
+                            ptrs_buf.as_mut_ptr(),
+                            lens_buf.as_mut_ptr(),
+                            &mut plen,
+                        ) as usize
+                    };
+                    m_pass_len += plen;
+                    m_pass_comp += k as u64;
+                    if comp_probing {
+                        probe_steps += 1;
+                        probe_pass_len += plen;
+                        probe_pass_comp += k as u64;
+                        if probe_steps >= 32 {
+                            comp_probing = false;
+                            if probe_pass_len > 0 {
+                                let pruned_pct = 100.0 * (1.0 - (probe_pass_comp as f64) / (probe_pass_len as f64));
+                                comp_active = pruned_pct >= 12.0;
+                            }
+                        }
                     }
-                    if l_u != prev_l {
-                        prev_l = l_u;
-                        lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                    k
+                } else {
+                    let mut k = 0usize;
+                    let mut prev_l = u32::MAX;
+                    let mut lb = 0.0f64;
+                    for pos in 0..main_len.len() {
+                        let l_u = main_len[pos];
+                        if l_u == u32::MAX {
+                            continue;
+                        }
+                        if l_u != prev_l {
+                            prev_l = l_u;
+                            lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                        }
+                        if lb <= main_d[pos] {
+                            idx_buf[k] = pos as u32;
+                            ptrs_buf[k] = main_ptr[pos];
+                            lens_buf[k] = l_u;
+                            k += 1;
+                        }
                     }
-                    if lb <= main_d[pos] {
-                        idx_buf.push(pos);
-                        ptrs_buf.push(main_ptr[pos]);
-                        lens_buf.push(l_u);
-                    }
-                }
+                    m_pass_len += k as u64;
+                    m_pass_comp += k as u64;
+                    k
+                };
                 let mut main_dirty = false;
-                if !idx_buf.is_empty() {
+                if kept > 0 {
                     let pm_ptr = if has_pm {
                         pm_buf_ptr as *const u64
                     } else {
                         std::ptr::null()
                     };
-                    lcs_buf.resize(idx_buf.len(), 0);
+                    lcs_buf.resize(kept, 0);
                     unsafe {
                         crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                             u_buf_ptr as *const u64,
@@ -747,13 +974,13 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                             w,
                             ptrs_buf.as_ptr(),
                             lens_buf.as_ptr(),
-                            idx_buf.len() as u32,
+                            kept as u32,
                             lcs_buf.as_mut_ptr(),
                         );
                     }
                     if !is_remove_me {
-                        for k in 0..idx_buf.len() {
-                            let pos = idx_buf[k];
+                        for k in 0..kept {
+                            let pos = idx_buf[k] as usize;
                             let u = main_u[pos];
                             let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
                             let key = pack_pair_key(cur as u32, u);
@@ -768,8 +995,8 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                             }
                         }
                     } else {
-                        for k in 0..idx_buf.len() {
-                            let pos = idx_buf[k];
+                        for k in 0..kept {
+                            let pos = idx_buf[k] as usize;
                             let u = main_u[pos];
                             let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
                             let key = pack_pair_key(cur as u32, u);
@@ -784,6 +1011,9 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 if is_remove_me {
                     main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
                     main_dirty = true;
+                }
+                if let Some(ts) = t_step {
+                    m_work_ns += ts.elapsed().as_nanos() as u64;
                 }
                 if main_dirty {
                     unsafe {
@@ -839,7 +1069,36 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         }
 
         shared_stop.store(true, Ordering::Release);
+        if prof_cpu {
+            prof_pass_len[0].store(m_pass_len, Ordering::Relaxed);
+            prof_pass_comp[0].store(m_pass_comp, Ordering::Relaxed);
+            prof_work_ns[0].store(m_work_ns, Ordering::Relaxed);
+        }
     });
+
+    if prof_cpu {
+        let mut tot_pl = 0u64;
+        let mut tot_pc = 0u64;
+        let mut min_ms = f64::INFINITY;
+        let mut max_ms = 0.0f64;
+        for w in 0..n_workers {
+            tot_pl += prof_pass_len[w].load(Ordering::Relaxed);
+            tot_pc += prof_pass_comp[w].load(Ordering::Relaxed);
+            let ms = (prof_work_ns[w].load(Ordering::Relaxed) as f64) * 1e-6;
+            if ms < min_ms { min_ms = ms; }
+            if ms > max_ms { max_ms = ms; }
+        }
+        let pct = if tot_pl > 0 {
+            100.0 * (1.0 - (tot_pc as f64) / (tot_pl as f64))
+        } else {
+            0.0
+        };
+        let imb = if min_ms > 0.0 { max_ms / min_ms } else { 1.0 };
+        eprintln!(
+            "[famsa_cpu_prof] mode={}t n={} pass_len={} pass_comp={} comp_pruned={:.2}% pm_steps={} worker_ms_min={:.1} worker_ms_max={:.1} imbalance={:.3}x",
+            n_workers, n, tot_pl, tot_pc, pct, prof_pm_steps, min_ms, max_ms, imb
+        );
+    }
 
     edges
 }
