@@ -180,8 +180,10 @@ Prim and CPU wavefront alignment. The last comparison changes the algorithm
 and execution strategy together. Its 1.79× gain cannot be attributed to
 graph capture alone.
 
-The [earlier progressive GPU trial #132](https://github.com/jsaldk/fastbio/pull/132)
-took Acetyltransf from 9.36 to 61.16 s over 4,405 waves. Small dependent
+The [WarpMSA progressive GPU trial in #132](https://github.com/jsaldk/fastbio/pull/132)
+took Acetyltransf from 9.36 to 61.16 s over 4,405 waves. FastBio's own
+opt-in GPU wavefront took 25.67 s versus 4.10 s for the hybrid on that
+workload. Small dependent
 waves can cost more to dispatch than they save in compute. Keep a CPU route
 and measure the crossover by length, batch and dependency depth.
 
