@@ -1,9 +1,9 @@
-//! Zero-copy-friendly FASTA / FASTQ / .gz read loader using SIMD DNA encoding.
+//! Streaming FASTA / FASTQ / .gz read loader using SIMD DNA encoding.
 
 use crate::gzip;
 use crate::simd;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::raw::c_int;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +98,7 @@ impl ReadSet {
         &self.codes[s..e]
     }
 
+    #[inline]
     fn push_encoded_ascii(&mut self, ascii: &[u8], cat: u8, mate2: bool, simd_mode: c_int) {
         let start = self.codes.len();
         self.codes.resize(start + ascii.len(), 4);
@@ -106,6 +107,193 @@ impl ReadSet {
         self.offsets.push(self.codes.len() as u64);
         self.categories.push(cat);
         self.is_mate2.push(mate2);
+    }
+}
+
+fn is_plain_file(path: &str) -> Result<bool, String> {
+    if path == "-" {
+        return Ok(false);
+    }
+    // Stat before opening so FIFOs and process substitutions (<(gzip -dc ...)) are never opened twice.
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mut f = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+    let mut magic = [0u8; 2];
+    let n = f
+        .read(&mut magic)
+        .map_err(|e| format!("failed reading '{path}': {e}"))?;
+    let is_gz = n == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+    if !is_gz && path.ends_with(".gz") {
+        return Err(format!("file '{path}' ends with .gz but is not valid gzip"));
+    }
+    Ok(!is_gz)
+}
+
+#[inline]
+fn trim_eol(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
+struct StreamReader {
+    br: BufReader<File>,
+    fmt: FileFormat,
+    line: Vec<u8>,
+    pending_header: Option<Vec<u8>>,
+}
+
+impl StreamReader {
+    fn open(path: &str, hint: FileFormat) -> Result<Self, String> {
+        let f = File::open(path).map_err(|e| format!("cannot open '{path}': {e}"))?;
+        let mut br = BufReader::with_capacity(1 << 18, f);
+        let mut line = Vec::with_capacity(512);
+        let mut first_line: Option<Vec<u8>> = None;
+        loop {
+            line.clear();
+            let n = br
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("failed reading '{path}': {e}"))?;
+            if n == 0 {
+                break;
+            }
+            trim_eol(&mut line);
+            if !line.is_empty() {
+                first_line = Some(std::mem::take(&mut line));
+                break;
+            }
+        }
+        let fmt = if hint != FileFormat::Auto {
+            hint
+        } else if let Some(ref fl) = first_line {
+            match fl[0] {
+                b'@' => FileFormat::Fastq,
+                b'>' => FileFormat::Fasta,
+                _ => FileFormat::Raw,
+            }
+        } else {
+            FileFormat::Fasta
+        };
+        Ok(Self {
+            br,
+            fmt,
+            line: Vec::with_capacity(512),
+            pending_header: first_line,
+        })
+    }
+
+    fn next_seq(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
+        out.clear();
+        match self.fmt {
+            FileFormat::Fastq => {
+                let hdr = if let Some(h) = self.pending_header.take() {
+                    h
+                } else {
+                    loop {
+                        self.line.clear();
+                        let n = self
+                            .br
+                            .read_until(b'\n', &mut self.line)
+                            .map_err(|e| format!("read error: {e}"))?;
+                        if n == 0 {
+                            return Ok(false);
+                        }
+                        trim_eol(&mut self.line);
+                        if !self.line.is_empty() {
+                            break std::mem::take(&mut self.line);
+                        }
+                    }
+                };
+                if hdr[0] != b'@' {
+                    return Err("malformed FASTQ: expected '@' header line".into());
+                }
+                if self
+                    .br
+                    .read_until(b'\n', out)
+                    .map_err(|e| format!("read error: {e}"))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated sequence line".into());
+                }
+                trim_eol(out);
+                self.line.clear();
+                if self
+                    .br
+                    .read_until(b'\n', &mut self.line)
+                    .map_err(|e| format!("read error: {e}"))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated '+' line".into());
+                }
+                self.line.clear();
+                if self
+                    .br
+                    .read_until(b'\n', &mut self.line)
+                    .map_err(|e| format!("read error: {e}"))?
+                    == 0
+                {
+                    return Err("malformed FASTQ: truncated quality line".into());
+                }
+                Ok(true)
+            }
+            FileFormat::Fasta => {
+                if let Some(h) = self.pending_header.take() {
+                    if h[0] != b'>' {
+                        out.extend_from_slice(&h);
+                    }
+                } else {
+                    // Already consumed next '>' into pending_header unless EOF.
+                    return Ok(false);
+                }
+                loop {
+                    self.line.clear();
+                    let n = self
+                        .br
+                        .read_until(b'\n', &mut self.line)
+                        .map_err(|e| format!("read error: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    trim_eol(&mut self.line);
+                    if self.line.is_empty() {
+                        continue;
+                    }
+                    if self.line[0] == b'>' {
+                        self.pending_header = Some(std::mem::take(&mut self.line));
+                        break;
+                    }
+                    out.extend_from_slice(&self.line);
+                }
+                Ok(true)
+            }
+            FileFormat::Raw => {
+                if let Some(h) = self.pending_header.take() {
+                    out.extend_from_slice(&h);
+                    return Ok(true);
+                }
+                loop {
+                    self.line.clear();
+                    let n = self
+                        .br
+                        .read_until(b'\n', &mut self.line)
+                        .map_err(|e| format!("read error: {e}"))?;
+                    if n == 0 {
+                        return Ok(false);
+                    }
+                    trim_eol(&mut self.line);
+                    if !self.line.is_empty() {
+                        out.extend_from_slice(&self.line);
+                        return Ok(true);
+                    }
+                }
+            }
+            FileFormat::Auto => unreachable!(),
+        }
     }
 }
 
@@ -151,7 +339,7 @@ fn detect_format(data: &[u8], hint: FileFormat) -> FileFormat {
     FileFormat::Fasta
 }
 
-fn parse_into_slices(data: &[u8], fmt: FileFormat) -> Result<Vec<Vec<u8>>, String> {
+fn parse_into_slices<'a>(data: &'a [u8], fmt: FileFormat) -> Result<Vec<Vec<u8>>, String> {
     let mut seqs = Vec::new();
     match detect_format(data, fmt) {
         FileFormat::Fastq => {
@@ -233,41 +421,100 @@ pub fn load_inputs(specs: &[InputSpec], simd_mode: c_int) -> Result<ReadSet, Str
                 return Err("-separate paired input requires an even number of files".into());
             }
             for pair in spec.paths.chunks_exact(2) {
-                let b1 = read_all_bytes(&pair[0])?;
-                let b2 = read_all_bytes(&pair[1])?;
-                let s1 = parse_into_slices(&b1, spec.format)?;
-                let s2 = parse_into_slices(&b2, spec.format)?;
-                if s1.len() != s2.len() {
-                    return Err(format!(
-                        "paired file read count mismatch: '{}' has {}, '{}' has {}",
-                        pair[0],
-                        s1.len(),
-                        pair[1],
-                        s2.len()
-                    ));
-                }
-                let est: usize = s1.iter().chain(s2.iter()).map(|v| v.len()).sum();
-                rs.codes.reserve(est);
-                rs.offsets.reserve(s1.len() * 2);
-                rs.categories.reserve(s1.len() * 2);
-                rs.is_mate2.reserve(s1.len() * 2);
-                for (r1, r2) in s1.iter().zip(s2.iter()) {
-                    rs.push_encoded_ascii(r1, cat, false, simd_mode);
-                    rs.push_encoded_ascii(r2, cat, true, simd_mode);
+                if is_plain_file(&pair[0])? && is_plain_file(&pair[1])? {
+                    let est_bytes = std::fs::metadata(&pair[0])
+                        .map(|m| m.len() as usize)
+                        .unwrap_or(0)
+                        + std::fs::metadata(&pair[1])
+                            .map(|m| m.len() as usize)
+                            .unwrap_or(0);
+                    rs.codes.reserve(est_bytes / 2);
+                    let mut sr1 = StreamReader::open(&pair[0], spec.format)?;
+                    let mut sr2 = StreamReader::open(&pair[1], spec.format)?;
+                    let mut s1 = Vec::with_capacity(256);
+                    let mut s2 = Vec::with_capacity(256);
+                    let mut n1 = 0usize;
+                    let mut n2 = 0usize;
+                    loop {
+                        let has1 = sr1.next_seq(&mut s1)?;
+                        let has2 = sr2.next_seq(&mut s2)?;
+                        match (has1, has2) {
+                            (true, true) => {
+                                n1 += 1;
+                                n2 += 1;
+                                rs.push_encoded_ascii(&s1, cat, false, simd_mode);
+                                rs.push_encoded_ascii(&s2, cat, true, simd_mode);
+                            }
+                            (false, false) => break,
+                            (true, false) => {
+                                n1 += 1;
+                                return Err(format!(
+                                    "paired file read count mismatch: '{}' has at least {}, '{}' has {}",
+                                    pair[0], n1, pair[1], n2
+                                ));
+                            }
+                            (false, true) => {
+                                n2 += 1;
+                                return Err(format!(
+                                    "paired file read count mismatch: '{}' has {}, '{}' has at least {}",
+                                    pair[0], n1, pair[1], n2
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let b1 = read_all_bytes(&pair[0])?;
+                    let b2 = read_all_bytes(&pair[1])?;
+                    let s1 = parse_into_slices(&b1, spec.format)?;
+                    let s2 = parse_into_slices(&b2, spec.format)?;
+                    drop(b1);
+                    drop(b2);
+                    if s1.len() != s2.len() {
+                        return Err(format!(
+                            "paired file read count mismatch: '{}' has {}, '{}' has {}",
+                            pair[0],
+                            s1.len(),
+                            pair[1],
+                            s2.len()
+                        ));
+                    }
+                    let est: usize = s1.iter().chain(s2.iter()).map(|v| v.len()).sum();
+                    rs.codes.reserve(est);
+                    rs.offsets.reserve(s1.len() * 2);
+                    rs.categories.reserve(s1.len() * 2);
+                    rs.is_mate2.reserve(s1.len() * 2);
+                    for (r1, r2) in s1.iter().zip(s2.iter()) {
+                        rs.push_encoded_ascii(r1, cat, false, simd_mode);
+                        rs.push_encoded_ascii(r2, cat, true, simd_mode);
+                    }
                 }
             }
         } else {
             for p in &spec.paths {
-                let b = read_all_bytes(p)?;
-                let seqs = parse_into_slices(&b, spec.format)?;
-                let est: usize = seqs.iter().map(|v| v.len()).sum();
-                rs.codes.reserve(est);
-                rs.offsets.reserve(seqs.len());
-                rs.categories.reserve(seqs.len());
-                rs.is_mate2.reserve(seqs.len());
-                for (i, s) in seqs.iter().enumerate() {
-                    let mate2 = spec.category.is_paired() && (i & 1) == 1;
-                    rs.push_encoded_ascii(s, cat, mate2, simd_mode);
+                if is_plain_file(p)? {
+                    let est_bytes = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+                    rs.codes.reserve(est_bytes / 2);
+                    let mut sr = StreamReader::open(p, spec.format)?;
+                    let mut seq = Vec::with_capacity(256);
+                    let mut i = 0usize;
+                    while sr.next_seq(&mut seq)? {
+                        let mate2 = spec.category.is_paired() && (i & 1) == 1;
+                        rs.push_encoded_ascii(&seq, cat, mate2, simd_mode);
+                        i += 1;
+                    }
+                } else {
+                    let b = read_all_bytes(p)?;
+                    let seqs = parse_into_slices(&b, spec.format)?;
+                    drop(b);
+                    let est: usize = seqs.iter().map(|v| v.len()).sum();
+                    rs.codes.reserve(est);
+                    rs.offsets.reserve(seqs.len());
+                    rs.categories.reserve(seqs.len());
+                    rs.is_mate2.reserve(seqs.len());
+                    for (i, s) in seqs.iter().enumerate() {
+                        let mate2 = spec.category.is_paired() && (i & 1) == 1;
+                        rs.push_encoded_ascii(s, cat, mate2, simd_mode);
+                    }
                 }
             }
         }

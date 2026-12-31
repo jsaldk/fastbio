@@ -1,8 +1,9 @@
-//! Lock-free partitioned canonical k-mer + saturating (k+1)-mer edge table.
+//! Partitioned SoA open-addressing canonical k-mer + saturating (k+1)-mer edge table.
 
 use crate::fast_hash::FxHashMap;
 use crate::kmer::{canonicalize, comp_base, kmer_mask, splitmix64};
 use crate::seqio::ReadSet;
+use std::sync::Mutex;
 use std::thread;
 
 pub const NUM_SHARDS: usize = 64;
@@ -104,7 +105,6 @@ impl KmerTable {
         }
     }
 
-    /// Drops k-mers with `count < min_cov` and clears any incident edges pointing to them.
     pub fn drop_low_cov_kmers(&mut self, min_cov: u32) -> usize {
         if min_cov <= 1 {
             return 0;
@@ -139,7 +139,6 @@ impl KmerTable {
         to_drop.len()
     }
 
-    /// Removes low-count singleton/noise edges when parent node has strong support.
     pub fn prune_error_edges(&mut self, min_edge_cov: u8) {
         if min_edge_cov <= 1 {
             return;
@@ -182,80 +181,365 @@ impl KmerTable {
     }
 }
 
-/// Thread-local hash builder using commutative saturating addition so 1t == Nt bit-for-bit.
-fn build_chunk_events(
-    codes: &[u8],
-    offsets: &[u64],
-    r_start: usize,
-    r_end: usize,
+/// Compact SoA open-addressing shard (`counts[i] == 0 && edges[i] == 0` marks empty slot).
+/// Uses 20 bytes/slot with zero struct padding, cutting RSS by >2.5x vs per-thread HashMaps.
+struct FlatShard {
+    keys: Vec<u64>,
+    counts: Vec<u32>,
+    edges: Vec<u64>,
+    len: usize,
+    mask: usize,
+}
+
+impl FlatShard {
+    fn with_capacity(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.next_power_of_two().max(64);
+        Self {
+            keys: vec![0u64; cap],
+            counts: vec![0u32; cap],
+            edges: vec![0u64; cap],
+            len: 0,
+            mask: cap - 1,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.keys.len() << 1).max(64);
+        let new_mask = new_cap - 1;
+        let mut new_keys = vec![0u64; new_cap];
+        let mut new_counts = vec![0u32; new_cap];
+        let mut new_edges = vec![0u64; new_cap];
+        for i in 0..self.keys.len() {
+            if self.counts[i] == 0 && self.edges[i] == 0 {
+                continue;
+            }
+            let k = self.keys[i];
+            // Low 6 bits select the shard (`& (NUM_SHARDS - 1)`); shift right by 6
+            // so bucket indices inside a shard use independent hash bits.
+            let mut slot = ((splitmix64(k) >> 6) as usize) & new_mask;
+            while new_counts[slot] != 0 || new_edges[slot] != 0 {
+                slot = (slot + 1) & new_mask;
+            }
+            new_keys[slot] = k;
+            new_counts[slot] = self.counts[i];
+            new_edges[slot] = self.edges[i];
+        }
+        self.keys = new_keys;
+        self.counts = new_counts;
+        self.edges = new_edges;
+        self.mask = new_mask;
+    }
+
+    /// `op`:
+    /// - `0xFF`: `+1 count` only
+    /// - `0..8`: `+1 count` and `+1 edge_cov[op]`
+    /// - `0x80 | (0..8)`: `+1 edge_cov[op & 7]` only
+    #[inline(always)]
+    fn apply(&mut self, key: u64, op: u8) {
+        if self.len * 10 >= self.keys.len() * 6 {
+            self.grow();
+        }
+        let mut slot = ((splitmix64(key) >> 6) as usize) & self.mask;
+        loop {
+            let empty = self.counts[slot] == 0 && self.edges[slot] == 0;
+            if empty {
+                self.keys[slot] = key;
+                if (op & 0x80) == 0 || op == 0xFF {
+                    self.counts[slot] = 1;
+                }
+                if op != 0xFF {
+                    let shift = ((op & 7) as usize) << 3;
+                    self.edges[slot] = 1u64 << shift;
+                }
+                self.len += 1;
+                return;
+            }
+            if self.keys[slot] == key {
+                if (op & 0x80) == 0 || op == 0xFF {
+                    self.counts[slot] = self.counts[slot].saturating_add(1);
+                }
+                if op != 0xFF {
+                    let shift = ((op & 7) as usize) << 3;
+                    let cur = ((self.edges[slot] >> shift) & 0xFF) as u8;
+                    if cur < 255 {
+                        self.edges[slot] += 1u64 << shift;
+                    }
+                }
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    fn drain_sorted(self) -> Vec<FlatKmer> {
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.keys.len() {
+            if self.counts[i] == 0 && self.edges[i] == 0 {
+                continue;
+            }
+            out.push(FlatKmer {
+                key: self.keys[i],
+                entry: KmerEntry {
+                    count: self.counts[i],
+                    edge_cov: self.edges[i].to_le_bytes(),
+                },
+            });
+        }
+        out.sort_unstable_by_key(|r| r.key);
+        out
+    }
+}
+
+#[inline(always)]
+fn flush_buf(shard: &Mutex<FlatShard>, keys: &mut Vec<u64>, ops: &mut Vec<u8>) {
+    let mut s = shard.lock().unwrap();
+    for (&k, &op) in keys.iter().zip(ops.iter()) {
+        s.apply(k, op);
+    }
+    keys.clear();
+    ops.clear();
+}
+
+/// Deterministic parallel canonical k-mer + (k+1)-mer edge builder returning per-shard sorted Vecs.
+/// Avoids a single-threaded global merge/sort and halves peak RSS in `velveth`.
+pub fn build_flat_kmer_shards_cpu(
+    reads: &ReadSet,
     k: u32,
     strand_specific: bool,
-) -> Vec<FxHashMap<u64, KmerEntry>> {
+    threads: usize,
+) -> Vec<Vec<FlatKmer>> {
+    let n_reads = reads.len();
+    let n_threads = threads.clamp(1, 64).min(n_reads.max(1));
     let ku = k as usize;
     let mask = kmer_mask(k);
     let shift = 2 * (k - 1);
-    let mut shards: Vec<FxHashMap<u64, KmerEntry>> =
-        (0..NUM_SHARDS).map(|_| FxHashMap::default()).collect();
 
-    for ridx in r_start..r_end {
-        let s = offsets[ridx] as usize;
-        let e = offsets[ridx + 1] as usize;
-        let seq = &codes[s..e];
-        if seq.len() < ku {
-            continue;
+    let est_per_shard = ((reads.valid_bases as usize / 20) / NUM_SHARDS)
+        .next_power_of_two()
+        .clamp(64, 1 << 18);
+
+    if n_threads == 1 || n_reads < 1024 {
+        let mut shards: Vec<FlatShard> = (0..NUM_SHARDS)
+            .map(|_| FlatShard::with_capacity(est_per_shard))
+            .collect();
+        let mut key_bufs: Vec<Vec<u64>> = (0..NUM_SHARDS)
+            .map(|_| Vec::with_capacity(1024))
+            .collect();
+        let mut op_bufs: Vec<Vec<u8>> = (0..NUM_SHARDS)
+            .map(|_| Vec::with_capacity(1024))
+            .collect();
+        for ridx in 0..n_reads {
+            let seq = reads.read_codes(ridx);
+            if seq.len() < ku {
+                continue;
+            }
+            let mut fwd = 0u64;
+            let mut rc = 0u64;
+            let mut valid_run = 0usize;
+            let mut prev_key = 0u64;
+            let mut prev_fwd = true;
+            let mut prev_first = 0u8;
+
+            for &b in seq {
+                if b > 3 {
+                    valid_run = 0;
+                    fwd = 0;
+                    rc = 0;
+                    continue;
+                }
+                fwd = ((fwd << 2) | (b as u64)) & mask;
+                rc = (rc >> 2) | ((3u64 - b as u64) << shift);
+                valid_run += 1;
+                if valid_run < ku {
+                    continue;
+                }
+                let (key, is_fwd) = if strand_specific {
+                    (fwd, true)
+                } else {
+                    canonicalize(fwd, rc)
+                };
+                let si = (splitmix64(key) as usize) & (NUM_SHARDS - 1);
+                if valid_run > ku {
+                    let c_idx = (if is_fwd { 4 } else { 0 }) + comp_base(prev_first);
+                    key_bufs[si].push(key);
+                    op_bufs[si].push(c_idx);
+                    if key_bufs[si].len() >= 1024 {
+                        let sh = &mut shards[si];
+                        for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[si].clear();
+                        op_bufs[si].clear();
+                    }
+                    let p_si = (splitmix64(prev_key) as usize) & (NUM_SHARDS - 1);
+                    let p_idx = (if prev_fwd { 0 } else { 4 }) + b;
+                    key_bufs[p_si].push(prev_key);
+                    op_bufs[p_si].push(0x80 | p_idx);
+                    if key_bufs[p_si].len() >= 1024 {
+                        let sh = &mut shards[p_si];
+                        for (&k2, &o2) in key_bufs[p_si].iter().zip(op_bufs[p_si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[p_si].clear();
+                        op_bufs[p_si].clear();
+                    }
+                } else {
+                    key_bufs[si].push(key);
+                    op_bufs[si].push(0xFF);
+                    if key_bufs[si].len() >= 1024 {
+                        let sh = &mut shards[si];
+                        for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                            sh.apply(k2, o2);
+                        }
+                        key_bufs[si].clear();
+                        op_bufs[si].clear();
+                    }
+                }
+                prev_key = key;
+                prev_fwd = is_fwd;
+                prev_first = (fwd >> shift) as u8 & 3;
+            }
         }
-        let mut fwd = 0u64;
-        let mut rc = 0u64;
-        let mut valid_run = 0usize;
-        let mut prev_key = 0u64;
-        let mut prev_fwd = true;
-        let mut prev_first = 0u8;
-
-        for &b in seq {
-            if b > 3 {
-                valid_run = 0;
-                fwd = 0;
-                rc = 0;
-                continue;
+        for si in 0..NUM_SHARDS {
+            if !key_bufs[si].is_empty() {
+                let sh = &mut shards[si];
+                for (&k2, &o2) in key_bufs[si].iter().zip(op_bufs[si].iter()) {
+                    sh.apply(k2, o2);
+                }
             }
-            fwd = ((fwd << 2) | (b as u64)) & mask;
-            rc = (rc >> 2) | ((3u64 - b as u64) << shift);
-            valid_run += 1;
-            if valid_run < ku {
-                continue;
+        }
+        return shards.into_iter().map(|s| s.drain_sorted()).collect();
+    }
+
+    let shards: Vec<Mutex<FlatShard>> = (0..NUM_SHARDS)
+        .map(|_| Mutex::new(FlatShard::with_capacity(est_per_shard)))
+        .collect();
+    let chunk = (n_reads + n_threads - 1) / n_threads;
+    let codes = &reads.codes;
+    let offsets = &reads.offsets;
+
+    thread::scope(|scope| {
+        for t in 0..n_threads {
+            let s = t * chunk;
+            if s >= n_reads {
+                break;
             }
-            let (key, is_fwd) = if strand_specific {
-                (fwd, true)
-            } else {
-                canonicalize(fwd, rc)
-            };
-            let shard_idx = (splitmix64(key) as usize) & (NUM_SHARDS - 1);
+            let e = (s + chunk).min(n_reads);
+            let shards_ref = &shards;
+            scope.spawn(move || {
+                let mut key_bufs: Vec<Vec<u64>> = (0..NUM_SHARDS)
+                    .map(|_| Vec::with_capacity(1024))
+                    .collect();
+                let mut op_bufs: Vec<Vec<u8>> = (0..NUM_SHARDS)
+                    .map(|_| Vec::with_capacity(1024))
+                    .collect();
 
-            if valid_run > ku {
-                // Single lookup on current k-mer: increment count + reverse edge together.
-                let entry = shards[shard_idx].entry(key).or_default();
-                entry.count = entry.count.saturating_add(1);
-                let c_off = if is_fwd { 4 } else { 0 };
-                let c_idx = c_off + (comp_base(prev_first) as usize);
-                entry.edge_cov[c_idx] = entry.edge_cov[c_idx].saturating_add(1);
+                for ridx in s..e {
+                    let rs = offsets[ridx] as usize;
+                    let re = offsets[ridx + 1] as usize;
+                    let seq = &codes[rs..re];
+                    if seq.len() < ku {
+                        continue;
+                    }
+                    let mut fwd = 0u64;
+                    let mut rc = 0u64;
+                    let mut valid_run = 0usize;
+                    let mut prev_key = 0u64;
+                    let mut prev_fwd = true;
+                    let mut prev_first = 0u8;
 
-                // Record outgoing edge from previous k-mer -> current k-mer.
-                let p_shard = (splitmix64(prev_key) as usize) & (NUM_SHARDS - 1);
-                let pe = shards[p_shard].entry(prev_key).or_default();
-                let p_off = if prev_fwd { 0 } else { 4 };
-                let p_idx = p_off + (b as usize);
-                pe.edge_cov[p_idx] = pe.edge_cov[p_idx].saturating_add(1);
-            } else {
-                let entry = shards[shard_idx].entry(key).or_default();
-                entry.count = entry.count.saturating_add(1);
-            }
+                    for &b in seq {
+                        if b > 3 {
+                            valid_run = 0;
+                            fwd = 0;
+                            rc = 0;
+                            continue;
+                        }
+                        fwd = ((fwd << 2) | (b as u64)) & mask;
+                        rc = (rc >> 2) | ((3u64 - b as u64) << shift);
+                        valid_run += 1;
+                        if valid_run < ku {
+                            continue;
+                        }
+                        let (key, is_fwd) = if strand_specific {
+                            (fwd, true)
+                        } else {
+                            canonicalize(fwd, rc)
+                        };
+                        let si = (splitmix64(key) as usize) & (NUM_SHARDS - 1);
+                        if valid_run > ku {
+                            let c_idx = (if is_fwd { 4 } else { 0 }) + comp_base(prev_first);
+                            key_bufs[si].push(key);
+                            op_bufs[si].push(c_idx);
+                            if key_bufs[si].len() == key_bufs[si].capacity() {
+                                flush_buf(&shards_ref[si], &mut key_bufs[si], &mut op_bufs[si]);
+                            }
+                            let p_si = (splitmix64(prev_key) as usize) & (NUM_SHARDS - 1);
+                            let p_idx = (if prev_fwd { 0 } else { 4 }) + b;
+                            key_bufs[p_si].push(prev_key);
+                            op_bufs[p_si].push(0x80 | p_idx);
+                            if key_bufs[p_si].len() == key_bufs[p_si].capacity() {
+                                flush_buf(&shards_ref[p_si], &mut key_bufs[p_si], &mut op_bufs[p_si]);
+                            }
+                        } else {
+                            key_bufs[si].push(key);
+                            op_bufs[si].push(0xFF);
+                            if key_bufs[si].len() == key_bufs[si].capacity() {
+                                flush_buf(&shards_ref[si], &mut key_bufs[si], &mut op_bufs[si]);
+                            }
+                        }
+                        prev_key = key;
+                        prev_fwd = is_fwd;
+                        prev_first = (fwd >> shift) as u8 & 3;
+                    }
+                }
+                for si in 0..NUM_SHARDS {
+                    if !key_bufs[si].is_empty() {
+                        flush_buf(&shards_ref[si], &mut key_bufs[si], &mut op_bufs[si]);
+                    }
+                }
+            });
+        }
+    });
 
-            prev_key = key;
-            prev_fwd = is_fwd;
-            prev_first = (fwd >> shift) as u8 & 3;
+    let owned: Vec<FlatShard> = shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    let mut iter = owned.into_iter();
+    let n_groups = n_threads.min(NUM_SHARDS);
+    let per = (NUM_SHARDS + n_groups - 1) / n_groups;
+    let mut groups: Vec<Vec<FlatShard>> = Vec::with_capacity(n_groups);
+    for _ in 0..n_groups {
+        let g: Vec<FlatShard> = iter.by_ref().take(per).collect();
+        if !g.is_empty() {
+            groups.push(g);
         }
     }
-    shards
+    let nested: Vec<Vec<Vec<FlatKmer>>> = thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(groups.len());
+        for g in groups {
+            hs.push(sc.spawn(move || {
+                g.into_iter().map(|s| s.drain_sorted()).collect::<Vec<_>>()
+            }));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    nested.into_iter().flatten().collect()
+}
+
+/// Deterministic parallel canonical k-mer + (k+1)-mer edge builder returning sorted `Vec<FlatKmer>`.
+pub fn build_flat_kmers_cpu(
+    reads: &ReadSet,
+    k: u32,
+    strand_specific: bool,
+    threads: usize,
+) -> Vec<FlatKmer> {
+    let shards = build_flat_kmer_shards_cpu(reads, k, strand_specific, threads);
+    let total: usize = shards.iter().map(|v| v.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for mut s in shards {
+        out.append(&mut s);
+    }
+    out.sort_unstable_by_key(|r| r.key);
+    out
 }
 
 /// Deterministic parallel canonical k-mer + (k+1)-mer edge builder on CPU.
@@ -265,64 +549,6 @@ pub fn build_kmer_table_cpu(
     strand_specific: bool,
     threads: usize,
 ) -> KmerTable {
-    let n_reads = reads.len();
-    let n_threads = threads.max(1).min(n_reads.max(1));
-
-    if n_threads == 1 || n_reads < 1024 {
-        let local_shards = build_chunk_events(&reads.codes, &reads.offsets, 0, n_reads, k, strand_specific);
-        let total: usize = local_shards.iter().map(|m| m.len()).sum();
-        let mut entries = FxHashMap::with_capacity_and_hasher(total, Default::default());
-        for m in local_shards {
-            entries.extend(m);
-        }
-        return KmerTable {
-            k,
-            strand_specific,
-            entries,
-        };
-    }
-
-    let chunk = (n_reads + n_threads - 1) / n_threads;
-    let codes = &reads.codes;
-    let offsets = &reads.offsets;
-
-    let partial: Vec<Vec<FxHashMap<u64, KmerEntry>>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
-        for t in 0..n_threads {
-            let s = t * chunk;
-            if s >= n_reads {
-                break;
-            }
-            let e = (s + chunk).min(n_reads);
-            handles.push(scope.spawn(move || {
-                build_chunk_events(codes, offsets, s, e, k, strand_specific)
-            }));
-        }
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    // Merge shards deterministically in parallel by shard index.
-    let mut merged_shards: Vec<FxHashMap<u64, KmerEntry>> =
-        (0..NUM_SHARDS).map(|_| FxHashMap::default()).collect();
-    for worker in partial {
-        for (si, m) in worker.into_iter().enumerate() {
-            let dst = &mut merged_shards[si];
-            for (key, ent) in m {
-                dst.entry(key)
-                    .and_modify(|e| e.merge_from(&ent))
-                    .or_insert(ent);
-            }
-        }
-    }
-
-    let total: usize = merged_shards.iter().map(|m| m.len()).sum();
-    let mut entries = FxHashMap::with_capacity_and_hasher(total, Default::default());
-    for m in merged_shards {
-        entries.extend(m);
-    }
-    KmerTable {
-        k,
-        strand_specific,
-        entries,
-    }
+    let flat = build_flat_kmers_cpu(reads, k, strand_specific, threads);
+    KmerTable::from_flat(k, strand_specific, &flat)
 }

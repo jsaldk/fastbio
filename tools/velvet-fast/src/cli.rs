@@ -2,11 +2,11 @@
 
 use crate::assembly::{write_outputs, VelvetgOpts};
 use crate::cuda_ffi::CudaBackend;
-use crate::fast_graph::run_assembly_fast;
-use crate::graph::{build_kmer_table_cpu, FlatKmer, KmerEntry, KmerTable};
+use crate::fast_graph::{run_assembly_fast_soa, FlatKmerIndex};
+use crate::graph::{build_flat_kmer_shards_cpu, build_flat_kmers_cpu, FlatKmer, KmerEntry};
 use crate::seqio::{load_inputs, FileFormat, InputSpec, ReadCategory};
 use crate::simd::SimdMode;
-use crate::vidx::{load_vidx, save_vidx, write_velvet_metadata};
+use crate::vidx::{load_vidx_soa, save_vidx_shards, write_velvet_metadata};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -273,16 +273,16 @@ fn run_velveth(opts: &GlobalOpts) -> Result<(), String> {
         .map_err(|e| format!("cannot create output directory '{dir}': {e}"))?;
 
     let mut used_device = "cpu".to_string();
-    let table_opt = if no_hash {
+    let shards_opt: Option<Vec<Vec<FlatKmer>>> = if no_hash {
         None
     } else {
-        let mut gpu_table: Option<KmerTable> = None;
+        let mut gpu_flat: Option<Vec<FlatKmer>> = None;
         if opts.device == DeviceMode::Gpu || opts.device == DeviceMode::Auto {
             match CudaBackend::try_load() {
                 Ok(cuda) => {
                     match cuda.extract_kmers(&reads.codes, &reads.offsets, k, strand_specific) {
                         Ok(recs) => {
-                            let flat: Vec<FlatKmer> = recs
+                            let mut flat: Vec<FlatKmer> = recs
                                 .into_iter()
                                 .map(|r| FlatKmer {
                                     key: r.key,
@@ -292,8 +292,9 @@ fn run_velveth(opts: &GlobalOpts) -> Result<(), String> {
                                     },
                                 })
                                 .collect();
+                            flat.sort_unstable_by_key(|r| r.key);
                             used_device = format!("gpu:cu{}:{}", cuda.toolkit_major, cuda.device_name);
-                            gpu_table = Some(KmerTable::from_flat(k, strand_specific, &flat));
+                            gpu_flat = Some(flat);
                         }
                         Err(e) => {
                             if opts.device == DeviceMode::Gpu {
@@ -310,16 +311,15 @@ fn run_velveth(opts: &GlobalOpts) -> Result<(), String> {
                 }
             }
         }
-        Some(match gpu_table {
-            Some(t) => t,
-            None => build_kmer_table_cpu(&reads, k, strand_specific, opts.threads),
+        Some(match gpu_flat {
+            Some(f) => vec![f],
+            None => build_flat_kmer_shards_cpu(&reads, k, strand_specific, opts.threads),
         })
     };
 
-    let n_kmers = table_opt.as_ref().map(|t| t.len()).unwrap_or(0);
-    save_vidx(
+    let n_kmers = save_vidx_shards(
         &dir_path.join("velvet_fast.vidx"),
-        table_opt.as_ref(),
+        shards_opt,
         &reads,
         k,
         strand_specific,
@@ -462,18 +462,18 @@ fn run_velvetg(opts: &GlobalOpts) -> Result<(), String> {
             vidx_path.display()
         ));
     }
-    let data = load_vidx(&vidx_path)?;
-    if data.kmers.is_empty() && data.reads.is_empty() {
+    let data = load_vidx_soa(&vidx_path)?;
+    if data.keys.is_empty() && data.reads.is_empty() {
         return Err("vidx contains no k-mers and no reads".into());
     }
-    let sorted_kmers: Vec<FlatKmer> = if data.kmers.is_empty() {
-        let table = build_kmer_table_cpu(&data.reads, data.k, data.strand_specific, opts.threads);
-        table.to_sorted_vec()
+    let fidx = if data.keys.is_empty() {
+        let flat = build_flat_kmers_cpu(&data.reads, data.k, data.strand_specific, opts.threads);
+        FlatKmerIndex::from_sorted_flat(data.k, &flat)
     } else {
-        data.kmers
+        FlatKmerIndex::from_soa(data.k, data.keys, data.counts, data.edges)
     };
 
-    let res = run_assembly_fast(data.k, &sorted_kmers, &data.reads, &vg)?;
+    let res = run_assembly_fast_soa(fidx, &data.reads, &vg, opts.threads)?;
     write_outputs(dir_path, &res, data.k, &vg)?;
 
     eprintln!(

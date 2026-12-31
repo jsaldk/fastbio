@@ -9,15 +9,18 @@ pub fn kmer_mask(k: u32) -> u64 {
     }
 }
 
+/// Bit-parallel 2-bit reverse-complement of a k-mer packed in LSB `2*k` bits.
 #[inline(always)]
 pub fn revcomp_u64(mut x: u64, k: u32) -> u64 {
-    // Swap adjacent 2-bit pairs using standard bit masks, then complement.
-    let mut r = 0u64;
-    for _ in 0..k {
-        r = (r << 2) | (3u64 - (x & 3u64));
-        x >>= 2;
+    x = !x;
+    x = ((x & 0x3333_3333_3333_3333) << 2) | ((x >> 2) & 0x3333_3333_3333_3333);
+    x = ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4) | ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F);
+    x = x.swap_bytes();
+    if k >= 32 {
+        x
+    } else {
+        x >> (64 - (k << 1))
     }
-    r
 }
 
 /// Fast canonical k-mer + strand flag.
@@ -83,7 +86,6 @@ pub fn step_fwd(key: u64, is_fwd: bool, b: u8, k: u32, mask: u64) -> (u64, bool,
     let next = ((cur << 2) | (b as u64 & 3)) & mask;
     let next_rc = revcomp_u64(next, k);
     let (nkey, n_fwd) = canonicalize(next, next_rc);
-    // Reverse edge back from successor goes out in the direction of comp(first_base).
     let back_b = comp_base(first_base);
     (nkey, n_fwd, back_b)
 }
