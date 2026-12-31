@@ -12,6 +12,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub const CDB_HEADER_BYTES: usize = 2048;
@@ -300,6 +301,267 @@ impl<'a> CdbReader<'a> {
             pos = end;
         }
         Ok(())
+    }
+}
+
+/// Lightweight positional-read CDB reader for single-key / metadata queries
+/// without mapping the entire `.cidx` file into process RSS.
+pub struct CdbFileReader {
+    file: File,
+    file_len: u64,
+    header: [(u32, u32); 256],
+    data_end: u64,
+    stats: CdbxStats,
+}
+
+impl CdbFileReader {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let file = File::open(path.as_ref())
+            .map_err(|e| format!("Error: cannot open file {}: {e}", path.as_ref().display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Error: cannot stat file {}: {e}", path.as_ref().display()))?;
+        if meta.is_dir() {
+            return Err(format!(
+                "Error: cannot open file {}: path is a directory",
+                path.as_ref().display()
+            ));
+        }
+        let n = meta.len();
+        if n < (CDB_HEADER_BYTES + 28) as u64 {
+            return Err("invalid or truncated .cidx file (too small)".to_string());
+        }
+
+        let mut hdr_buf = [0u8; CDB_HEADER_BYTES];
+        read_exact_at(&file, &mut hdr_buf, 0)
+            .map_err(|e| format!("failed to read .cidx header: {e}"))?;
+
+        let mut trl_fixed = [0u8; 28];
+        read_exact_at(&file, &mut trl_fixed, n - 28)
+            .map_err(|e| format!("failed to read .cidx trailer: {e}"))?;
+
+        if &trl_fixed[24..28] != CDBX_MAGIC {
+            return Err("invalid .cidx file (missing CDBX trailer magic)".to_string());
+        }
+        let db_name_len = read_u32_le(&trl_fixed, 20) as u64;
+        if n < (CDB_HEADER_BYTES as u64) + 28 + db_name_len {
+            return Err("corrupted .cidx trailer (invalid db_name length)".to_string());
+        }
+        let idx_flags = read_u32_le(&trl_fixed, 16);
+        let db_size = read_u64_le(&trl_fixed, 8);
+        let num_records = read_u32_le(&trl_fixed, 4);
+        let num_keys = read_u32_le(&trl_fixed, 0);
+        let name_start = n - 28 - db_name_len;
+
+        let mut name_buf = vec![0u8; db_name_len as usize];
+        if db_name_len > 0 {
+            read_exact_at(&file, &mut name_buf, name_start)
+                .map_err(|e| format!("failed to read .cidx db_name: {e}"))?;
+        }
+        let db_name = String::from_utf8_lossy(&name_buf).into_owned();
+
+        let mut header = [(0u32, 0u32); 256];
+        let mut data_end = name_start;
+        for (i, slot) in header.iter_mut().enumerate() {
+            let pos = read_u32_le(&hdr_buf, i * 8);
+            let len = read_u32_le(&hdr_buf, i * 8 + 4);
+            let end_byte = (pos as u64)
+                .checked_add((len as u64).saturating_mul(8))
+                .ok_or_else(|| "corrupted .cidx header overflow".to_string())?;
+            if (pos as usize) < CDB_HEADER_BYTES || end_byte > name_start {
+                return Err(format!(
+                    "corrupted .cidx hash table bounds for bucket {i} (pos={pos}, len={len})"
+                ));
+            }
+            if (len > 0 || i == 0) && (pos as u64) < data_end {
+                data_end = pos as u64;
+            }
+            *slot = (pos, len);
+        }
+        if data_end < CDB_HEADER_BYTES as u64 {
+            return Err("corrupted .cidx data section offset".to_string());
+        }
+
+        Ok(Self {
+            file,
+            file_len: n,
+            header,
+            data_end,
+            stats: CdbxStats {
+                db_name,
+                num_keys,
+                num_records,
+                db_size,
+                idx_flags,
+            },
+        })
+    }
+
+    #[inline]
+    pub fn stats(&self) -> &CdbxStats {
+        &self.stats
+    }
+
+    #[inline]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn lookup(
+        &self,
+        key: &[u8],
+        case_insensitive: bool,
+        all: bool,
+        out: &mut Vec<RecordSpan>,
+    ) -> Result<(), String> {
+        let h = if case_insensitive {
+            cdb_hash_lower(key)
+        } else {
+            cdb_hash(key)
+        };
+        let (tbl_pos, tbl_len) = self.header[(h & 0xff) as usize];
+        if tbl_len == 0 {
+            return Ok(());
+        }
+        let mut slot = (h >> 8) % tbl_len;
+        let base = tbl_pos as u64;
+        // Read in small 64-slot (512B) chunks starting at `slot` to avoid reading the whole bucket.
+        const PROBE_CHUNK: u32 = 64;
+        let mut chunk_buf = [0u8; (PROBE_CHUNK as usize) * 8];
+        let mut rec_buf: Vec<u8> = Vec::with_capacity(key.len() + 24);
+        let mut probed = 0u32;
+        while probed < tbl_len {
+            let run = (tbl_len - slot).min(tbl_len - probed).min(PROBE_CHUNK);
+            let nbytes = (run as usize) * 8;
+            read_exact_at(&self.file, &mut chunk_buf[..nbytes], base + (slot as u64) * 8)
+                .map_err(|e| format!("failed to probe .cidx bucket: {e}"))?;
+            for k in 0..run as usize {
+                let sh = read_u32_le(&chunk_buf, k * 8);
+                let rec_pos = read_u32_le(&chunk_buf, k * 8 + 4);
+                if rec_pos == 0 {
+                    return Ok(());
+                }
+                if sh == h {
+                    let rp = rec_pos as u64;
+                    if rp + 8 <= self.data_end {
+                        let mut rh = [0u8; 8];
+                        read_exact_at(&self.file, &mut rh, rp)
+                            .map_err(|e| format!("failed to read .cidx record header: {e}"))?;
+                        let kl = read_u32_le(&rh, 0) as usize;
+                        let vl = read_u32_le(&rh, 4) as usize;
+                        if kl == key.len() && rp + 8 + (kl as u64) + (vl as u64) <= self.data_end {
+                            rec_buf.resize(kl + vl, 0);
+                            read_exact_at(&self.file, &mut rec_buf, rp + 8)
+                                .map_err(|e| format!("failed to read .cidx record payload: {e}"))?;
+                            if CdbReader::key_eq(&rec_buf[..kl], key, case_insensitive) {
+                                if let Some(sp) = CdbReader::decode_val(&rec_buf[kl..kl + vl]) {
+                                    out.push(sp);
+                                    if !all {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            probed += run;
+            slot += run;
+            if slot == tbl_len {
+                slot = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during pread",
+                ));
+            }
+            Ok(n) => {
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Fill a single hash bucket (zeroed `tbl_slice` of `slots * 8` bytes) using fast
+/// direct linear probing with lazy DSU fallback if any probe exceeds 64 steps.
+/// Produces 100% bit-identical table layout to Bernstein CDB / DSU probing.
+pub fn fill_hash_bucket(tbl_slice: &mut [u8], entries: &[(u32, u32)], next_free: &mut Vec<u32>) {
+    tbl_slice.fill(0);
+    let slots = tbl_slice.len() / 8;
+    if slots == 0 || entries.is_empty() {
+        return;
+    }
+    let mut use_dsu = false;
+    for &(h, pos) in entries {
+        let s0 = ((h >> 8) as usize) % slots;
+        if !use_dsu {
+            let mut slot = s0;
+            let mut steps = 0usize;
+            loop {
+                let so = slot * 8;
+                let existing_pos = u32::from_le_bytes([
+                    tbl_slice[so + 4],
+                    tbl_slice[so + 5],
+                    tbl_slice[so + 6],
+                    tbl_slice[so + 7],
+                ]);
+                if existing_pos == 0 {
+                    let pair = (h as u64) | ((pos as u64) << 32);
+                    tbl_slice[so..so + 8].copy_from_slice(&pair.to_le_bytes());
+                    break;
+                }
+                slot += 1;
+                if slot == slots {
+                    slot = 0;
+                }
+                steps += 1;
+                if steps == 64 && slots >= 256 {
+                    // Lazily initialize DSU from already-placed slots for O(N) worst-case safety
+                    next_free.clear();
+                    next_free.reserve(slots);
+                    for s in 0..slots {
+                        let o = s * 8;
+                        let ep = u32::from_le_bytes([
+                            tbl_slice[o + 4],
+                            tbl_slice[o + 5],
+                            tbl_slice[o + 6],
+                            tbl_slice[o + 7],
+                        ]);
+                        if ep == 0 {
+                            next_free.push(s as u32);
+                        } else {
+                            next_free.push(if s + 1 == slots { 0 } else { (s + 1) as u32 });
+                        }
+                    }
+                    use_dsu = true;
+                    let s = find_free_slot(next_free, slot);
+                    let so2 = s * 8;
+                    let pair = (h as u64) | ((pos as u64) << 32);
+                    tbl_slice[so2..so2 + 8].copy_from_slice(&pair.to_le_bytes());
+                    next_free[s] = if s + 1 == slots { 0 } else { (s + 1) as u32 };
+                    break;
+                }
+            }
+        } else {
+            let s = find_free_slot(next_free, s0);
+            let so = s * 8;
+            let pair = (h as u64) | ((pos as u64) << 32);
+            tbl_slice[so..so + 8].copy_from_slice(&pair.to_le_bytes());
+            next_free[s] = if s + 1 == slots { 0 } else { (s + 1) as u32 };
+        }
     }
 }
 
@@ -662,57 +924,15 @@ fn build_hash_buckets(
     bucket_byte_offs: &[usize; 256],
     bucket_byte_lens: &[usize; 256],
 ) {
-    tbl_slice.fill(0);
     let mut next_free: Vec<u32> = Vec::new();
     for b in buckets {
         let blen = bucket_byte_lens[b];
         if blen == 0 {
             continue;
         }
-        let slots = blen / 8;
         let local_off = bucket_byte_offs[b] - base_off;
         let my_tbl = &mut tbl_slice[local_off..local_off + blen];
         let entries = &bucket_entries[bucket_starts[b]..bucket_starts[b + 1]];
-        if slots >= 256 {
-            if next_free.capacity() < slots {
-                next_free.reserve(slots - next_free.len());
-            }
-            unsafe {
-                next_free.set_len(slots);
-            }
-            for (s, slot) in next_free.iter_mut().enumerate() {
-                *slot = s as u32;
-            }
-            for &(h, pos) in entries {
-                let s0 = ((h >> 8) as usize) % slots;
-                let s = find_free_slot(&mut next_free, s0);
-                let so = s * 8;
-                let pair = (h as u64) | ((pos as u64) << 32);
-                my_tbl[so..so + 8].copy_from_slice(&pair.to_le_bytes());
-                next_free[s] = if s + 1 == slots { 0 } else { (s + 1) as u32 };
-            }
-        } else {
-            for &(h, pos) in entries {
-                let mut slot = ((h >> 8) as usize) % slots;
-                loop {
-                    let so = slot * 8;
-                    let existing_pos = u32::from_le_bytes([
-                        my_tbl[so + 4],
-                        my_tbl[so + 5],
-                        my_tbl[so + 6],
-                        my_tbl[so + 7],
-                    ]);
-                    if existing_pos == 0 {
-                        let pair = (h as u64) | ((pos as u64) << 32);
-                        my_tbl[so..so + 8].copy_from_slice(&pair.to_le_bytes());
-                        break;
-                    }
-                    slot += 1;
-                    if slot == slots {
-                        slot = 0;
-                    }
-                }
-            }
-        }
+        fill_hash_bucket(my_tbl, entries, &mut next_free);
     }
 }

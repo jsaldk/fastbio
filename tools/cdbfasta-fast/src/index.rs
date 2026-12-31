@@ -1,14 +1,15 @@
 use crate::cdb::{
-    cdb_hash, cdb_hash_lower, write_cidx_parallel, CdbKeyItem, IDX_FLAG_DEFAULT,
-    IDX_FLAG_FULL_AND_SHORTCUT, IDX_FLAG_MULTIKEY, IDX_FLAG_SHORTCUT_ONLY, KEY_FLAG_FROM_EXTRA,
-    KEY_FLAG_LOWER_FROM_SRC,
+    cdb_hash, cdb_hash_lower, fill_hash_bucket, read_exact_at, write_cidx_parallel, CdbKeyItem,
+    CDBX_MAGIC, CDB_HEADER_BYTES, IDX_FLAG_DEFAULT, IDX_FLAG_FULL_AND_SHORTCUT, IDX_FLAG_MULTIKEY,
+    IDX_FLAG_SHORTCUT_ONLY, KEY_FLAG_FROM_EXTRA, KEY_FLAG_LOWER_FROM_SRC,
 };
 use crate::cli::{DeviceMode, FastaArgs, KeyMode};
 use crate::gpu::CudaBackend;
 use crate::mmap::MmapFile;
-use crate::simd::{find_byte, scan_fasta_starts, scan_newlines, SimdMode};
+use crate::simd::{find_byte, scan_fasta_starts, scan_fasta_starts_into, scan_newlines, SimdMode};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 const GPU_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
@@ -1379,6 +1380,1033 @@ fn index_fastq_cpu_fused(
     (recs.len() as u32, items, extra)
 }
 
+#[inline]
+fn record_length_checked(start: u64, end: u64, prev_is_nl: bool) -> Result<u32, String> {
+    let mut len = end
+        .checked_sub(start)
+        .ok_or_else(|| "record end precedes start".to_string())?;
+    if len > 0 && prev_is_nl {
+        len -= 1;
+    }
+    u32::try_from(len).map_err(|_| "record length exceeds 32-bit CDB limit".to_string())
+}
+
+#[inline]
+fn emit_key_with_ci<F>(
+    key: &[u8],
+    case_insensitive: bool,
+    lower_scratch: &mut Vec<u8>,
+    emit: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u32) -> Result<(), String>,
+{
+    let h = cdb_hash(key);
+    emit(key, h)?;
+    if case_insensitive && has_ascii_upper(key) {
+        lower_scratch.clear();
+        lower_scratch.reserve(key.len());
+        for &b in key {
+            lower_scratch.push(if b.is_ascii_uppercase() { b + 32 } else { b });
+        }
+        let lh = cdb_hash(lower_scratch);
+        emit(lower_scratch, lh)?;
+    }
+    Ok(())
+}
+
+fn emit_ncbi_entry_keys_sink<F>(
+    tok: &[u8],
+    mode: &KeyMode,
+    case_insensitive: bool,
+    lower_scratch: &mut Vec<u8>,
+    pair_scratch: &mut Vec<u8>,
+    emit: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u32) -> Result<(), String>,
+{
+    if tok.is_empty() {
+        return Ok(());
+    }
+    emit_key_with_ci(tok, case_insensitive, lower_scratch, emit)?;
+    if !tok.contains(&b'|') {
+        return Ok(());
+    }
+
+    let emit_pair = matches!(mode, KeyMode::FullAndShortcut | KeyMode::FullAndAcc);
+    let emit_acc = matches!(mode, KeyMode::AccOnly | KeyMode::FullAndAcc);
+
+    if tok[0] == b'|' {
+        if emit_acc {
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            let mut s = 0usize;
+            for (i, &b) in tok.iter().enumerate() {
+                if b == b'|' {
+                    if i > s {
+                        parts.push((s, i));
+                    }
+                    s = i + 1;
+                }
+            }
+            if s < tok.len() {
+                parts.push((s, tok.len()));
+            }
+            if parts.len() >= 2 {
+                let (a0, a1) = parts[1];
+                emit_key_with_ci(&tok[a0..a1], case_insensitive, lower_scratch, emit)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut s = 0usize;
+    for (i, &b) in tok.iter().enumerate() {
+        if b == b'|' {
+            parts.push((s, i));
+            s = i + 1;
+        }
+    }
+    if s < tok.len() {
+        parts.push((s, tok.len()));
+    }
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    if parts.len() == 2 {
+        if emit_acc {
+            let (a0, a1) = parts[1];
+            if a1 > a0 {
+                emit_key_with_ci(&tok[a0..a1], case_insensitive, lower_scratch, emit)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut idx = 0usize;
+    while idx + 1 < parts.len() {
+        let (d0, d1) = parts[idx];
+        let (a0, a1) = parts[idx + 1];
+        if emit_pair && d1 > d0 && a1 > a0 {
+            if a0 == d1 + 1 {
+                emit_key_with_ci(&tok[d0..a1], case_insensitive, lower_scratch, emit)?;
+            } else {
+                pair_scratch.clear();
+                pair_scratch.extend_from_slice(&tok[d0..d1]);
+                pair_scratch.push(b'|');
+                pair_scratch.extend_from_slice(&tok[a0..a1]);
+                emit_key_with_ci(pair_scratch, case_insensitive, lower_scratch, emit)?;
+            }
+        }
+        if emit_acc && a1 > a0 {
+            emit_key_with_ci(&tok[a0..a1], case_insensitive, lower_scratch, emit)?;
+        }
+        idx += 2;
+    }
+    if idx < parts.len() {
+        let (r0, r1) = parts[idx];
+        if r1 > r0 {
+            emit_key_with_ci(&tok[r0..r1], case_insensitive, lower_scratch, emit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Extract keys from a single record's defline bytes (starting immediately after the delimiter,
+/// up to but excluding the first `\n`). Produces the exact same keys and hashes as
+/// `extract_keys_for_record`.
+#[allow(clippy::too_many_arguments)]
+fn extract_keys_from_defline_sink<F>(
+    raw_defline: &[u8],
+    key_mode: &KeyMode,
+    case_insensitive: bool,
+    strip_lut: &[bool; 256],
+    stopwords: &HashSet<Vec<u8>>,
+    lower_scratch: &mut Vec<u8>,
+    pair_scratch: &mut Vec<u8>,
+    emit: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u32) -> Result<(), String>,
+{
+    if raw_defline.is_empty() {
+        return Ok(());
+    }
+    if matches!(key_mode, KeyMode::Default | KeyMode::ShortcutOnly) {
+        let mut end = 0usize;
+        while end < raw_defline.len() && !is_default_stop(raw_defline[end]) {
+            end += 1;
+        }
+        if end > 0 {
+            let klen = if matches!(key_mode, KeyMode::ShortcutOnly) {
+                extract_shortcut_span(&raw_defline[..end])
+            } else {
+                end
+            };
+            emit_key_with_ci(&raw_defline[..klen], case_insensitive, lower_scratch, emit)?;
+        }
+        return Ok(());
+    }
+
+    let mut defline = raw_defline;
+    if defline.last() == Some(&b'\r') {
+        defline = &defline[..defline.len() - 1];
+    }
+
+    match key_mode {
+        KeyMode::Default | KeyMode::ShortcutOnly => unreachable!(),
+        KeyMode::FullAndShortcut | KeyMode::AccOnly | KeyMode::FullAndAcc => {
+            let mut pos = 0usize;
+            while pos < defline.len() {
+                let mut sep_pos = defline.len();
+                let mut sep_len = 0usize;
+                let mut j = pos;
+                while j < defline.len() {
+                    if defline[j] == 0x01 {
+                        sep_pos = j;
+                        sep_len = 1;
+                        break;
+                    }
+                    if j + 3 <= defline.len() && &defline[j..j + 3] == b"^|^" {
+                        sep_pos = j;
+                        sep_len = 3;
+                        break;
+                    }
+                    j += 1;
+                }
+                let sub = &defline[pos..sep_pos];
+                let mut tstart = 0usize;
+                while tstart < sub.len() && is_ws(sub[tstart]) {
+                    tstart += 1;
+                }
+                let mut tend = tstart;
+                while tend < sub.len() && !is_default_stop(sub[tend]) {
+                    tend += 1;
+                }
+                if tend > tstart {
+                    emit_ncbi_entry_keys_sink(
+                        &sub[tstart..tend],
+                        key_mode,
+                        case_insensitive,
+                        lower_scratch,
+                        pair_scratch,
+                        emit,
+                    )?;
+                }
+                if sep_len == 0 {
+                    break;
+                }
+                pos = sep_pos + sep_len;
+            }
+        }
+        KeyMode::Multi | KeyMode::NumKeys(_) | KeyMode::Fields(_) => {
+            let mut field_idx = 0usize;
+            let mut p = 0usize;
+            let mut prev_tok: Option<&[u8]> = None;
+            while p < defline.len() {
+                while p < defline.len() && is_ws(defline[p]) {
+                    p += 1;
+                }
+                if p >= defline.len() {
+                    break;
+                }
+                let t0 = p;
+                while p < defline.len() && !is_ws(defline[p]) {
+                    p += 1;
+                }
+                field_idx += 1;
+                let keep = match key_mode {
+                    KeyMode::Multi => true,
+                    KeyMode::NumKeys(k) => field_idx <= *k,
+                    KeyMode::Fields(ranges) => field_selected(field_idx, ranges),
+                    _ => false,
+                };
+                if !keep {
+                    if let KeyMode::NumKeys(k) = key_mode {
+                        if field_idx > *k {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let raw = &defline[t0..p];
+                let trimmed = trim_strip(raw, strip_lut);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !stopwords.is_empty() && stopwords.contains(trimmed) {
+                    continue;
+                }
+                if prev_tok == Some(trimmed) {
+                    continue;
+                }
+                prev_tok = Some(trimmed);
+                emit_key_with_ci(trimmed, case_insensitive, lower_scratch, emit)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_cdb_kv_to_writer<W: Write>(
+    w: &mut W,
+    cur_pos: &mut u64,
+    key: &[u8],
+    db_offset: u64,
+    rec_len: u32,
+) -> Result<u32, String> {
+    if *cur_pos > u32::MAX as u64 {
+        return Err("index size exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+    }
+    let klen = u32::try_from(key.len())
+        .map_err(|_| "key length exceeds 32-bit CDB limit".to_string())?;
+    let vlen: u32 = if db_offset > u32::MAX as u64 { 12 } else { 8 };
+    let rec_pos = *cur_pos as u32;
+    let mut hdr = [0u8; 8];
+    hdr[0..4].copy_from_slice(&klen.to_le_bytes());
+    hdr[4..8].copy_from_slice(&vlen.to_le_bytes());
+    w.write_all(&hdr).map_err(|e| format!("failed to write index: {e}"))?;
+    w.write_all(key).map_err(|e| format!("failed to write index: {e}"))?;
+    if vlen == 8 {
+        let mut val = [0u8; 8];
+        val[0..4].copy_from_slice(&(db_offset as u32).to_le_bytes());
+        val[4..8].copy_from_slice(&rec_len.to_le_bytes());
+        w.write_all(&val).map_err(|e| format!("failed to write index: {e}"))?;
+    } else {
+        let mut val = [0u8; 12];
+        val[0..8].copy_from_slice(&db_offset.to_le_bytes());
+        val[8..12].copy_from_slice(&rec_len.to_le_bytes());
+        w.write_all(&val).map_err(|e| format!("failed to write index: {e}"))?;
+    }
+    *cur_pos += 8 + (klen as u64) + (vlen as u64);
+    Ok(rec_pos)
+}
+
+#[inline]
+fn push_cdb_kv_to_vec(
+    buf: &mut Vec<u8>,
+    key: &[u8],
+    db_offset: u64,
+    rec_len: u32,
+) -> Result<u32, String> {
+    let local_pos = u32::try_from(buf.len())
+        .map_err(|_| "index size exceeds 4 GiB CDB 32-bit pointer limit".to_string())?;
+    let klen = u32::try_from(key.len())
+        .map_err(|_| "key length exceeds 32-bit CDB limit".to_string())?;
+    let vlen: u32 = if db_offset > u32::MAX as u64 { 12 } else { 8 };
+    buf.reserve(8 + key.len() + vlen as usize);
+    buf.extend_from_slice(&klen.to_le_bytes());
+    buf.extend_from_slice(&vlen.to_le_bytes());
+    buf.extend_from_slice(key);
+    if vlen == 8 {
+        buf.extend_from_slice(&(db_offset as u32).to_le_bytes());
+        buf.extend_from_slice(&rec_len.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&db_offset.to_le_bytes());
+        buf.extend_from_slice(&rec_len.to_le_bytes());
+    }
+    Ok(local_pos)
+}
+
+/// Capture defline bytes (after 1-byte delimiter) from `slice`, returning whether `\n` was reached.
+#[inline]
+fn capture_defline(slice: &[u8], simd: SimdMode, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if let Some(nl) = find_byte(slice, b'\n', simd) {
+        out.extend_from_slice(&slice[..nl]);
+        true
+    } else {
+        out.extend_from_slice(slice);
+        false
+    }
+}
+
+/// Streaming single-thread FASTA indexer: reads 4 MiB slabs (no mmap of FASTA),
+/// streams CDB data records directly to disk starting at offset 2048, then writes
+/// 256 hash tables one bucket at a time + CDBX trailer + 2048-byte header.
+/// Peak RSS is O(num_keys * 8 bytes) instead of O(fasta_size + cidx_size).
+fn index_fasta_stream_1t(
+    mut file: File,
+    db_size: u64,
+    delim: u8,
+    args: &FastaArgs,
+    idx_flags: u32,
+    strip_lut: &[bool; 256],
+    stopwords: &HashSet<Vec<u8>>,
+) -> Result<u32, String> {
+    let mut out_file = File::create(&args.output)
+        .map_err(|e| format!("failed to create '{}': {e}", args.output))?;
+    out_file
+        .seek(SeekFrom::Start(CDB_HEADER_BYTES as u64))
+        .map_err(|e| format!("failed to seek '{}': {e}", args.output))?;
+    let mut bw = BufWriter::with_capacity(1024 * 1024, out_file);
+
+    let mut cur_pos: u64 = CDB_HEADER_BYTES as u64;
+    let mut num_records: u64 = 0;
+    let mut num_keys: u64 = 0;
+    let mut buckets: Vec<Vec<(u32, u32)>> = (0..256).map(|_| Vec::new()).collect();
+
+    const SLAB_BYTES: usize = 4 * 1024 * 1024;
+    let mut slab = vec![0u8; SLAB_BYTES + 1];
+    let mut scan_scratch = Vec::new();
+    let mut starts = Vec::new();
+    let mut lower_scratch = Vec::new();
+    let mut pair_scratch = Vec::new();
+
+    let mut pending_start: Option<u64> = None;
+    let mut pending_defline: Vec<u8> = Vec::new();
+    let mut pending_defline_done = false;
+    let mut file_off: u64 = 0;
+    let mut prev_last_byte: u8 = 0;
+    let mut have_prev_byte = false;
+
+    while file_off < db_size {
+        let overlap = if have_prev_byte { 1usize } else { 0usize };
+        if overlap == 1 {
+            slab[0] = prev_last_byte;
+        }
+        let mut nread = 0usize;
+        while nread < SLAB_BYTES {
+            let r = file
+                .read(&mut slab[overlap + nread..overlap + SLAB_BYTES])
+                .map_err(|e| format!("failed to read '{}': {e}", args.input))?;
+            if r == 0 {
+                break;
+            }
+            nread += r;
+        }
+        if nread == 0 {
+            break;
+        }
+        let slice = &slab[..overlap + nread];
+        let base_off = file_off - overlap as u64;
+        let check_zero = file_off == 0;
+        let slab_end_off = file_off + nread as u64;
+
+        scan_fasta_starts_into(
+            slice,
+            delim,
+            check_zero,
+            base_off,
+            args.simd,
+            &mut scan_scratch,
+            &mut starts,
+        );
+
+        if starts.is_empty() {
+            if pending_start.is_some() && !pending_defline_done {
+                let new_data = &slice[overlap..];
+                if let Some(nl) = find_byte(new_data, b'\n', args.simd) {
+                    pending_defline.extend_from_slice(&new_data[..nl]);
+                    pending_defline_done = true;
+                } else {
+                    pending_defline.extend_from_slice(new_data);
+                }
+            }
+        } else {
+            // Complete pending record from previous slab using starts[0]
+            if let Some(p_start) = pending_start.take() {
+                let first_start = starts[0];
+                let first_local = (first_start - base_off) as usize;
+                if !pending_defline_done {
+                    let tail = &slice[overlap..first_local];
+                    if let Some(nl) = find_byte(tail, b'\n', args.simd) {
+                        pending_defline.extend_from_slice(&tail[..nl]);
+                    } else {
+                        pending_defline.extend_from_slice(tail);
+                    }
+                }
+                let prev_is_nl = first_local > 0 && slice[first_local - 1] == b'\n';
+                let rec_len = record_length_checked(p_start, first_start, prev_is_nl)?;
+                extract_keys_from_defline_sink(
+                    &pending_defline,
+                    &args.key_mode,
+                    args.case_insensitive,
+                    strip_lut,
+                    stopwords,
+                    &mut lower_scratch,
+                    &mut pair_scratch,
+                    &mut |k, h| {
+                        let rp = write_cdb_kv_to_writer(&mut bw, &mut cur_pos, k, p_start, rec_len)?;
+                        buckets[(h & 0xff) as usize].push((h, rp));
+                        num_keys += 1;
+                        Ok(())
+                    },
+                )?;
+                num_records += 1;
+            }
+
+            // Emit all interior records completely contained in this slab
+            for i in 0..starts.len() - 1 {
+                let r_start = starts[i];
+                let r_end = starts[i + 1];
+                let l_start = (r_start - base_off) as usize;
+                let l_end = (r_end - base_off) as usize;
+                let prev_is_nl = l_end > l_start && slice[l_end - 1] == b'\n';
+                let rec_len = record_length_checked(r_start, r_end, prev_is_nl)?;
+                let def_end = l_start + 1 + find_byte(&slice[l_start + 1..l_end], b'\n', args.simd).unwrap_or(l_end - (l_start + 1));
+                let def_slice = if l_start + 1 <= def_end {
+                    &slice[l_start + 1..def_end]
+                } else {
+                    &[]
+                };
+                extract_keys_from_defline_sink(
+                    def_slice,
+                    &args.key_mode,
+                    args.case_insensitive,
+                    strip_lut,
+                    stopwords,
+                    &mut lower_scratch,
+                    &mut pair_scratch,
+                    &mut |k, h| {
+                        let rp = write_cdb_kv_to_writer(&mut bw, &mut cur_pos, k, r_start, rec_len)?;
+                        buckets[(h & 0xff) as usize].push((h, rp));
+                        num_keys += 1;
+                        Ok(())
+                    },
+                )?;
+                num_records += 1;
+            }
+
+            // Stash the last record start as pending for the next slab / EOF
+            let last_start = *starts.last().unwrap();
+            let last_local = (last_start - base_off) as usize;
+            pending_start = Some(last_start);
+            let after_delim = if last_local + 1 <= slice.len() {
+                &slice[last_local + 1..]
+            } else {
+                &[]
+            };
+            pending_defline_done = capture_defline(after_delim, args.simd, &mut pending_defline);
+        }
+
+        prev_last_byte = slice[slice.len() - 1];
+        have_prev_byte = true;
+        file_off = slab_end_off;
+    }
+
+    // Flush final pending record at EOF
+    if let Some(p_start) = pending_start.take() {
+        let prev_is_nl = have_prev_byte && prev_last_byte == b'\n';
+        let rec_len = record_length_checked(p_start, db_size, prev_is_nl)?;
+        extract_keys_from_defline_sink(
+            &pending_defline,
+            &args.key_mode,
+            args.case_insensitive,
+            strip_lut,
+            stopwords,
+            &mut lower_scratch,
+            &mut pair_scratch,
+            &mut |k, h| {
+                let rp = write_cdb_kv_to_writer(&mut bw, &mut cur_pos, k, p_start, rec_len)?;
+                buckets[(h & 0xff) as usize].push((h, rp));
+                num_keys += 1;
+                Ok(())
+            },
+        )?;
+        num_records += 1;
+    }
+
+    if num_keys > u32::MAX as u64 {
+        return Err("number of keys exceeds 32-bit CDB limit".to_string());
+    }
+    if num_records > u32::MAX as u64 {
+        return Err("number of records exceeds 32-bit CDB limit".to_string());
+    }
+    if cur_pos > u32::MAX as u64 {
+        return Err("index size exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+    }
+
+    // Compute 256 hash table header entries and write each hash table one bucket at a time
+    let mut header = [(0u32, 0u32); 256];
+    let mut tbl_cursor = cur_pos;
+    let mut tbl_buf: Vec<u8> = Vec::new();
+    let mut next_free: Vec<u32> = Vec::new();
+    for (b, entries) in buckets.iter().enumerate() {
+        if tbl_cursor > u32::MAX as u64 {
+            return Err("index hash table exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+        }
+        let slots = entries.len().saturating_mul(2);
+        header[b] = (tbl_cursor as u32, slots as u32);
+        let blen = slots * 8;
+        if blen > 0 {
+            tbl_buf.resize(blen, 0);
+            fill_hash_bucket(&mut tbl_buf[..blen], entries, &mut next_free);
+            bw.write_all(&tbl_buf[..blen])
+                .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+        }
+        tbl_cursor += blen as u64;
+    }
+
+    // Write CDBX trailer
+    let db_name_bytes = args.input.as_bytes();
+    bw.write_all(db_name_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+    let mut trailer_fixed = [0u8; 28];
+    trailer_fixed[0..4].copy_from_slice(&(num_keys as u32).to_le_bytes());
+    trailer_fixed[4..8].copy_from_slice(&(num_records as u32).to_le_bytes());
+    trailer_fixed[8..16].copy_from_slice(&db_size.to_le_bytes());
+    trailer_fixed[16..20].copy_from_slice(&idx_flags.to_le_bytes());
+    trailer_fixed[20..24].copy_from_slice(&(db_name_bytes.len() as u32).to_le_bytes());
+    trailer_fixed[24..28].copy_from_slice(CDBX_MAGIC);
+    bw.write_all(&trailer_fixed)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+    bw.flush()
+        .map_err(|e| format!("failed to flush '{}': {e}", args.output))?;
+
+    // Seek back to 0 and write 2048-byte CDB header
+    let mut out_file = bw
+        .into_inner()
+        .map_err(|e| format!("failed to flush '{}': {}", args.output, e.error()))?;
+    out_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek '{}': {e}", args.output))?;
+    let mut hdr_bytes = [0u8; CDB_HEADER_BYTES];
+    for (b, &(pos, len)) in header.iter().enumerate() {
+        let o = b * 8;
+        hdr_bytes[o..o + 4].copy_from_slice(&pos.to_le_bytes());
+        hdr_bytes[o + 4..o + 8].copy_from_slice(&len.to_le_bytes());
+    }
+    out_file
+        .write_all(&hdr_bytes)
+        .map_err(|e| format!("failed to write header '{}': {e}", args.output))?;
+    Ok(num_records as u32)
+}
+
+struct StreamChunkOut {
+    num_records: u64,
+    first_start: Option<(u64, bool)>, // (offset, byte_before_is_nl)
+    last_pending: Option<(u64, Vec<u8>, bool)>, // (start, defline, defline_done)
+    data_buf: Vec<u8>,
+    entries: Vec<(u32, u32)>, // (hash, local_offset_in_data_buf)
+    bucket_counts: [usize; 256],
+}
+
+/// Multi-thread bounded-slab positional-read (`pread`) FASTA indexer.
+/// Each worker reads its range in 2 MiB slabs (no full-file mmap), encodes CDB
+/// data records directly without intermediate `CdbKeyItem` or `out_buf` copies,
+/// streams data chunks to disk and drops them before building hash tables in parallel.
+fn index_fasta_stream_mt(
+    file: &File,
+    db_size: u64,
+    delim: u8,
+    args: &FastaArgs,
+    idx_flags: u32,
+    strip_lut: &[bool; 256],
+    stopwords: &HashSet<Vec<u8>>,
+) -> Result<u32, String> {
+    let nt = args.threads.clamp(1, 32);
+    let chunk_bytes = (db_size as usize).div_ceil(nt) as u64;
+
+    let parts_res: Vec<Result<StreamChunkOut, String>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(nt);
+        for t in 0..nt {
+            let range_start = (t as u64) * chunk_bytes;
+            if range_start >= db_size {
+                break;
+            }
+            let range_end = (range_start + chunk_bytes).min(db_size);
+            let km = &args.key_mode;
+            let ci = args.case_insensitive;
+            let simd = args.simd;
+            handles.push(s.spawn(move || -> Result<StreamChunkOut, String> {
+                const SLAB_BYTES: usize = 2 * 1024 * 1024;
+                let mut slab = vec![0u8; SLAB_BYTES + 1];
+                let mut scan_scratch = Vec::new();
+                let mut starts = Vec::new();
+                let mut lower_scratch = Vec::new();
+                let mut pair_scratch = Vec::new();
+
+                let mut data_buf: Vec<u8> = Vec::with_capacity(((range_end - range_start) as usize / 16).max(4096));
+                let mut entries: Vec<(u32, u32)> = Vec::with_capacity(((range_end - range_start) as usize / 256).max(64));
+                let mut bucket_counts = [0usize; 256];
+                let mut num_records: u64 = 0;
+
+                let mut first_start: Option<(u64, bool)> = None;
+                let mut pending_start: Option<u64> = None;
+                let mut pending_defline: Vec<u8> = Vec::new();
+                let mut pending_defline_done = false;
+
+                let mut cur_off = range_start;
+                let mut have_prev = false;
+                let mut prev_byte: u8 = 0;
+                if t > 0 {
+                    let mut pb = [0u8; 1];
+                    read_exact_at(file, &mut pb, range_start - 1)
+                        .map_err(|e| format!("failed to pread '{}': {e}", args.input))?;
+                    prev_byte = pb[0];
+                    have_prev = true;
+                }
+
+                while cur_off < range_end {
+                    let overlap = if have_prev { 1usize } else { 0usize };
+                    if overlap == 1 {
+                        slab[0] = prev_byte;
+                    }
+                    let want = ((range_end - cur_off) as usize).min(SLAB_BYTES);
+                    read_exact_at(file, &mut slab[overlap..overlap + want], cur_off)
+                        .map_err(|e| format!("failed to pread '{}': {e}", args.input))?;
+                    let slice = &slab[..overlap + want];
+                    let base_off = cur_off - overlap as u64;
+                    let check_zero = cur_off == 0;
+
+                    scan_fasta_starts_into(
+                        slice,
+                        delim,
+                        check_zero,
+                        base_off,
+                        simd,
+                        &mut scan_scratch,
+                        &mut starts,
+                    );
+
+                    if starts.is_empty() {
+                        if pending_start.is_some() && !pending_defline_done {
+                            let new_data = &slice[overlap..];
+                            if let Some(nl) = find_byte(new_data, b'\n', simd) {
+                                pending_defline.extend_from_slice(&new_data[..nl]);
+                                pending_defline_done = true;
+                            } else {
+                                pending_defline.extend_from_slice(new_data);
+                            }
+                        }
+                    } else {
+                        if first_start.is_none() {
+                            let fs = starts[0];
+                            let fl = (fs - base_off) as usize;
+                            let prev_nl = fl > 0 && slice[fl - 1] == b'\n';
+                            first_start = Some((fs, prev_nl));
+                        }
+                        if let Some(p_start) = pending_start.take() {
+                            let s0 = starts[0];
+                            let l0 = (s0 - base_off) as usize;
+                            if !pending_defline_done {
+                                let tail = &slice[overlap..l0];
+                                if let Some(nl) = find_byte(tail, b'\n', simd) {
+                                    pending_defline.extend_from_slice(&tail[..nl]);
+                                } else {
+                                    pending_defline.extend_from_slice(tail);
+                                }
+                            }
+                            let prev_is_nl = l0 > 0 && slice[l0 - 1] == b'\n';
+                            let rec_len = record_length_checked(p_start, s0, prev_is_nl)?;
+                            extract_keys_from_defline_sink(
+                                &pending_defline,
+                                km,
+                                ci,
+                                strip_lut,
+                                stopwords,
+                                &mut lower_scratch,
+                                &mut pair_scratch,
+                                &mut |k, h| {
+                                    let lpos = push_cdb_kv_to_vec(&mut data_buf, k, p_start, rec_len)?;
+                                    entries.push((h, lpos));
+                                    bucket_counts[(h & 0xff) as usize] += 1;
+                                    Ok(())
+                                },
+                            )?;
+                            num_records += 1;
+                        }
+
+                        for i in 0..starts.len() - 1 {
+                            let r_start = starts[i];
+                            let r_end = starts[i + 1];
+                            let l_start = (r_start - base_off) as usize;
+                            let l_end = (r_end - base_off) as usize;
+                            let prev_is_nl = l_end > l_start && slice[l_end - 1] == b'\n';
+                            let rec_len = record_length_checked(r_start, r_end, prev_is_nl)?;
+                            let def_end = l_start + 1 + find_byte(&slice[l_start + 1..l_end], b'\n', simd).unwrap_or(l_end - (l_start + 1));
+                            let def_slice = if l_start + 1 <= def_end {
+                                &slice[l_start + 1..def_end]
+                            } else {
+                                &[]
+                            };
+                            extract_keys_from_defline_sink(
+                                def_slice,
+                                km,
+                                ci,
+                                strip_lut,
+                                stopwords,
+                                &mut lower_scratch,
+                                &mut pair_scratch,
+                                &mut |k, h| {
+                                    let lpos = push_cdb_kv_to_vec(&mut data_buf, k, r_start, rec_len)?;
+                                    entries.push((h, lpos));
+                                    bucket_counts[(h & 0xff) as usize] += 1;
+                                    Ok(())
+                                },
+                            )?;
+                            num_records += 1;
+                        }
+
+                        let last_start = *starts.last().unwrap();
+                        let last_local = (last_start - base_off) as usize;
+                        pending_start = Some(last_start);
+                        let after_delim = if last_local + 1 <= slice.len() {
+                            &slice[last_local + 1..]
+                        } else {
+                            &[]
+                        };
+                        pending_defline_done = capture_defline(after_delim, simd, &mut pending_defline);
+                    }
+
+                    prev_byte = slice[slice.len() - 1];
+                    have_prev = true;
+                    cur_off += want as u64;
+                }
+
+                let last_pending = pending_start.map(|ps| (ps, pending_defline, pending_defline_done));
+                Ok(StreamChunkOut {
+                    num_records,
+                    first_start,
+                    last_pending,
+                    data_buf,
+                    entries,
+                    bucket_counts,
+                })
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut parts = Vec::with_capacity(parts_res.len());
+    for r in parts_res {
+        parts.push(r?);
+    }
+
+    // Check trailing byte of entire file once for EOF record_length
+    let eof_is_nl = if db_size > 0 {
+        let mut lb = [0u8; 1];
+        read_exact_at(file, &mut lb, db_size - 1)
+            .map_err(|e| format!("failed to pread '{}': {e}", args.input))?;
+        lb[0] == b'\n'
+    } else {
+        false
+    };
+
+    // Resolve each chunk's boundary record (at most 1 per thread)
+    let mut lower_scratch = Vec::new();
+    let mut pair_scratch = Vec::new();
+    let mut def_extra = vec![0u8; 4096];
+    let n_parts = parts.len();
+    for idx in 0..n_parts {
+        let Some((p_start, mut p_def, p_done)) = parts[idx].last_pending.take() else {
+            continue;
+        };
+        let mut next_info: Option<(u64, bool)> = None;
+        for nxt in &parts[idx + 1..] {
+            if let Some(fi) = nxt.first_start {
+                next_info = Some(fi);
+                break;
+            }
+        }
+        let (next_start, prev_is_nl) = next_info.unwrap_or((db_size, eof_is_nl));
+        if !p_done {
+            // Defline crossed chunk boundary: pread remaining defline bytes up to `\n` or `next_start`
+            let mut off = p_start + 1 + p_def.len() as u64;
+            while off < next_start {
+                let want = ((next_start - off) as usize).min(def_extra.len());
+                read_exact_at(file, &mut def_extra[..want], off)
+                    .map_err(|e| format!("failed to pread '{}': {e}", args.input))?;
+                if let Some(nl) = find_byte(&def_extra[..want], b'\n', args.simd) {
+                    p_def.extend_from_slice(&def_extra[..nl]);
+                    break;
+                }
+                p_def.extend_from_slice(&def_extra[..want]);
+                off += want as u64;
+            }
+        }
+        let rec_len = record_length_checked(p_start, next_start, prev_is_nl)?;
+        let part = &mut parts[idx];
+        extract_keys_from_defline_sink(
+            &p_def,
+            &args.key_mode,
+            args.case_insensitive,
+            strip_lut,
+            stopwords,
+            &mut lower_scratch,
+            &mut pair_scratch,
+            &mut |k, h| {
+                let lpos = push_cdb_kv_to_vec(&mut part.data_buf, k, p_start, rec_len)?;
+                part.entries.push((h, lpos));
+                part.bucket_counts[(h & 0xff) as usize] += 1;
+                Ok(())
+            },
+        )?;
+        part.num_records += 1;
+    }
+
+    // Aggregate totals, chunk offsets, and bucket counts
+    let mut num_records: u64 = 0;
+    let mut num_keys: u64 = 0;
+    let mut bucket_counts = [0usize; 256];
+    let mut chunk_data_starts = Vec::with_capacity(n_parts);
+    let mut cur_pos: u64 = CDB_HEADER_BYTES as u64;
+    for p in &parts {
+        if cur_pos > u32::MAX as u64 {
+            return Err("index size exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+        }
+        chunk_data_starts.push(cur_pos as u32);
+        cur_pos += p.data_buf.len() as u64;
+        num_records += p.num_records;
+        num_keys += p.entries.len() as u64;
+        for (b, bc) in bucket_counts.iter_mut().enumerate() {
+            *bc += p.bucket_counts[b];
+        }
+    }
+    if cur_pos > u32::MAX as u64 {
+        return Err("index size exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+    }
+    if num_keys > u32::MAX as u64 {
+        return Err("number of keys exceeds 32-bit CDB limit".to_string());
+    }
+    if num_records > u32::MAX as u64 {
+        return Err("number of records exceeds 32-bit CDB limit".to_string());
+    }
+    let data_end = cur_pos;
+
+    let mut header = [(0u32, 0u32); 256];
+    let mut tbl_cursor = data_end;
+    let mut bucket_byte_offs = [0usize; 256];
+    let mut bucket_byte_lens = [0usize; 256];
+    let mut bucket_starts = [0usize; 257];
+    for b in 0..256 {
+        if tbl_cursor > u32::MAX as u64 {
+            return Err("index hash table exceeds 4 GiB CDB 32-bit pointer limit".to_string());
+        }
+        let slots = bucket_counts[b].saturating_mul(2);
+        header[b] = (tbl_cursor as u32, slots as u32);
+        bucket_byte_offs[b] = (tbl_cursor - data_end) as usize;
+        let bytes = slots * 8;
+        bucket_byte_lens[b] = bytes;
+        tbl_cursor += bytes as u64;
+        bucket_starts[b + 1] = bucket_starts[b] + bucket_counts[b];
+    }
+    let tables_bytes = (tbl_cursor - data_end) as usize;
+
+    // Stream [header][data_bufs] to disk and free data_bufs BEFORE allocating hash tables
+    let out_file = File::create(&args.output)
+        .map_err(|e| format!("failed to create '{}': {e}", args.output))?;
+    let mut bw = BufWriter::with_capacity(1024 * 1024, out_file);
+    let mut hdr_bytes = [0u8; CDB_HEADER_BYTES];
+    for (b, &(pos, len)) in header.iter().enumerate() {
+        let o = b * 8;
+        hdr_bytes[o..o + 4].copy_from_slice(&pos.to_le_bytes());
+        hdr_bytes[o + 4..o + 8].copy_from_slice(&len.to_le_bytes());
+    }
+    bw.write_all(&hdr_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+    for p in &mut parts {
+        if !p.data_buf.is_empty() {
+            bw.write_all(&p.data_buf)
+                .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+        }
+        p.data_buf = Vec::new();
+    }
+
+    // Scatter (hash, global_pos) into bucket_entries in parallel
+    let mut chunk_bucket_offs = vec![[0usize; 256]; n_parts];
+    for b in 0..256 {
+        let mut off = bucket_starts[b];
+        for c in 0..n_parts {
+            chunk_bucket_offs[c][b] = off;
+            off += parts[c].bucket_counts[b];
+        }
+    }
+    let n_keys_usize = num_keys as usize;
+    let mut bucket_entries: Vec<(u32, u32)> = Vec::with_capacity(n_keys_usize);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        bucket_entries.set_len(n_keys_usize);
+    }
+    let entries_ptr = bucket_entries.as_mut_ptr() as usize;
+    std::thread::scope(|s| {
+        for (c, part) in parts.iter().enumerate() {
+            let sub = &part.entries;
+            let base_pos = chunk_data_starts[c];
+            let mut write_offs = chunk_bucket_offs[c];
+            s.spawn(move || {
+                let base = entries_ptr as *mut (u32, u32);
+                for &(h, lpos) in sub {
+                    let bk = (h & 0xff) as usize;
+                    let widx = write_offs[bk];
+                    write_offs[bk] = widx + 1;
+                    unsafe {
+                        *base.add(widx) = (h, base_pos + lpos);
+                    }
+                }
+            });
+        }
+    });
+    drop(parts);
+
+    // Build 256 hash tables in parallel
+    let mut tbl_buf: Vec<u8> = Vec::with_capacity(tables_bytes);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        tbl_buf.set_len(tables_bytes);
+    }
+    let b_per_t = 256_usize.div_ceil(nt);
+    std::thread::scope(|s| {
+        let mut rem_tbl = tbl_buf.as_mut_slice();
+        let mut b0 = 0usize;
+        while b0 < 256 {
+            let b1 = (b0 + b_per_t).min(256);
+            let off0 = bucket_byte_offs[b0];
+            let off1 = if b1 < 256 {
+                bucket_byte_offs[b1]
+            } else {
+                tables_bytes
+            };
+            let (my_tbl, rest) = rem_tbl.split_at_mut(off1 - off0);
+            rem_tbl = rest;
+            let entries_ref = &bucket_entries;
+            let starts_ref = &bucket_starts;
+            let offs_ref = &bucket_byte_offs;
+            let lens_ref = &bucket_byte_lens;
+            s.spawn(move || {
+                let mut next_free = Vec::new();
+                for b in b0..b1 {
+                    let blen = lens_ref[b];
+                    if blen == 0 {
+                        continue;
+                    }
+                    let local_off = offs_ref[b] - off0;
+                    let slice = &mut my_tbl[local_off..local_off + blen];
+                    fill_hash_bucket(
+                        slice,
+                        &entries_ref[starts_ref[b]..starts_ref[b + 1]],
+                        &mut next_free,
+                    );
+                }
+            });
+            b0 = b1;
+        }
+    });
+
+    bw.write_all(&tbl_buf)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+
+    // Write CDBX trailer
+    let db_name_bytes = args.input.as_bytes();
+    bw.write_all(db_name_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+    let mut trailer_fixed = [0u8; 28];
+    trailer_fixed[0..4].copy_from_slice(&(num_keys as u32).to_le_bytes());
+    trailer_fixed[4..8].copy_from_slice(&(num_records as u32).to_le_bytes());
+    trailer_fixed[8..16].copy_from_slice(&db_size.to_le_bytes());
+    trailer_fixed[16..20].copy_from_slice(&idx_flags.to_le_bytes());
+    trailer_fixed[20..24].copy_from_slice(&(db_name_bytes.len() as u32).to_le_bytes());
+    trailer_fixed[24..28].copy_from_slice(CDBX_MAGIC);
+    bw.write_all(&trailer_fixed)
+        .map_err(|e| format!("failed to write '{}': {e}", args.output))?;
+    bw.flush()
+        .map_err(|e| format!("failed to flush '{}': {e}", args.output))?;
+    Ok(num_records as u32)
+}
+
 pub fn run_cdbfasta(args: &FastaArgs) -> Result<(), String> {
     let stopwords = load_stopwords(args.stopwords_path.as_deref())?;
     let strip_lut = make_strip_lut(&args.strip_chars);
@@ -1389,11 +2417,6 @@ pub fn run_cdbfasta(args: &FastaArgs) -> Result<(), String> {
         DeviceMode::Auto => CudaBackend::try_load().ok(),
     };
 
-    let mmap = MmapFile::open(&args.input, true)
-        .map_err(|e| format!("Error: cannot open file {}: {e}", args.input))?;
-    let buf = mmap.as_slice();
-    let db_size = buf.len() as u64;
-
     let idx_flags = match args.key_mode {
         KeyMode::Default => IDX_FLAG_DEFAULT,
         KeyMode::Multi | KeyMode::NumKeys(_) | KeyMode::Fields(_) => IDX_FLAG_MULTIKEY,
@@ -1402,6 +2425,38 @@ pub fn run_cdbfasta(args: &FastaArgs) -> Result<(), String> {
             IDX_FLAG_FULL_AND_SHORTCUT
         }
     };
+
+    // Bounded-RSS streaming CPU path for standard single-byte delimiter FASTA (zero full-file mmap)
+    if gpu.is_none() && !args.fastq && args.delim.len() == 1 {
+        let file = File::open(&args.input)
+            .map_err(|e| format!("Error: cannot open file {}: {e}", args.input))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Error: cannot stat file {}: {e}", args.input))?;
+        if meta.is_dir() {
+            return Err(format!(
+                "Error: cannot open file {}: path is a directory",
+                args.input
+            ));
+        }
+        let db_size = meta.len();
+        let nt = args.threads.clamp(1, 32);
+        let num_records = if nt <= 1 || db_size < 262_144 {
+            index_fasta_stream_1t(file, db_size, args.delim[0], args, idx_flags, &strip_lut, &stopwords)?
+        } else {
+            index_fasta_stream_mt(&file, db_size, args.delim[0], args, idx_flags, &strip_lut, &stopwords)?
+        };
+        eprintln!(
+            "{num_records} entries from file {} were indexed in file {}",
+            args.input, args.output
+        );
+        return Ok(());
+    }
+
+    let mmap = MmapFile::open(&args.input, true)
+        .map_err(|e| format!("Error: cannot open file {}: {e}", args.input))?;
+    let buf = mmap.as_slice();
+    let db_size = buf.len() as u64;
 
     let (num_records, items, extra_keys) = if let Some(ref backend) = gpu {
         index_with_gpu(backend, buf, args, &strip_lut, &stopwords)?

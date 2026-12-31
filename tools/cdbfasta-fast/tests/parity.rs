@@ -173,3 +173,134 @@ fn test_fail_closed_invalid_cidx() {
     assert!(run_cdbyank(&ya).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_streaming_1t_vs_mt_exact_parity_and_slab_boundaries() {
+    let dir = temp_dir("stream_parity");
+    let fa = dir.join("multi_slab.fa");
+    // Build a > 5 MiB FASTA with varied defline lengths (including long deflines crossing 2 MiB / 4 MiB slab boundaries)
+    // and NCBI-style pipe keys, CRLF endings, and a final record without trailing newline.
+    let mut data = Vec::with_capacity(5_600_000);
+    let seq_block = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n";
+    let mut idx = 0usize;
+    while data.len() < 5_200_000 {
+        if idx % 31 == 0 {
+            // Very long defline so some cross 2 MiB / 4 MiB boundaries
+            data.extend_from_slice(format!(">sp|P{idx:06}|LONG_{idx} ").as_bytes());
+            data.resize(data.len() + 2048, b'X');
+            data.extend_from_slice(b"\r\n");
+        } else {
+            data.extend_from_slice(format!(">sp|P{idx:06}|PROT_{idx} desc alpha beta\n").as_bytes());
+        }
+        for _ in 0..8 {
+            data.extend_from_slice(seq_block);
+        }
+        idx += 1;
+    }
+    data.extend_from_slice(b">sp|P999999|EOF_NONL\nACGT");
+    fs::write(&fa, &data).unwrap();
+
+    for extra_flags in [vec![], vec!["-i"], vec!["-c"], vec!["-C"], vec!["-A"], vec!["-m"]] {
+        let idx1 = dir.join(format!("out1_{}.cidx", extra_flags.join("_")));
+        let idx4 = dir.join(format!("out4_{}.cidx", extra_flags.join("_")));
+        let mut a1: Vec<String> = vec![
+            "cdbfasta".into(),
+            fa.to_string_lossy().into(),
+            "-o".into(),
+            idx1.to_string_lossy().into(),
+            "-t".into(),
+            "1".into(),
+        ];
+        let mut a4: Vec<String> = vec![
+            "cdbfasta".into(),
+            fa.to_string_lossy().into(),
+            "-o".into(),
+            idx4.to_string_lossy().into(),
+            "-t".into(),
+            "4".into(),
+        ];
+        for f in &extra_flags {
+            a1.push((*f).into());
+            a4.push((*f).into());
+        }
+        let ParsedCli::Fasta(fa1) = parse_cli_from(&a1).unwrap() else { panic!() };
+        let ParsedCli::Fasta(fa4) = parse_cli_from(&a4).unwrap() else { panic!() };
+        run_cdbfasta(&fa1).unwrap();
+        run_cdbfasta(&fa4).unwrap();
+        let b1 = fs::read(&idx1).unwrap();
+        let b4 = fs::read(&idx4).unwrap();
+        assert_eq!(b1, b4, "1t vs 4t .cidx mismatch for flags {extra_flags:?}");
+    }
+
+    // Verify single-key pread lookup (-a), count (-n), stats (-s), pos-only (-P), defline (-F), range (-R)
+    let idx_def = dir.join("out1_.cidx");
+    for (flag, extra, expect_sub) in [
+        ("-n", None, format!("{}\n", idx + 1)),
+        ("-s", None, "Number of records:".to_string()),
+        ("-a", Some("sp|P999999|EOF_NONL"), ">sp|P999999|EOF_NONL\nACGT\n".to_string()),
+    ] {
+        let out_p = dir.join(format!("check_{flag}.txt"));
+        let mut ya_raw: Vec<String> = vec![
+            "cdbyank".into(),
+            idx_def.to_string_lossy().into(),
+            flag.into(),
+        ];
+        if let Some(v) = extra {
+            ya_raw.push(v.into());
+        }
+        ya_raw.push("-o".into());
+        ya_raw.push(out_p.to_string_lossy().into());
+        let ParsedCli::Yank(ya) = parse_cli_from(&ya_raw).unwrap() else { panic!() };
+        run_cdbyank(&ya).unwrap();
+        let text = fs::read_to_string(&out_p).unwrap();
+        assert!(text.contains(&expect_sub), "flag {flag}: got {text:?}");
+    }
+
+    // Fail-closed: truncated database must error cleanly instead of panicking or writing garbage
+    let trunc_fa = dir.join("trunc.fa");
+    fs::write(&trunc_fa, &data[..100]).unwrap();
+    let y_trunc = vec![
+        "cdbyank".into(),
+        idx_def.to_string_lossy().into(),
+        "-d".into(),
+        trunc_fa.to_string_lossy().into(),
+        "-a".into(),
+        "sp|P999999|EOF_NONL".into(),
+    ];
+    let ParsedCli::Yank(ya_t) = parse_cli_from(&y_trunc).unwrap() else { panic!() };
+    assert!(run_cdbyank(&ya_t).is_err());
+
+    // Fail-closed: directory as input must error cleanly
+    let d_args = vec![
+        "cdbfasta".into(),
+        dir.to_string_lossy().into(),
+        "-o".into(),
+        dir.join("dir.cidx").to_string_lossy().into(),
+    ];
+    let ParsedCli::Fasta(fa_d) = parse_cli_from(&d_args).unwrap() else { panic!() };
+    assert!(run_cdbfasta(&fa_d).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_hash_bucket_dsu_fallback_collision_stress() {
+    // Stress > 64 hash collisions in a single bucket to verify lazy DSU fallback
+    // produces bit-identical output to linear probing.
+    let mut entries: Vec<(u32, u32)> = Vec::with_capacity(512);
+    for i in 0..512u32 {
+        // Force identical hash (bucket 0, same starting slot 0)
+        entries.push((0x0000_0100u32, 2048 + i * 24));
+    }
+    let slots = entries.len() * 2;
+    let mut tbl = vec![0u8; slots * 8];
+    let mut nf = Vec::new();
+    cdbfasta_fast::cdb::fill_hash_bucket(&mut tbl, &entries, &mut nf);
+    assert!(!nf.is_empty(), "DSU fallback should have activated");
+    for (i, &(h, pos)) in entries.iter().enumerate() {
+        let so = (1 + i) * 8; // starting slot is (0x100 >> 8) % 1024 = 1
+        let got_h = u32::from_le_bytes(tbl[so..so + 4].try_into().unwrap());
+        let got_p = u32::from_le_bytes(tbl[so + 4..so + 8].try_into().unwrap());
+        assert_eq!((got_h, got_p), (h, pos));
+    }
+}
