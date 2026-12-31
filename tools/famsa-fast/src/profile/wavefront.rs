@@ -6,8 +6,8 @@
 use super::batches::compute_node_depths;
 use super::{
     align_prof_prof_owned, construct_merged_profile, construct_merged_profile_in_place,
-    detect_single_ungapped, dp_cell_edge, dp_gap_cont, dp_gap_start, should_swap_profiles,
-    DpScratch, Profile, DIR_D, DIR_H, DIR_V,
+    detect_single_ungapped, dp_cell_edge, dp_gap_cont, dp_gap_start, merge_seqprof_inplace_range,
+    should_swap_profiles, DpScratch, Profile, DIR_D, DIR_H, DIR_V,
 };
 use crate::lcs::{
     famsa_cpu_dp_dot_row, famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_seqprof,
@@ -60,9 +60,16 @@ enum WavefrontMode {
     },
 }
 
+struct MergePlan {
+    path: Vec<u8>,
+    ranges: Vec<(usize, usize, usize)>, // (j_lo, j_hi, i_before)
+    b_counters_ptr: *mut [i32; crate::params::NO_SYMBOLS],
+    b_scores_ptr: *mut [i64; crate::params::NO_SYMBOLS],
+}
+
 pub(super) struct WavefrontJob {
     a: Profile,
-    b: Profile,
+    b: UnsafeCell<Profile>,
     gap_open: i64,
     gap_ext: i64,
     gap_term_open: i64,
@@ -78,6 +85,10 @@ pub(super) struct WavefrontJob {
     next_band: AtomicUsize,
     bands_done: AtomicUsize,
     final_cell: Mutex<(i64, i64, i64)>,
+    merge_plan: UnsafeCell<Option<MergePlan>>,
+    merge_ready: AtomicUsize,
+    merge_next: AtomicUsize,
+    merge_done: AtomicUsize,
 }
 
 // SAFETY:
@@ -85,7 +96,31 @@ pub(super) struct WavefrontJob {
 //   (plus col 0 for band 0), and read only after `bands_done == bands.len()`.
 // - `strips[b]` is written only by band `b` before `progress[b].done_row.store(..., Release)`
 //   and read only by band `b + 1` after `progress[b].done_row.load(Acquire) >= row_end`.
+// - `merge_plan` raw pointers point into `self.b`'s owned buffers and are written only on
+//   disjoint `[j_lo..=j_hi]` column ranges after `bands_done == bands.len()` and before
+//   `merge_done == n_chunks`.
 unsafe impl Sync for WavefrontJob {}
+unsafe impl Send for WavefrontJob {}
+
+#[derive(Default)]
+pub(super) struct BandScratch {
+    v_gap_start: Vec<i64>,
+    v_gap_cont: Vec<i64>,
+    gaps_p2_change: Vec<i64>,
+    prev_d: Vec<i64>,
+    prev_h: Vec<i64>,
+    prev_v: Vec<i64>,
+    curr_d: Vec<i64>,
+    curr_h: Vec<i64>,
+    curr_v: Vec<i64>,
+    p2_gap_open: Vec<i64>,
+    p2_gap_ext: Vec<i64>,
+    p2_gap_term_open: Vec<i64>,
+    p2_gap_term_ext: Vec<i64>,
+    p2_n_sym: Vec<i64>,
+    s2_soa: Vec<i64>,
+    t_row: Vec<i64>,
+}
 
 fn compute_bands(w1: usize, w2: usize, max_k: usize) -> Vec<(usize, usize)> {
     let k = max_k.min(w2 / 128).min(w1 / 4).max(1);
@@ -233,7 +268,7 @@ impl WavefrontJob {
 
         Ok(Self {
             a,
-            b,
+            b: UnsafeCell::new(b),
             gap_open: params.gap_open,
             gap_ext: params.gap_ext,
             gap_term_open: params.gap_term_open,
@@ -249,6 +284,10 @@ impl WavefrontJob {
             next_band: AtomicUsize::new(0),
             bands_done: AtomicUsize::new(0),
             final_cell: Mutex::new((0, 0, 0)),
+            merge_plan: UnsafeCell::new(None),
+            merge_ready: AtomicUsize::new(0),
+            merge_next: AtomicUsize::new(0),
+            merge_done: AtomicUsize::new(0),
         })
     }
 
@@ -262,10 +301,43 @@ impl WavefrontJob {
         }
     }
 
-    pub(super) fn execute_band(&self, band_idx: usize) {
+    #[inline]
+    pub(super) fn claim_merge_chunk(&self) -> Option<usize> {
+        let n_chunks = self.merge_ready.load(Ordering::Acquire);
+        if n_chunks == 0 {
+            return None;
+        }
+        let c = self.merge_next.fetch_add(1, Ordering::AcqRel);
+        if c < n_chunks {
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn execute_merge_chunk(&self, chunk_idx: usize, params: &Params) {
+        unsafe {
+            let plan = (*self.merge_plan.get()).as_ref().expect("merge plan ready");
+            let (j_lo, j_hi, i_before) = plan.ranges[chunk_idx];
+            merge_seqprof_inplace_range(
+                &self.a,
+                plan.b_counters_ptr,
+                plan.b_scores_ptr,
+                &plan.path,
+                j_lo,
+                j_hi,
+                i_before,
+                params,
+            );
+        }
+        self.merge_done.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn execute_band(&self, band_idx: usize, bs: &mut BandScratch) {
+        let b_prof = unsafe { &*self.b.get() };
         let w1 = self.a.width;
-        let w2 = self.b.width;
-        let card2 = self.b.n_seqs as i64;
+        let w2 = b_prof.width;
+        let card2 = b_prof.n_seqs as i64;
         let n_bands = self.bands.len();
         let (col_lo, col_hi) = self.bands[band_idx];
         let local_w = col_hi - col_lo + 1;
@@ -276,16 +348,19 @@ impl WavefrontJob {
         let gap_term_open = self.gap_term_open;
         let gap_term_ext = self.gap_term_ext;
 
-        // Band-local precomputation (hot in this core's L1/L2 cache).
-        let mut v_gap_start = vec![0i64; local_stride];
-        let mut v_gap_cont = vec![0i64; local_stride];
-        let mut gaps_p2_change = vec![0i64; local_stride];
+        // Band-local precomputation (reused per-worker scratch, zero per-band heap allocs).
+        bs.v_gap_start.resize(local_stride, 0);
+        bs.v_gap_cont.resize(local_stride, 0);
+        bs.gaps_p2_change.resize(local_stride, 0);
+        let v_gap_start = &mut bs.v_gap_start;
+        let v_gap_cont = &mut bs.v_gap_cont;
+        let gaps_p2_change = &mut bs.gaps_p2_change;
 
         for lj in 1..=local_w {
             let gj = col_lo + lj - 1;
-            let c2 = &self.b.counters[gj];
-            let (so, se, sto, ste) = dp_gap_start(gj, w2, self.b.n_seqs, &self.b);
-            let (ce, cte) = dp_gap_cont(gj, w2, self.b.n_seqs, &self.b);
+            let c2 = &b_prof.counters[gj];
+            let (so, se, sto, ste) = dp_gap_start(gj, w2, b_prof.n_seqs, b_prof);
+            let (ce, cte) = dp_gap_cont(gj, w2, b_prof.n_seqs, b_prof);
             v_gap_start[lj] =
                 gap_open * so + gap_ext * se + gap_term_open * sto + gap_term_ext * ste;
             v_gap_cont[lj] = gap_ext * ce + gap_term_ext * cte;
@@ -295,12 +370,20 @@ impl WavefrontJob {
                 n_chg * (gap_ext - gap_open) + n_tchg * (gap_term_ext - gap_term_open);
         }
 
-        let mut prev_d = vec![-SCORE_INF; local_stride];
-        let mut prev_h = vec![-SCORE_INF; local_stride];
-        let mut prev_v = vec![-SCORE_INF; local_stride];
-        let mut curr_d = vec![0i64; local_stride];
-        let mut curr_h = vec![0i64; local_stride];
-        let mut curr_v = vec![0i64; local_stride];
+        bs.prev_d.resize(local_stride, -SCORE_INF);
+        bs.prev_h.resize(local_stride, -SCORE_INF);
+        bs.prev_v.resize(local_stride, -SCORE_INF);
+        bs.curr_d.resize(local_stride, 0);
+        bs.curr_h.resize(local_stride, 0);
+        bs.curr_v.resize(local_stride, 0);
+        bs.prev_d[..local_stride].fill(-SCORE_INF);
+        bs.prev_v[..local_stride].fill(-SCORE_INF);
+        let prev_d = &mut bs.prev_d;
+        let prev_h = &mut bs.prev_h;
+        let prev_v = &mut bs.prev_v;
+        let curr_d = &mut bs.curr_d;
+        let curr_h = &mut bs.curr_h;
+        let curr_v = &mut bs.curr_v;
 
         if band_idx == 0 {
             prev_d[0] = 0;
@@ -323,28 +406,40 @@ impl WavefrontJob {
                 seq1_syms,
                 used_mask,
             } => {
-                let mut p2_gap_open = vec![0i64; local_stride];
-                let mut p2_gap_ext = vec![0i64; local_stride];
-                let mut p2_gap_term_open = vec![0i64; local_stride];
-                let mut p2_gap_term_ext = vec![0i64; local_stride];
-                for lj in 1..=local_w {
-                    let s2j = &self.b.scores[col_lo + lj - 1];
-                    p2_gap_open[lj] = s2j[GAP_OPEN];
-                    p2_gap_ext[lj] = s2j[GAP_EXT];
-                    p2_gap_term_open[lj] = s2j[GAP_TERM_OPEN];
-                    p2_gap_term_ext[lj] = s2j[GAP_TERM_EXT];
-                }
+                bs.p2_gap_open.resize(local_stride, 0);
+                bs.p2_gap_ext.resize(local_stride, 0);
+                bs.p2_gap_term_open.resize(local_stride, 0);
+                bs.p2_gap_term_ext.resize(local_stride, 0);
+                let p2_gap_open = &mut bs.p2_gap_open;
+                let p2_gap_ext = &mut bs.p2_gap_ext;
+                let p2_gap_term_open = &mut bs.p2_gap_term_open;
+                let p2_gap_term_ext = &mut bs.p2_gap_term_ext;
 
-                let mut s2_soa = vec![0i64; NO_AMINOACIDS * local_stride];
+                let mut active_syms = [0usize; NO_AMINOACIDS];
+                let mut n_active = 0usize;
                 let mut m = *used_mask;
                 while m != 0 {
                     let k = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let dst = &mut s2_soa[k * local_stride..k * local_stride + local_stride];
-                    for lj in 1..=local_w {
-                        dst[lj] = self.b.scores[col_lo + lj - 1][k];
+                    active_syms[n_active] = k;
+                    n_active += 1;
+                }
+                bs.s2_soa.resize(NO_AMINOACIDS * local_stride, 0);
+                let soa_ptr = bs.s2_soa.as_mut_ptr();
+                // Single sequential pass over b_prof.scores[col_lo..=col_hi] (19x fewer L3 reads!)
+                for lj in 1..=local_w {
+                    let s2j = &b_prof.scores[col_lo + lj - 1];
+                    p2_gap_open[lj] = s2j[GAP_OPEN];
+                    p2_gap_ext[lj] = s2j[GAP_EXT];
+                    p2_gap_term_open[lj] = s2j[GAP_TERM_OPEN];
+                    p2_gap_term_ext[lj] = s2j[GAP_TERM_EXT];
+                    for &k in &active_syms[..n_active] {
+                        unsafe {
+                            *soa_ptr.add(k * local_stride + lj) = s2j[k];
+                        }
                     }
                 }
+                let s2_soa = &bs.s2_soa;
 
                 let p1_gto_card2 = gap_term_open * card2;
                 let p1_gte_card2 = gap_term_ext * card2;
@@ -399,8 +494,8 @@ impl WavefrontJob {
                         if i == 1 {
                             for lj in 1..=local_w {
                                 dp_cell_edge(
-                                    &prev_d, &prev_h, &prev_v,
-                                    &mut curr_d, &mut curr_h, &mut curr_v,
+                                    prev_d, prev_h, prev_v,
+                                    curr_d, curr_h, curr_v,
                                     lj, t_slice[lj], 0, gaps_p2_change[lj],
                                     h_s[lj], h_c[lj],
                                     v_gap_start[lj], v_gap_cont[lj],
@@ -409,8 +504,8 @@ impl WavefrontJob {
                             }
                         } else if band_idx == 0 {
                             dp_cell_edge(
-                                &prev_d, &prev_h, &prev_v,
-                                &mut curr_d, &mut curr_h, &mut curr_v,
+                                prev_d, prev_h, prev_v,
+                                curr_d, curr_h, curr_v,
                                 1, t_slice[1], 0, gaps_p2_change[1],
                                 h_s[1], h_c[1],
                                 v_gap_start[1], v_gap_cont[1],
@@ -448,9 +543,9 @@ impl WavefrontJob {
                             my_strip.v[i] = curr_v[local_w];
                         }
 
-                        std::mem::swap(&mut prev_d, &mut curr_d);
-                        std::mem::swap(&mut prev_h, &mut curr_h);
-                        std::mem::swap(&mut prev_v, &mut curr_v);
+                        std::mem::swap(prev_d, curr_d);
+                        std::mem::swap(prev_h, curr_h);
+                        std::mem::swap(prev_v, curr_v);
                     }
 
                     if band_idx + 1 < n_bands {
@@ -460,18 +555,21 @@ impl WavefrontJob {
                 }
             }
             WavefrontMode::ProfProf { rows } => {
-                let mut p2_n_sym = vec![0i64; local_stride];
-                let mut s2_soa = vec![0i64; NO_AMINOACIDS_AND_GAPS * local_stride];
-                let mut t_row = vec![0i64; local_stride];
+                bs.p2_n_sym.resize(local_stride, 0);
+                bs.s2_soa.resize(NO_AMINOACIDS_AND_GAPS * local_stride, 0);
+                bs.t_row.resize(local_stride, 0);
+                let p2_n_sym = &mut bs.p2_n_sym;
+                let s2_soa = &mut bs.s2_soa;
+                let t_row = &mut bs.t_row;
                 for lj in 1..=local_w {
                     let gj = col_lo + lj - 1;
-                    let c2 = &self.b.counters[gj];
+                    let c2 = &b_prof.counters[gj];
                     let mut n_sym = 0i64;
                     for &v in c2.iter().take(NO_AMINOACIDS) {
                         n_sym += v as i64;
                     }
                     p2_n_sym[lj] = n_sym;
-                    let s2j = &self.b.scores[gj];
+                    let s2j = &b_prof.scores[gj];
                     for (k, &val) in s2j.iter().enumerate().take(NO_AMINOACIDS_AND_GAPS) {
                         s2_soa[k * local_stride + lj] = val;
                     }
@@ -532,8 +630,8 @@ impl WavefrontJob {
                             for lj in 1..=local_w {
                                 let n2 = p2_n_sym[lj];
                                 dp_cell_edge(
-                                    &prev_d, &prev_h, &prev_v,
-                                    &mut curr_d, &mut curr_h, &mut curr_v,
+                                    prev_d, prev_h, prev_v,
+                                    curr_d, curr_h, curr_v,
                                     lj, t_row[lj], n2 * rm.row_delta_t,
                                     gaps_p2_change[lj] * rm.col1_n_non_gaps,
                                     n2 * rm.row_h_start, n2 * rm.row_h_cont,
@@ -545,8 +643,8 @@ impl WavefrontJob {
                         } else if band_idx == 0 {
                             let n2 = p2_n_sym[1];
                             dp_cell_edge(
-                                &prev_d, &prev_h, &prev_v,
-                                &mut curr_d, &mut curr_h, &mut curr_v,
+                                prev_d, prev_h, prev_v,
+                                curr_d, curr_h, curr_v,
                                 1, t_row[1], n2 * rm.row_delta_t,
                                 gaps_p2_change[1] * rm.col1_n_non_gaps,
                                 n2 * rm.row_h_start, n2 * rm.row_h_cont,
@@ -588,9 +686,9 @@ impl WavefrontJob {
                             my_strip.v[i] = curr_v[local_w];
                         }
 
-                        std::mem::swap(&mut prev_d, &mut curr_d);
-                        std::mem::swap(&mut prev_h, &mut curr_h);
-                        std::mem::swap(&mut prev_v, &mut curr_v);
+                        std::mem::swap(prev_d, curr_d);
+                        std::mem::swap(prev_h, curr_h);
+                        std::mem::swap(prev_v, curr_v);
                     }
 
                     if band_idx + 1 < n_bands {
@@ -608,8 +706,9 @@ impl WavefrontJob {
     }
 
     fn traceback(&self) -> (Vec<u8>, i64) {
+        let b_prof = unsafe { &*self.b.get() };
         let w1 = self.a.width;
-        let w2 = self.b.width;
+        let w2 = b_prof.width;
         let stride = self.stride;
         let (last_d, last_h, last_v) = *self.final_cell.lock().unwrap();
         let (mut dir, total_score) = if last_d >= last_h && last_d >= last_v {
@@ -650,15 +749,74 @@ impl WavefrontJob {
 
     pub(super) fn finish(&self, params: &Params) -> (Profile, Vec<u8>) {
         let (path, total_score) = self.traceback();
-        let merged = construct_merged_profile(&self.a, &self.b, &path, total_score, params);
+        let b_prof = unsafe { &*self.b.get() };
+        let merged = construct_merged_profile(&self.a, b_prof, &path, total_score, params);
         (merged, path)
     }
 
     pub(super) fn finish_owned(self, params: &Params) -> (Profile, Vec<u8>, Vec<u8>) {
         let (path, total_score) = self.traceback();
         let dp_mat = self.dp_mat.into_inner();
-        let merged = construct_merged_profile_in_place(&self.a, self.b, &path, total_score, params);
+        let b_prof = self.b.into_inner();
+        let merged = construct_merged_profile_in_place(&self.a, b_prof, &path, total_score, params);
         (merged, path, dp_mat)
+    }
+
+    /// Try to launch parallel in-place SeqProf merge across active workers (zero DIR_V, w2 >= 1536).
+    /// Returns `Some((n_chunks, total_score))` if parallel merge was published.
+    pub(super) fn try_publish_parallel_merge(&self, max_chunks: usize, params: &Params) -> Option<(usize, i64)> {
+        if !matches!(self.mode, WavefrontMode::SeqProf { .. }) {
+            return None;
+        }
+        let b_prof = unsafe { &mut *self.b.get() };
+        let w2 = b_prof.width;
+        if w2 < 1536 || max_chunks < 2 {
+            return None;
+        }
+        let (path, total_score) = self.traceback();
+        if path.len() != w2 {
+            return None;
+        }
+        let n_chunks = max_chunks.min(w2 / 512).max(2);
+        let n_seqs = self.a.n_seqs + b_prof.n_seqs;
+        b_prof.n_seqs = n_seqs;
+        b_prof.total_score = total_score;
+        b_prof.scores[0][GAP_OPEN] = params.gap_open * n_seqs as i64;
+        b_prof.scores[0][GAP_EXT] = params.gap_ext * n_seqs as i64;
+        b_prof.scores[0][GAP_TERM_OPEN] = params.gap_term_open * n_seqs as i64;
+        b_prof.scores[0][GAP_TERM_EXT] = params.gap_term_ext * n_seqs as i64;
+
+        let mut ranges = Vec::with_capacity(n_chunks);
+        let mut i_acc = 0usize;
+        for c in 0..n_chunks {
+            let j_lo = 1 + (c * w2) / n_chunks;
+            let j_hi = ((c + 1) * w2) / n_chunks;
+            ranges.push((j_lo, j_hi, i_acc));
+            for &dir in &path[(j_lo - 1)..j_hi] {
+                if dir == DIR_D {
+                    i_acc += 1;
+                }
+            }
+        }
+        let b_counters_ptr = b_prof.counters.as_mut_ptr();
+        let b_scores_ptr = b_prof.scores.as_mut_ptr();
+        unsafe {
+            *self.merge_plan.get() = Some(MergePlan {
+                path,
+                ranges,
+                b_counters_ptr,
+                b_scores_ptr,
+            });
+        }
+        self.merge_ready.store(n_chunks, Ordering::Release);
+        Some((n_chunks, total_score))
+    }
+
+    pub(super) fn take_parallel_merged(self) -> (Profile, Vec<u8>, Vec<u8>) {
+        let dp_mat = self.dp_mat.into_inner();
+        let b_prof = self.b.into_inner();
+        let plan = self.merge_plan.into_inner().expect("merge plan present");
+        (b_prof, plan.path, dp_mat)
     }
 }
 
@@ -669,6 +827,7 @@ enum ChildInput {
 
 enum WorkItem {
     HelpBand(Arc<WavefrontJob>, usize),
+    HelpMerge(Arc<WavefrontJob>, usize),
     Merge {
         u: usize,
         c1: ChildInput,
@@ -842,30 +1001,64 @@ pub(super) fn run_progressive_cpu_dynamic(
     });
     let cv = Condvar::new();
 
+    let prof_aln = std::env::var("FAMSA_CPU_PROF")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let wf_jobs_cnt = AtomicUsize::new(0);
+    let wf_seqprof_cnt = AtomicUsize::new(0);
+    let serial_cnt = AtomicUsize::new(0);
+    let serial_seqprof_cnt = AtomicUsize::new(0);
+    let wf_setup_ns = std::sync::atomic::AtomicU64::new(0);
+    let wf_wait_ns = std::sync::atomic::AtomicU64::new(0);
+    let wf_finish_ns = std::sync::atomic::AtomicU64::new(0);
+    let wf_band_ns = std::sync::atomic::AtomicU64::new(0);
+    let serial_ns = std::sync::atomic::AtomicU64::new(0);
+    let lock_wait_ns = std::sync::atomic::AtomicU64::new(0);
+    let wf_cells_tot = std::sync::atomic::AtomicU64::new(0);
+    let serial_cells_tot = std::sync::atomic::AtomicU64::new(0);
+
     let sched_ref = &sched;
     let cv_ref = &cv;
     let parent_ref = &parent;
     let depth_ref = &depth;
+    let wf_jobs_ref = &wf_jobs_cnt;
+    let wf_seqprof_ref = &wf_seqprof_cnt;
+    let serial_cnt_ref = &serial_cnt;
+    let serial_seqprof_ref = &serial_seqprof_cnt;
+    let wf_setup_ref = &wf_setup_ns;
+    let wf_wait_ref = &wf_wait_ns;
+    let wf_finish_ref = &wf_finish_ns;
+    let wf_band_ref = &wf_band_ns;
+    let serial_ns_ref = &serial_ns;
+    let lock_wait_ref = &lock_wait_ns;
+    let wf_cells_ref = &wf_cells_tot;
+    let serial_cells_ref = &serial_cells_tot;
 
     std::thread::scope(|scope| {
         for _ in 0..n_threads {
             scope.spawn(move || {
                 let mut scratch = DpScratch::default();
+                let mut band_scratch = BandScratch::default();
 
                 loop {
+                    let t_lk = if prof_aln { Some(std::time::Instant::now()) } else { None };
                     let work = {
                         let mut st = sched_ref.lock().unwrap();
                         loop {
-                            // 1. Prefer helping an active wavefront merge on the critical path.
-                            let mut claimed: Option<(Arc<WavefrontJob>, usize)> = None;
+                            // 1. Prefer helping an active wavefront merge (DP band or parallel in-place merge).
+                            let mut claimed: Option<WorkItem> = None;
                             for wf in &st.active_wf {
                                 if let Some(b) = wf.claim_band() {
-                                    claimed = Some((Arc::clone(wf), b));
+                                    claimed = Some(WorkItem::HelpBand(Arc::clone(wf), b));
+                                    break;
+                                }
+                                if let Some(mc) = wf.claim_merge_chunk() {
+                                    claimed = Some(WorkItem::HelpMerge(Arc::clone(wf), mc));
                                     break;
                                 }
                             }
-                            if let Some((wf, b)) = claimed {
-                                break Some(WorkItem::HelpBand(wf, b));
+                            if let Some(item) = claimed {
+                                break Some(item);
                             }
 
                             // 2. Otherwise pop the deepest critical-path ready merge.
@@ -906,11 +1099,21 @@ pub(super) fn run_progressive_cpu_dynamic(
                             st = cv_ref.wait(st).unwrap();
                         }
                     };
+                    if let Some(t) = t_lk {
+                        lock_wait_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
 
                     let Some(item) = work else { break };
                     match item {
                         WorkItem::HelpBand(wf, band_idx) => {
-                            wf.execute_band(band_idx);
+                            let tb = if prof_aln { Some(std::time::Instant::now()) } else { None };
+                            wf.execute_band(band_idx, &mut band_scratch);
+                            if let Some(t) = tb {
+                                wf_band_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        WorkItem::HelpMerge(wf, chunk_idx) => {
+                            wf.execute_merge_chunk(chunk_idx, params);
                         }
                         WorkItem::Merge {
                             u,
@@ -935,6 +1138,7 @@ pub(super) fn run_progressive_cpu_dynamic(
                             let (a, b) = if swap_order { (p2, p1) } else { (p1, p2) };
                             let cells = a.width * b.width;
                             let is_both_single = a.n_seqs == 1 && b.n_seqs == 1;
+                            let is_one_single = a.n_seqs == 1 && b.n_seqs > 1;
 
                             let want_bands = if !is_both_single
                                 && a.width >= 16
@@ -956,12 +1160,18 @@ pub(super) fn run_progressive_cpu_dynamic(
                             };
 
                             let (merged, path) = if want_bands >= 2 {
+                                let t_su = if prof_aln { Some(std::time::Instant::now()) } else { None };
                                 let recycled_dp = {
                                     let mut st = sched_ref.lock().unwrap();
                                     st.free_dp_mats.pop().unwrap_or_default()
                                 };
                                 match WavefrontJob::new(a, b, params, want_bands, recycled_dp) {
                                     Ok(wf) => {
+                                        if prof_aln {
+                                            wf_jobs_ref.fetch_add(1, Ordering::Relaxed);
+                                            if is_one_single { wf_seqprof_ref.fetch_add(1, Ordering::Relaxed); }
+                                            wf_cells_ref.fetch_add(cells as u64, Ordering::Relaxed);
+                                        }
                                         let wf = Arc::new(wf);
                                         let n_bands = wf.bands.len();
                                         {
@@ -969,10 +1179,18 @@ pub(super) fn run_progressive_cpu_dynamic(
                                             st.active_wf.push(Arc::clone(&wf));
                                         }
                                         cv_ref.notify_all();
+                                        if let Some(t) = t_su {
+                                            wf_setup_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                        }
 
                                         while let Some(b_idx) = wf.claim_band() {
-                                            wf.execute_band(b_idx);
+                                            let tb = if prof_aln { Some(std::time::Instant::now()) } else { None };
+                                            wf.execute_band(b_idx, &mut band_scratch);
+                                            if let Some(t) = tb {
+                                                wf_band_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                            }
                                         }
+                                        let t_wt = if prof_aln { Some(std::time::Instant::now()) } else { None };
                                         let mut spins = 0u32;
                                         while wf.bands_done.load(Ordering::Acquire) < n_bands {
                                             spins = spins.wrapping_add(1);
@@ -982,6 +1200,28 @@ pub(super) fn run_progressive_cpu_dynamic(
                                                 std::hint::spin_loop();
                                             }
                                         }
+                                        if let Some(t) = t_wt {
+                                            wf_wait_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                        }
+                                        let t_fn = if prof_aln { Some(std::time::Instant::now()) } else { None };
+                                        let did_par_merge = if let Some((n_chunks, _)) = wf.try_publish_parallel_merge(n_threads.min(8), params) {
+                                            cv_ref.notify_all();
+                                            while let Some(c_idx) = wf.claim_merge_chunk() {
+                                                wf.execute_merge_chunk(c_idx, params);
+                                            }
+                                            let mut mspins = 0u32;
+                                            while wf.merge_done.load(Ordering::Acquire) < n_chunks {
+                                                mspins = mspins.wrapping_add(1);
+                                                if (mspins & 255) == 0 {
+                                                    std::thread::yield_now();
+                                                } else {
+                                                    std::hint::spin_loop();
+                                                }
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        };
                                         {
                                             let mut st = sched_ref.lock().unwrap();
                                             st.active_wf.retain(|x| !Arc::ptr_eq(x, &wf));
@@ -996,19 +1236,40 @@ pub(super) fn run_progressive_cpu_dynamic(
                                                 }
                                             }
                                         }
-                                        match wf_state {
-                                            Ok(job) => {
-                                                let (m, p, dp_buf) = job.finish_owned(params);
-                                                if dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
-                                                    let mut st = sched_ref.lock().unwrap();
-                                                    if st.free_dp_mats.len() < 2 {
-                                                        st.free_dp_mats.push(dp_buf);
-                                                    }
-                                                }
-                                                (m, p)
+                                        let out = if did_par_merge {
+                                            // Wait for any worker dropping its Arc clone after merge_done Release.
+                                            while let Err(a) = wf_state {
+                                                std::thread::yield_now();
+                                                wf_state = Arc::try_unwrap(a);
                                             }
-                                            Err(wf_ref) => wf_ref.finish(params),
+                                            let job = wf_state.ok().unwrap();
+                                            let (m, p, dp_buf) = job.take_parallel_merged();
+                                            if dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
+                                                let mut st = sched_ref.lock().unwrap();
+                                                if st.free_dp_mats.len() < 2 {
+                                                    st.free_dp_mats.push(dp_buf);
+                                                }
+                                            }
+                                            (m, p)
+                                        } else {
+                                            match wf_state {
+                                                Ok(job) => {
+                                                    let (m, p, dp_buf) = job.finish_owned(params);
+                                                    if dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
+                                                        let mut st = sched_ref.lock().unwrap();
+                                                        if st.free_dp_mats.len() < 2 {
+                                                            st.free_dp_mats.push(dp_buf);
+                                                        }
+                                                    }
+                                                    (m, p)
+                                                }
+                                                Err(wf_ref) => wf_ref.finish(params),
+                                            }
+                                        };
+                                        if let Some(t) = t_fn {
+                                            wf_finish_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                                         }
+                                        out
                                     }
                                     Err((a, b, dp_buf)) => {
                                         if !dp_buf.is_empty() && dp_buf.capacity() <= WF_POOL_DP_CAP_BYTES {
@@ -1017,14 +1278,28 @@ pub(super) fn run_progressive_cpu_dynamic(
                                                 st.free_dp_mats.push(dp_buf);
                                             }
                                         }
+                                        let ts = if prof_aln { Some(std::time::Instant::now()) } else { None };
                                         let res = align_prof_prof_owned(a, b, params, &mut scratch);
                                         cap_scratch(&mut scratch);
+                                        if let Some(t) = ts {
+                                            serial_cnt_ref.fetch_add(1, Ordering::Relaxed);
+                                            if is_one_single { serial_seqprof_ref.fetch_add(1, Ordering::Relaxed); }
+                                            serial_cells_ref.fetch_add(cells as u64, Ordering::Relaxed);
+                                            serial_ns_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                        }
                                         res
                                     }
                                 }
                             } else {
+                                let ts = if prof_aln { Some(std::time::Instant::now()) } else { None };
                                 let res = align_prof_prof_owned(a, b, params, &mut scratch);
                                 cap_scratch(&mut scratch);
+                                if let Some(t) = ts {
+                                    serial_cnt_ref.fetch_add(1, Ordering::Relaxed);
+                                    if is_one_single { serial_seqprof_ref.fetch_add(1, Ordering::Relaxed); }
+                                    serial_cells_ref.fetch_add(cells as u64, Ordering::Relaxed);
+                                    serial_ns_ref.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
                                 res
                             };
 
@@ -1058,8 +1333,31 @@ pub(super) fn run_progressive_cpu_dynamic(
     let root_width = root_profile.width;
     st.profiles.clear();
     st.free_dp_mats.clear();
+    let t_cm = if prof_aln { Some(std::time::Instant::now()) } else { None };
     let leaf_col_maps =
         build_leaf_col_maps(n, tree, &mut st.node_ops, &st.node_widths, root, root_width);
+    if let Some(t) = t_cm {
+        let max_d = depth.iter().copied().max().unwrap_or(0);
+        eprintln!(
+            "[famsa_aln_prof] t={} n={} max_depth={} wf_jobs={} (seqprof={}) serial={} (seqprof={}) wf_cells={}M ser_cells={}M setup_ms={:.1} band_cpu_ms={:.1} wf_wait_ms={:.1} finish_ms={:.1} serial_cpu_ms={:.1} lock_wait_cpu_ms={:.1} colmap_ms={:.1}",
+            n_threads,
+            n,
+            max_d,
+            wf_jobs_cnt.load(Ordering::Relaxed),
+            wf_seqprof_cnt.load(Ordering::Relaxed),
+            serial_cnt.load(Ordering::Relaxed),
+            serial_seqprof_cnt.load(Ordering::Relaxed),
+            wf_cells_tot.load(Ordering::Relaxed) / 1_000_000,
+            serial_cells_tot.load(Ordering::Relaxed) / 1_000_000,
+            (wf_setup_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            (wf_band_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            (wf_wait_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            (wf_finish_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            (serial_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            (lock_wait_ns.load(Ordering::Relaxed) as f64) * 1e-6,
+            t.elapsed().as_secs_f64() * 1e3,
+        );
+    }
     (root_width, leaf_col_maps, root_profile)
 }
 
@@ -1129,8 +1427,9 @@ mod tests {
                     for _ in 0..n_bands {
                         let wf_c = Arc::clone(&wf);
                         sc.spawn(move || {
+                            let mut bs = BandScratch::default();
                             while let Some(bi) = wf_c.claim_band() {
-                                wf_c.execute_band(bi);
+                                wf_c.execute_band(bi, &mut bs);
                             }
                         });
                     }
