@@ -236,7 +236,7 @@ fn run() -> Result<(), String> {
     };
 
     let input_path = args.input_file.as_ref().unwrap();
-    let atoms = load_atoms(input_path, args.noh)?;
+    let atoms = load_atoms(input_path, args.noh, args.threads)?;
     let input_label = input_path.to_string_lossy().to_string();
 
     println!(
