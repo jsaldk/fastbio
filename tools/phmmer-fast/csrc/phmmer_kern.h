@@ -1,6 +1,7 @@
 #ifndef PHMMER_KERN_H
 #define PHMMER_KERN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -26,7 +27,7 @@ const char *phmmer_simd_name(int level);
  */
 uint8_t phmmer_msv_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *emit_u8,
     int32_t m_len,
     int32_t k_alpha,
@@ -64,7 +65,7 @@ void phmmer_msv_pack_striped_u8(
  */
 uint8_t phmmer_msv_striped_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
@@ -106,7 +107,7 @@ void phmmer_msv_pack_tiled_u8(
 
 uint8_t phmmer_msv_tiled_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *tiled_emit,
     int32_t m_len,
     int32_t k_alpha,
@@ -114,6 +115,10 @@ uint8_t phmmer_msv_tiled_u8(
     uint8_t *work,
     int32_t simd_level
 );
+
+/* Overflow-free 64-bit MSV block stepping & pair length helpers (used by tiled/paired kernels & tests). */
+size_t phmmer_msv_plan_blocks(size_t seq_len, size_t *out_last_blk);
+size_t phmmer_msv_pair_nmin(size_t len0, size_t len1);
 
 void phmmer_msv_tiled_batch_u8(
     const uint8_t *seqs_flat,

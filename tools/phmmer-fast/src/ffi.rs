@@ -44,7 +44,7 @@ extern "C" {
     fn phmmer_simd_name(level: c_int) -> *const c_char;
     fn phmmer_msv_u8(
         seq: *const u8,
-        seq_len: i32,
+        seq_len: usize,
         emit_u8: *const u8,
         m_len: i32,
         k_alpha: i32,
@@ -64,7 +64,7 @@ extern "C" {
     );
     fn phmmer_msv_tiled_u8(
         seq: *const u8,
-        seq_len: i32,
+        seq_len: usize,
         tiled_emit: *const u8,
         m_len: i32,
         k_alpha: i32,
@@ -72,6 +72,8 @@ extern "C" {
         work: *mut u8,
         simd_level: i32,
     ) -> u8;
+    fn phmmer_msv_plan_blocks(seq_len: usize, out_last_blk: *mut usize) -> usize;
+    fn phmmer_msv_pair_nmin(len0: usize, len1: usize) -> usize;
     fn phmmer_msv_tiled_batch_u8(
         seqs_flat: *const u8,
         offsets: *const u64,
@@ -132,6 +134,16 @@ pub fn simd_name(level: i32) -> &'static str {
     }
 }
 
+pub fn msv_plan_blocks(seq_len: usize) -> (usize, usize) {
+    let mut last_blk = 0usize;
+    let n_blocks = unsafe { phmmer_msv_plan_blocks(seq_len, &mut last_blk) };
+    (n_blocks, last_blk)
+}
+
+pub fn msv_pair_nmin(len0: usize, len1: usize) -> usize {
+    unsafe { phmmer_msv_pair_nmin(len0, len1) }
+}
+
 #[inline]
 pub fn msv_u8(
     seq: &[u8],
@@ -149,7 +161,7 @@ pub fn msv_u8(
     unsafe {
         phmmer_msv_u8(
             seq.as_ptr(),
-            seq.len() as i32,
+            seq.len(),
             emit_u8.as_ptr(),
             m_len as i32,
             k_alpha as i32,
@@ -222,7 +234,7 @@ impl StripedMsvProfile {
         unsafe {
             phmmer_msv_tiled_u8(
                 seq.as_ptr(),
-                seq.len() as i32,
+                seq.len(),
                 self.data.as_ptr(),
                 self.m_len as i32,
                 self.k_alpha as i32,

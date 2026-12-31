@@ -112,14 +112,14 @@ impl CompactSeqDb {
     pub fn name(&self, idx: usize) -> &str {
         let s = self.names_off[idx] as usize;
         let e = self.names_off[idx + 1] as usize;
-        std::str::from_utf8(&self.names_buf[s..e]).unwrap_or("")
+        std::str::from_utf8(&self.names_buf[s..e]).expect("validated UTF-8 sequence name")
     }
 
     #[inline]
     pub fn desc(&self, idx: usize) -> &str {
         let s = self.descs_off[idx] as usize;
         let e = self.descs_off[idx + 1] as usize;
-        std::str::from_utf8(&self.descs_buf[s..e]).unwrap_or("")
+        std::str::from_utf8(&self.descs_buf[s..e]).expect("validated UTF-8 sequence description")
     }
 
     #[inline]
@@ -225,8 +225,20 @@ pub fn read_fasta<P: AsRef<Path>>(path: P) -> io::Result<Vec<FastaRecord>> {
                 });
             }
             let (nb, db) = split_header_bytes(trimmed);
-            cur_name = Some(String::from_utf8_lossy(nb).into_owned());
-            cur_desc = String::from_utf8_lossy(db).into_owned();
+            let name_s = std::str::from_utf8(nb).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid UTF-8 in FASTA sequence name: {e}"),
+                )
+            })?;
+            let desc_s = std::str::from_utf8(db).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid UTF-8 in FASTA sequence description: {e}"),
+                )
+            })?;
+            cur_name = Some(name_s.to_string());
+            cur_desc = desc_s.to_string();
         } else {
             cur_seq.reserve(trimmed.len());
             for &b in trimmed {
@@ -256,7 +268,7 @@ fn parse_fasta_buf_chunk(
     seqs_flat: &mut Vec<u8>,
     offsets: &mut Vec<u64>,
     in_rec: &mut bool,
-) {
+) -> io::Result<()> {
     let mut pos = 0usize;
     let n = buf.len();
     while pos < n {
@@ -280,6 +292,18 @@ fn parse_fasta_buf_chunk(
                     offsets.push(seqs_flat.len() as u64);
                 }
                 let (nb, db) = split_header_bytes(line);
+                if std::str::from_utf8(nb).is_err() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid UTF-8 in FASTA sequence name",
+                    ));
+                }
+                if std::str::from_utf8(db).is_err() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid UTF-8 in FASTA sequence description",
+                    ));
+                }
                 names_buf.extend_from_slice(nb);
                 names_off.push(names_buf.len() as u64);
                 descs_buf.extend_from_slice(db);
@@ -296,6 +320,7 @@ fn parse_fasta_buf_chunk(
         }
         pos = if nl.is_some() { line_end + 1 } else { n };
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -425,67 +450,81 @@ fn read_fasta_compact_parallel(
                     if carry.is_empty() {
                         if off < cend {
                             if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
-                                parse_fasta_buf_chunk(
+                                if let Err(e) = parse_fasta_buf_chunk(
                                     &chunk[..=last_nl], lut,
                                     &mut names_buf, &mut names_off,
                                     &mut descs_buf, &mut descs_off,
                                     &mut seqs_flat, &mut offsets, &mut in_rec,
-                                );
+                                ) {
+                                    *slot = Err(e);
+                                    return;
+                                }
                                 carry.extend_from_slice(&chunk[last_nl + 1..]);
                             } else {
                                 carry.extend_from_slice(chunk);
                             }
-                        } else {
-                            parse_fasta_buf_chunk(
-                                chunk, lut,
-                                &mut names_buf, &mut names_off,
-                                &mut descs_buf, &mut descs_off,
-                                &mut seqs_flat, &mut offsets, &mut in_rec,
-                            );
+                        } else if let Err(e) = parse_fasta_buf_chunk(
+                            chunk, lut,
+                            &mut names_buf, &mut names_off,
+                            &mut descs_buf, &mut descs_off,
+                            &mut seqs_flat, &mut offsets, &mut in_rec,
+                        ) {
+                            *slot = Err(e);
+                            return;
                         }
-                    } else {
-                        if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
-                            carry.extend_from_slice(&chunk[..=first_nl]);
-                            parse_fasta_buf_chunk(
-                                &carry, lut,
-                                &mut names_buf, &mut names_off,
-                                &mut descs_buf, &mut descs_off,
-                                &mut seqs_flat, &mut offsets, &mut in_rec,
-                            );
-                            carry.clear();
-                            let rest = &chunk[first_nl + 1..];
-                            if off < cend {
-                                if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
-                                    parse_fasta_buf_chunk(
-                                        &rest[..=last_nl], lut,
-                                        &mut names_buf, &mut names_off,
-                                        &mut descs_buf, &mut descs_off,
-                                        &mut seqs_flat, &mut offsets, &mut in_rec,
-                                    );
-                                    carry.extend_from_slice(&rest[last_nl + 1..]);
-                                } else {
-                                    carry.extend_from_slice(rest);
-                                }
-                            } else if !rest.is_empty() {
-                                parse_fasta_buf_chunk(
-                                    rest, lut,
+                    } else if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
+                        carry.extend_from_slice(&chunk[..=first_nl]);
+                        if let Err(e) = parse_fasta_buf_chunk(
+                            &carry, lut,
+                            &mut names_buf, &mut names_off,
+                            &mut descs_buf, &mut descs_off,
+                            &mut seqs_flat, &mut offsets, &mut in_rec,
+                        ) {
+                            *slot = Err(e);
+                            return;
+                        }
+                        carry.clear();
+                        let rest = &chunk[first_nl + 1..];
+                        if off < cend {
+                            if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
+                                if let Err(e) = parse_fasta_buf_chunk(
+                                    &rest[..=last_nl], lut,
                                     &mut names_buf, &mut names_off,
                                     &mut descs_buf, &mut descs_off,
                                     &mut seqs_flat, &mut offsets, &mut in_rec,
-                                );
+                                ) {
+                                    *slot = Err(e);
+                                    return;
+                                }
+                                carry.extend_from_slice(&rest[last_nl + 1..]);
+                            } else {
+                                carry.extend_from_slice(rest);
                             }
-                        } else {
-                            carry.extend_from_slice(chunk);
+                        } else if !rest.is_empty() {
+                            if let Err(e) = parse_fasta_buf_chunk(
+                                rest, lut,
+                                &mut names_buf, &mut names_off,
+                                &mut descs_buf, &mut descs_off,
+                                &mut seqs_flat, &mut offsets, &mut in_rec,
+                            ) {
+                                *slot = Err(e);
+                                return;
+                            }
                         }
+                    } else {
+                        carry.extend_from_slice(chunk);
                     }
                 }
                 if !carry.is_empty() {
-                    parse_fasta_buf_chunk(
+                    if let Err(e) = parse_fasta_buf_chunk(
                         &carry, lut,
                         &mut names_buf, &mut names_off,
                         &mut descs_buf, &mut descs_off,
                         &mut seqs_flat, &mut offsets, &mut in_rec,
-                    );
+                    ) {
+                        *slot = Err(e);
+                        return;
+                    }
                 }
                 if in_rec {
                     offsets.push(seqs_flat.len() as u64);
@@ -600,7 +639,7 @@ fn read_fasta_compact_inner<P: AsRef<Path>>(
                     &mut names_buf, &mut names_off,
                     &mut descs_buf, &mut descs_off,
                     &mut seqs_flat, &mut offsets, &mut in_rec,
-                );
+                )?;
                 carry.extend_from_slice(&buf[last_nl + 1..]);
             } else {
                 carry.extend_from_slice(buf);
@@ -612,7 +651,7 @@ fn read_fasta_compact_inner<P: AsRef<Path>>(
                 &mut names_buf, &mut names_off,
                 &mut descs_buf, &mut descs_off,
                 &mut seqs_flat, &mut offsets, &mut in_rec,
-            );
+            )?;
             carry.clear();
             let rest = &buf[first_nl + 1..];
             if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
@@ -621,7 +660,7 @@ fn read_fasta_compact_inner<P: AsRef<Path>>(
                     &mut names_buf, &mut names_off,
                     &mut descs_buf, &mut descs_off,
                     &mut seqs_flat, &mut offsets, &mut in_rec,
-                );
+                )?;
                 carry.extend_from_slice(&rest[last_nl + 1..]);
             } else {
                 carry.extend_from_slice(rest);
@@ -637,7 +676,7 @@ fn read_fasta_compact_inner<P: AsRef<Path>>(
             &mut names_buf, &mut names_off,
             &mut descs_buf, &mut descs_off,
             &mut seqs_flat, &mut offsets, &mut in_rec,
-        );
+        )?;
     }
     if in_rec {
         offsets.push(seqs_flat.len() as u64);

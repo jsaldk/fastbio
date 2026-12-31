@@ -19,42 +19,38 @@ static void cpuid_ex(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
 }
 
 int phmmer_cpu_simd_level(void) {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached;
+    static _Atomic int cached = -1;
+    int level = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (level >= 0) {
+        return level;
     }
+    int detected = PHMMER_SIMD_SCALAR;
     uint32_t r[4] = {0, 0, 0, 0};
     cpuid_ex(0, 0, r);
-    if (r[0] < 7) {
-        cached = PHMMER_SIMD_SCALAR;
-        return cached;
-    }
+    if (r[0] >= 7) {
+        cpuid_ex(1, 0, r);
+        int osxsave = (int)((r[2] >> 27) & 1u);
+        int avx     = (int)((r[2] >> 28) & 1u);
+        int fma     = (int)((r[2] >> 12) & 1u);
+        if (osxsave && avx) {
+            uint64_t xcr0 = read_xcr0();
+            int ymm_ok = ((xcr0 & 0x6u) == 0x6u);
+            int zmm_ok = ((xcr0 & 0xE6u) == 0xE6u);
 
-    cpuid_ex(1, 0, r);
-    int osxsave = (int)((r[2] >> 27) & 1u);
-    int avx     = (int)((r[2] >> 28) & 1u);
-    int fma     = (int)((r[2] >> 12) & 1u);
-    if (!osxsave || !avx) {
-        cached = PHMMER_SIMD_SCALAR;
-        return cached;
-    }
-    uint64_t xcr0 = read_xcr0();
-    int ymm_ok = ((xcr0 & 0x6u) == 0x6u);
-    int zmm_ok = ((xcr0 & 0xE6u) == 0xE6u);
+            cpuid_ex(7, 0, r);
+            int avx2     = (int)((r[1] >> 5) & 1u);
+            int avx512f  = (int)((r[1] >> 16) & 1u);
+            int avx512bw = (int)((r[1] >> 30) & 1u);
 
-    cpuid_ex(7, 0, r);
-    int avx2     = (int)((r[1] >> 5) & 1u);
-    int avx512f  = (int)((r[1] >> 16) & 1u);
-    int avx512bw = (int)((r[1] >> 30) & 1u);
-
-    if (zmm_ok && avx512f && avx512bw) {
-        cached = PHMMER_SIMD_AVX512;
-    } else if (ymm_ok && avx2 && fma) {
-        cached = PHMMER_SIMD_AVX2;
-    } else {
-        cached = PHMMER_SIMD_SCALAR;
+            if (zmm_ok && avx512f && avx512bw) {
+                detected = PHMMER_SIMD_AVX512;
+            } else if (ymm_ok && avx2 && fma) {
+                detected = PHMMER_SIMD_AVX2;
+            }
+        }
     }
-    return cached;
+    __atomic_store_n(&cached, detected, __ATOMIC_RELEASE);
+    return detected;
 }
 #else
 int phmmer_cpu_simd_level(void) {
@@ -132,21 +128,21 @@ static inline uint8_t sat_sub_u8(uint8_t a, uint8_t b) {
 
 static uint8_t msv_u8_scalar(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *emit_u8,
     int32_t m_len,
     int32_t k_alpha,
     uint8_t bias_b,
     uint8_t *work
 ) {
-    if (m_len <= 0 || seq_len <= 0) {
+    if (m_len <= 0 || seq_len == 0) {
         return 0u;
     }
     uint8_t *dp = work;
     memset(dp, 0, (size_t)m_len);
 
     uint8_t best = 0u;
-    for (int32_t t = 0; t < seq_len; ++t) {
+    for (size_t t = 0; t < seq_len; ++t) {
         uint8_t a = seq[t];
         if (a > (uint8_t)k_alpha) {
             a = (uint8_t)k_alpha;
@@ -210,12 +206,12 @@ static uint8_t hmax_epu8_avx2(__m256i v) {
 
 #define MSV_AVX2_CASE1 \
     { __m256i d0 = _mm256_setzero_si256(); \
-      for (int32_t t = 0; t < seq_len; ++t) { \
+      for (size_t t = 0; t < seq_len; ++t) { \
         uint8_t a = seq[t]; if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha; \
         const __m256i *row = (const __m256i *)(const void *)(striped_emit + (size_t)a * stride); \
         __m256i prev = slli_1byte_avx2(d0); \
         MSV_AVX2_STEP2(d0, 0, vbest); \
-        if ((t & 31) == 31 && _mm256_movemask_epi8(_mm256_cmpeq_epi8(vbest, _mm256_set1_epi8((char)255)))) return 255u; \
+        if ((t & 31u) == 31u && _mm256_movemask_epi8(_mm256_cmpeq_epi8(vbest, _mm256_set1_epi8((char)255)))) return 255u; \
       } return hmax_epu8_avx2(vbest); }
 
 #define MSV_AVX2_DECL_N(N, LAST, BODY) \
@@ -225,25 +221,25 @@ static uint8_t hmax_epu8_avx2(__m256i v) {
               d6=_mm256_setzero_si256(), d7=_mm256_setzero_si256(), d8=_mm256_setzero_si256(), \
               d9=_mm256_setzero_si256(), d10=_mm256_setzero_si256(), d11=_mm256_setzero_si256(); \
       (void)d0;(void)d1;(void)d2;(void)d3;(void)d4;(void)d5;(void)d6;(void)d7;(void)d8;(void)d9;(void)d10;(void)d11; \
-      for (int32_t t = 0; t < seq_len; ++t) { \
+      for (size_t t = 0; t < seq_len; ++t) { \
         uint8_t a = seq[t]; if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha; \
         const __m256i *row = (const __m256i *)(const void *)(striped_emit + (size_t)a * stride); \
         __m256i prev = slli_1byte_avx2(LAST); \
         BODY \
-        if ((t & 31) == 31 && _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(vbest, vbest1), _mm256_set1_epi8((char)255)))) return 255u; \
+        if ((t & 31u) == 31u && _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(vbest, vbest1), _mm256_set1_epi8((char)255)))) return 255u; \
       } return hmax_epu8_avx2(_mm256_max_epu8(vbest, vbest1)); }
 
 __attribute__((target("avx2")))
 static uint8_t msv_striped_avx2(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
     uint8_t bias_b,
     uint8_t *work
 ) {
-    if (q_seg <= 0 || seq_len <= 0) {
+    if (q_seg <= 0 || seq_len == 0) {
         return 0u;
     }
     const __m256i vbias = _mm256_set1_epi8((char)bias_b);
@@ -270,7 +266,7 @@ static uint8_t msv_striped_avx2(
     const __m256i v255 = _mm256_set1_epi8((char)255);
     uint8_t *dp = work;
     memset(dp, 0, stride);
-    for (int32_t t = 0; t < seq_len; ++t) {
+    for (size_t t = 0; t < seq_len; ++t) {
         uint8_t a = seq[t];
         if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha;
         const uint8_t *row = striped_emit + (size_t)a * stride;
@@ -317,8 +313,8 @@ static uint8_t msv_striped_avx2(
 /* 2-target interleaved AVX2 MSV for q_seg <= 4 (hides slli_1byte dependency latency) */
 __attribute__((target("avx2")))
 static void msv_striped_avx2_x2(
-    const uint8_t *seq0, int32_t len0,
-    const uint8_t *seq1, int32_t len1,
+    const uint8_t *seq0, size_t len0,
+    const uint8_t *seq1, size_t len1,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
@@ -328,13 +324,13 @@ static void msv_striped_avx2_x2(
 ) {
     const __m256i vbias = _mm256_set1_epi8((char)bias_b);
     const size_t stride = (size_t)q_seg * 32u;
-    int32_t n_min = len0 < len1 ? len0 : len1;
+    size_t n_min = len0 < len1 ? len0 : len1;
     __m256i a0=_mm256_setzero_si256(), a1=_mm256_setzero_si256(), a2=_mm256_setzero_si256(), a3=_mm256_setzero_si256();
     __m256i b0=_mm256_setzero_si256(), b1=_mm256_setzero_si256(), b2=_mm256_setzero_si256(), b3=_mm256_setzero_si256();
     __m256i va = _mm256_setzero_si256(), vb = _mm256_setzero_si256();
 
     if (q_seg == 1) {
-        for (int32_t t = 0; t < n_min; ++t) {
+        for (size_t t = 0; t < n_min; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
@@ -344,20 +340,20 @@ static void msv_striped_avx2_x2(
             va = _mm256_max_epu8(va, a0);
             vb = _mm256_max_epu8(vb, b0);
         }
-        for (int32_t t = n_min; t < len0; ++t) {
+        for (size_t t = n_min; t < len0; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
             a0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(a0), vbias), _mm256_loadu_si256(r0));
             va = _mm256_max_epu8(va, a0);
         }
-        for (int32_t t = n_min; t < len1; ++t) {
+        for (size_t t = n_min; t < len1; ++t) {
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r1 = (const __m256i *)(const void *)(striped_emit + (size_t)c1 * stride);
             b0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(b0), vbias), _mm256_loadu_si256(r1));
             vb = _mm256_max_epu8(vb, b0);
         }
     } else if (q_seg == 2) {
-        for (int32_t t = 0; t < n_min; ++t) {
+        for (size_t t = 0; t < n_min; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
@@ -371,7 +367,7 @@ static void msv_striped_avx2_x2(
             va = _mm256_max_epu8(va, _mm256_max_epu8(a0, a1));
             vb = _mm256_max_epu8(vb, _mm256_max_epu8(b0, b1));
         }
-        for (int32_t t = n_min; t < len0; ++t) {
+        for (size_t t = n_min; t < len0; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
             __m256i na0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(a1), vbias), _mm256_loadu_si256(r0));
@@ -379,7 +375,7 @@ static void msv_striped_avx2_x2(
             a0 = na0;
             va = _mm256_max_epu8(va, _mm256_max_epu8(a0, a1));
         }
-        for (int32_t t = n_min; t < len1; ++t) {
+        for (size_t t = n_min; t < len1; ++t) {
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r1 = (const __m256i *)(const void *)(striped_emit + (size_t)c1 * stride);
             __m256i nb0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(b1), vbias), _mm256_loadu_si256(r1));
@@ -388,7 +384,7 @@ static void msv_striped_avx2_x2(
             vb = _mm256_max_epu8(vb, _mm256_max_epu8(b0, b1));
         }
     } else if (q_seg == 3) {
-        for (int32_t t = 0; t < n_min; ++t) {
+        for (size_t t = 0; t < n_min; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
@@ -403,7 +399,7 @@ static void msv_striped_avx2_x2(
             va = _mm256_max_epu8(va, _mm256_max_epu8(_mm256_max_epu8(a0, a1), a2));
             vb = _mm256_max_epu8(vb, _mm256_max_epu8(_mm256_max_epu8(b0, b1), b2));
         }
-        for (int32_t t = n_min; t < len0; ++t) {
+        for (size_t t = n_min; t < len0; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
             __m256i na0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(a2), vbias), _mm256_loadu_si256(r0));
@@ -412,7 +408,7 @@ static void msv_striped_avx2_x2(
             a0 = na0; a1 = na1;
             va = _mm256_max_epu8(va, _mm256_max_epu8(_mm256_max_epu8(a0, a1), a2));
         }
-        for (int32_t t = n_min; t < len1; ++t) {
+        for (size_t t = n_min; t < len1; ++t) {
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r1 = (const __m256i *)(const void *)(striped_emit + (size_t)c1 * stride);
             __m256i nb0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(b2), vbias), _mm256_loadu_si256(r1));
@@ -422,7 +418,7 @@ static void msv_striped_avx2_x2(
             vb = _mm256_max_epu8(vb, _mm256_max_epu8(_mm256_max_epu8(b0, b1), b2));
         }
     } else {
-        for (int32_t t = 0; t < n_min; ++t) {
+        for (size_t t = 0; t < n_min; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
@@ -440,7 +436,7 @@ static void msv_striped_avx2_x2(
             va = _mm256_max_epu8(va, _mm256_max_epu8(_mm256_max_epu8(a0, a1), _mm256_max_epu8(a2, a3)));
             vb = _mm256_max_epu8(vb, _mm256_max_epu8(_mm256_max_epu8(b0, b1), _mm256_max_epu8(b2, b3)));
         }
-        for (int32_t t = n_min; t < len0; ++t) {
+        for (size_t t = n_min; t < len0; ++t) {
             uint8_t c0 = seq0[t]; if (c0 > (uint8_t)k_alpha) c0 = (uint8_t)k_alpha;
             const __m256i *r0 = (const __m256i *)(const void *)(striped_emit + (size_t)c0 * stride);
             __m256i na0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(a3), vbias), _mm256_loadu_si256(r0));
@@ -450,7 +446,7 @@ static void msv_striped_avx2_x2(
             a0 = na0; a1 = na1; a2 = na2;
             va = _mm256_max_epu8(va, _mm256_max_epu8(_mm256_max_epu8(a0, a1), _mm256_max_epu8(a2, a3)));
         }
-        for (int32_t t = n_min; t < len1; ++t) {
+        for (size_t t = n_min; t < len1; ++t) {
             uint8_t c1 = seq1[t]; if (c1 > (uint8_t)k_alpha) c1 = (uint8_t)k_alpha;
             const __m256i *r1 = (const __m256i *)(const void *)(striped_emit + (size_t)c1 * stride);
             __m256i nb0 = _mm256_adds_epu8(_mm256_subs_epu8(slli_1byte_avx2(b3), vbias), _mm256_loadu_si256(r1));
@@ -499,12 +495,12 @@ static uint8_t hmax_epu8_avx512(__m512i v) {
       const __m512i v255 = _mm512_set1_epi8((char)255); \
       __m512i vbest = _mm512_setzero_si512(); \
       __m512i d0 = _mm512_setzero_si512(); \
-      for (int32_t t = 0; t < seq_len; ++t) { \
+      for (size_t t = 0; t < seq_len; ++t) { \
         uint8_t a = seq[t]; if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha; \
         const uint8_t *row = striped_emit + (size_t)a * stride; \
         __m512i prev = slli_1byte_avx512(d0); \
         MSV_AVX512_STEP(d0, 0); \
-        if ((t & 31) == 31 && _mm512_cmpeq_epi8_mask(vbest, v255)) return 255u; \
+        if ((t & 31u) == 31u && _mm512_cmpeq_epi8_mask(vbest, v255)) return 255u; \
       } return hmax_epu8_avx512(vbest); }
 
 #define MSV_AVX512_DECL_N(LAST, BODY) \
@@ -516,18 +512,18 @@ static uint8_t hmax_epu8_avx512(__m512i v) {
               d6=_mm512_setzero_si512(), d7=_mm512_setzero_si512(), d8=_mm512_setzero_si512(), \
               d9=_mm512_setzero_si512(), d10=_mm512_setzero_si512(), d11=_mm512_setzero_si512(); \
       (void)d0;(void)d1;(void)d2;(void)d3;(void)d4;(void)d5;(void)d6;(void)d7;(void)d8;(void)d9;(void)d10;(void)d11; \
-      for (int32_t t = 0; t < seq_len; ++t) { \
+      for (size_t t = 0; t < seq_len; ++t) { \
         uint8_t a = seq[t]; if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha; \
         const uint8_t *row = striped_emit + (size_t)a * stride; \
         __m512i prev = slli_1byte_avx512(LAST); \
         BODY \
-        if ((t & 31) == 31 && _mm512_cmpeq_epi8_mask(vbest, v255)) return 255u; \
+        if ((t & 31u) == 31u && _mm512_cmpeq_epi8_mask(vbest, v255)) return 255u; \
       } return hmax_epu8_avx512(vbest); }
 
 __attribute__((target("avx512f,avx512bw"), noinline))
 static uint8_t msv_striped_avx512_general(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
@@ -540,7 +536,7 @@ static uint8_t msv_striped_avx512_general(
     const __m512i vbias_g = _mm512_set1_epi8((char)bias_b);
     const __m512i v255 = _mm512_set1_epi8((char)255);
     __m512i vbest_g = _mm512_setzero_si512();
-    for (int32_t t = 0; t < seq_len; ++t) {
+    for (size_t t = 0; t < seq_len; ++t) {
         uint8_t a = seq[t];
         if (a > (uint8_t)k_alpha) a = (uint8_t)k_alpha;
         const uint8_t *row = striped_emit + (size_t)a * stride;
@@ -553,7 +549,7 @@ static uint8_t msv_striped_avx512_general(
             prev = old;
             vbest_g = _mm512_max_epu8(vbest_g, cur);
         }
-        if ((t & 31) == 31 && _mm512_cmpeq_epi8_mask(vbest_g, v255)) {
+        if ((t & 31u) == 31u && _mm512_cmpeq_epi8_mask(vbest_g, v255)) {
             return 255u;
         }
     }
@@ -563,14 +559,14 @@ static uint8_t msv_striped_avx512_general(
 __attribute__((target("avx512f,avx512bw")))
 static uint8_t msv_striped_avx512(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
     uint8_t bias_b,
     uint8_t *work
 ) {
-    if (q_seg <= 0 || seq_len <= 0) {
+    if (q_seg <= 0 || seq_len == 0) {
         return 0u;
     }
     const size_t stride = (size_t)q_seg * 64u;
@@ -596,7 +592,7 @@ static uint8_t msv_striped_avx512(
 
 uint8_t phmmer_msv_striped_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *striped_emit,
     int32_t q_seg,
     int32_t k_alpha,
@@ -637,8 +633,8 @@ void phmmer_msv_striped_batch_u8(
             uint64_t s0 = offsets[idx], e0 = offsets[idx + 1];
             uint64_t s1 = offsets[idx + 1], e1 = offsets[idx + 2];
             msv_striped_avx2_x2(
-                seqs_flat + s0, (int32_t)(e0 - s0),
-                seqs_flat + s1, (int32_t)(e1 - s1),
+                seqs_flat + s0, (size_t)(e0 - s0),
+                seqs_flat + s1, (size_t)(e1 - s1),
                 striped_emit, q_seg, k_alpha, bias_b,
                 &out_scores[idx - start_idx],
                 &out_scores[idx + 1 - start_idx]
@@ -649,7 +645,7 @@ void phmmer_msv_striped_batch_u8(
     for (; idx < end_idx; ++idx) {
         uint64_t s = offsets[idx];
         uint64_t e = offsets[idx + 1];
-        int32_t slen = (int32_t)(e - s);
+        size_t slen = (size_t)(e - s);
         const uint8_t *seq = seqs_flat + s;
 #if defined(__x86_64__) || defined(_M_X64)
         if (level == PHMMER_SIMD_AVX512) {
@@ -667,7 +663,7 @@ void phmmer_msv_striped_batch_u8(
 
 uint8_t phmmer_msv_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *emit_u8,
     int32_t m_len,
     int32_t k_alpha,
@@ -862,14 +858,14 @@ static uint8_t msv_tiled_avx2_tail(
 __attribute__((target("avx2")))
 static uint8_t msv_tiled_avx2(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *tiled_emit,
     int32_t m_len,
     int32_t k_alpha,
     uint8_t bias_b,
     uint8_t *work
 ) {
-    if (m_len <= 0 || seq_len <= 0) return 0u;
+    if (m_len <= 0 || seq_len == 0) return 0u;
     const int32_t c_max = PHMMER_TILE_Q * 32;
     if (m_len <= c_max) {
         int32_t q_seg = (m_len + 31) / 32;
@@ -879,7 +875,7 @@ static uint8_t msv_tiled_avx2(
     uint8_t carry_buf[4096];
     uint8_t best = 0u;
 
-    if (seq_len <= 4096) {
+    if (seq_len <= 4096u) {
         const uint8_t *c_emit = tiled_emit;
         for (int32_t ci = 0; ci < n_chunks; ++ci) {
             int32_t clen = m_len - ci * c_max;
@@ -889,12 +885,12 @@ static uint8_t msv_tiled_avx2(
             uint8_t sc;
             if (q_c == PHMMER_TILE_Q && (ci + 1 < n_chunks || clen == c_max)) {
                 sc = msv_tiled_avx2_chunk10(
-                    seq, seq_len, c_emit, k_alpha, bias_b,
+                    seq, (int32_t)seq_len, c_emit, k_alpha, bias_b,
                     ci > 0, ci + 1 < n_chunks, carry_buf, &pc, NULL, 1
                 );
             } else {
                 sc = msv_tiled_avx2_tail(
-                    seq, seq_len, c_emit, q_c, k_alpha, bias_b,
+                    seq, (int32_t)seq_len, c_emit, q_c, k_alpha, bias_b,
                     carry_buf, &pc, NULL, 1
                 );
             }
@@ -910,9 +906,9 @@ static uint8_t msv_tiled_avx2(
     uint8_t *dp_state = work;
     uint8_t *prev_carries = work + (size_t)((m_len + 31) / 32 + n_chunks) * 32u;
     memset(prev_carries, 0, (size_t)n_chunks);
-    for (int32_t t0 = 0; t0 < seq_len; t0 += 4096) {
-        int32_t blk = seq_len - t0;
-        if (blk > 4096) blk = 4096;
+    for (size_t t0 = 0; t0 < seq_len; ) {
+        size_t rem = seq_len - t0;
+        int32_t blk = rem > 4096u ? 4096 : (int32_t)rem;
         int init_z = (t0 == 0);
         const uint8_t *c_emit = tiled_emit;
         uint8_t *c_dp = dp_state;
@@ -937,6 +933,7 @@ static uint8_t msv_tiled_avx2(
             c_emit += (size_t)(k_alpha + 1) * (size_t)q_c * 32u;
             c_dp += (size_t)q_c * 32u;
         }
+        t0 += (size_t)blk;
     }
     return best;
 }
@@ -1067,14 +1064,14 @@ static uint8_t msv_tiled_avx512_tail(
 __attribute__((target("avx512f,avx512bw")))
 static uint8_t msv_tiled_avx512(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *tiled_emit,
     int32_t m_len,
     int32_t k_alpha,
     uint8_t bias_b,
     uint8_t *work
 ) {
-    if (m_len <= 0 || seq_len <= 0) return 0u;
+    if (m_len <= 0 || seq_len == 0) return 0u;
     const int32_t c_max = PHMMER_TILE_Q * 64;
     if (m_len <= c_max) {
         int32_t q_seg = (m_len + 63) / 64;
@@ -1083,7 +1080,7 @@ static uint8_t msv_tiled_avx512(
     int32_t n_chunks = (m_len + c_max - 1) / c_max;
     uint8_t carry_buf[4096];
     uint8_t best = 0u;
-    if (seq_len <= 4096) {
+    if (seq_len <= 4096u) {
         const uint8_t *c_emit = tiled_emit;
         for (int32_t ci = 0; ci < n_chunks; ++ci) {
             int32_t clen = m_len - ci * c_max;
@@ -1093,12 +1090,12 @@ static uint8_t msv_tiled_avx512(
             uint8_t sc;
             if (q_c == PHMMER_TILE_Q && (ci + 1 < n_chunks || clen == c_max)) {
                 sc = msv_tiled_avx512_chunk10(
-                    seq, seq_len, c_emit, k_alpha, bias_b,
+                    seq, (int32_t)seq_len, c_emit, k_alpha, bias_b,
                     ci > 0, ci + 1 < n_chunks, carry_buf, &pc, NULL, 1
                 );
             } else {
                 sc = msv_tiled_avx512_tail(
-                    seq, seq_len, c_emit, q_c, k_alpha, bias_b,
+                    seq, (int32_t)seq_len, c_emit, q_c, k_alpha, bias_b,
                     carry_buf, &pc, NULL, 1
                 );
             }
@@ -1111,9 +1108,9 @@ static uint8_t msv_tiled_avx512(
     uint8_t *dp_state = work;
     uint8_t *prev_carries = work + (size_t)((m_len + 63) / 64 + n_chunks) * 64u;
     memset(prev_carries, 0, (size_t)n_chunks);
-    for (int32_t t0 = 0; t0 < seq_len; t0 += 4096) {
-        int32_t blk = seq_len - t0;
-        if (blk > 4096) blk = 4096;
+    for (size_t t0 = 0; t0 < seq_len; ) {
+        size_t rem = seq_len - t0;
+        int32_t blk = rem > 4096u ? 4096 : (int32_t)rem;
         int init_z = (t0 == 0);
         const uint8_t *c_emit = tiled_emit;
         uint8_t *c_dp = dp_state;
@@ -1138,14 +1135,35 @@ static uint8_t msv_tiled_avx512(
             c_emit += (size_t)(k_alpha + 1) * (size_t)q_c * 64u;
             c_dp += (size_t)q_c * 64u;
         }
+        t0 += (size_t)blk;
     }
     return best;
 }
 #endif
 
+size_t phmmer_msv_plan_blocks(size_t seq_len, size_t *out_last_blk) {
+    size_t n_blocks = 0;
+    size_t last_blk = 0;
+    for (size_t t0 = 0; t0 < seq_len; ) {
+        size_t rem = seq_len - t0;
+        size_t blk = rem > 4096u ? 4096u : rem;
+        n_blocks += 1u;
+        last_blk = blk;
+        t0 += blk;
+    }
+    if (out_last_blk) {
+        *out_last_blk = last_blk;
+    }
+    return n_blocks;
+}
+
+size_t phmmer_msv_pair_nmin(size_t len0, size_t len1) {
+    return len0 < len1 ? len0 : len1;
+}
+
 uint8_t phmmer_msv_tiled_u8(
     const uint8_t *seq,
-    int32_t seq_len,
+    size_t seq_len,
     const uint8_t *tiled_emit,
     int32_t m_len,
     int32_t k_alpha,
@@ -1187,8 +1205,8 @@ void phmmer_msv_tiled_batch_u8(
             uint64_t s0 = offsets[idx], e0 = offsets[idx + 1];
             uint64_t s1 = offsets[idx + 1], e1 = offsets[idx + 2];
             msv_striped_avx2_x2(
-                seqs_flat + s0, (int32_t)(e0 - s0),
-                seqs_flat + s1, (int32_t)(e1 - s1),
+                seqs_flat + s0, (size_t)(e0 - s0),
+                seqs_flat + s1, (size_t)(e1 - s1),
                 tiled_emit, q_seg, k_alpha, bias_b,
                 &out_scores[idx - start_idx],
                 &out_scores[idx + 1 - start_idx]
@@ -1199,7 +1217,7 @@ void phmmer_msv_tiled_batch_u8(
     for (; idx < end_idx; ++idx) {
         uint64_t s = offsets[idx];
         uint64_t e = offsets[idx + 1];
-        int32_t slen = (int32_t)(e - s);
+        size_t slen = (size_t)(e - s);
         const uint8_t *seq = seqs_flat + s;
 #if defined(__x86_64__) || defined(_M_X64)
         if (level == PHMMER_SIMD_AVX512) {

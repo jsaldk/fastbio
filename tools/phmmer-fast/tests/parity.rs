@@ -1,6 +1,9 @@
-use phmmer_fast::fasta::{encode_aa, read_fasta_compact_aa, read_fasta_flat_aa};
+use phmmer_fast::fasta::{
+    encode_aa, read_fasta, read_fasta_compact_aa, read_fasta_compact_dna, read_fasta_flat_aa,
+};
 use phmmer_fast::ffi::{
-    cpu_simd_level, msv_u8, viterbi_i32, StripedMsvProfile, SIMD_AVX2, SIMD_AVX512, SIMD_SCALAR,
+    cpu_simd_level, msv_pair_nmin, msv_plan_blocks, msv_u8, viterbi_i32, StripedMsvProfile,
+    SIMD_AVX2, SIMD_AVX512, SIMD_SCALAR,
 };
 use phmmer_fast::hmm::{read_hmm_file, stream_hmm_stats};
 use phmmer_fast::matrix::{build_single_seq_profile, SCORE_SCALE};
@@ -387,4 +390,175 @@ HMM          A        C        G        T
     assert!(!gpu_fail.status.success());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn msv_64bit_length_and_tiled_block_boundaries_no_narrowing() {
+    // 1. Paired MSV n_min must not narrow 64-bit chromosome lengths (>= 2^31) to negative i32.
+    let short_len = 17usize;
+    let chr_2gib = (i32::MAX as usize) + 1;
+    let chr_3gib = (i32::MAX as usize) + 1_000_000_000;
+    assert_eq!(msv_pair_nmin(short_len, chr_2gib), short_len);
+    assert_eq!(msv_pair_nmin(chr_2gib, short_len), short_len);
+    assert_eq!(msv_pair_nmin(chr_2gib, chr_3gib), chr_2gib);
+
+    // 2. Tiled block stepping must not overflow signed int32 near or past INT32_MAX.
+    for &(len, exp_blocks, exp_last) in &[
+        (0usize, 0usize, 0usize),
+        (1, 1, 1),
+        (4096, 1, 4096),
+        (4097, 2, 1),
+        ((i32::MAX as usize) - 4095, 524_287, 4096),
+        ((i32::MAX as usize) - 4094, 524_288, 1),
+        (i32::MAX as usize, 524_288, 4095),
+        ((i32::MAX as usize) + 1, 524_288, 4096),
+        ((i32::MAX as usize) + 4097, 524_289, 4096),
+        ((i32::MAX as usize) + 4098, 524_290, 1),
+    ] {
+        let (nb, last) = msv_plan_blocks(len);
+        assert_eq!((nb, last), (exp_blocks, exp_last), "block plan mismatch at len={len}");
+    }
+
+    // 3. Real paired AVX2 / AVX-512 / scalar MSV batch with asymmetric short+long targets
+    let k_alpha = 4usize;
+    let m_len = 64usize;
+    let mut emit_u8 = vec![0u8; (k_alpha + 1) * m_len];
+    for a in 0..=k_alpha {
+        for j in 0..m_len {
+            emit_u8[a * m_len + j] = ((a * 19 + j * 31 + 3) % 11) as u8;
+        }
+    }
+    let s0: Vec<u8> = (0..13).map(|t| (t % 4) as u8).collect();
+    let s1: Vec<u8> = (0..5000).map(|t| ((t * 3 + 1) % 4) as u8).collect();
+    let mut flat = Vec::new();
+    let mut offs = vec![0u64];
+    flat.extend_from_slice(&s0);
+    offs.push(flat.len() as u64);
+    flat.extend_from_slice(&s1);
+    offs.push(flat.len() as u64);
+
+    let mut work_sc = vec![0u8; 2 * (m_len + 65)];
+    let ref0 = msv_u8(&s0, &emit_u8, m_len, k_alpha, 4, 4, 2, &mut work_sc, SIMD_SCALAR);
+    let ref1 = msv_u8(&s1, &emit_u8, m_len, k_alpha, 4, 4, 2, &mut work_sc, SIMD_SCALAR);
+
+    let cap = cpu_simd_level();
+    for lv in [SIMD_SCALAR, SIMD_AVX2, SIMD_AVX512] {
+        if lv > cap {
+            continue;
+        }
+        let prof = StripedMsvProfile::pack(&emit_u8, m_len, k_alpha, lv);
+        let mut work = vec![0u8; prof.work_bytes()];
+        let mut out = [0u8; 2];
+        prof.score_batch(&flat, &offs, 0, 2, 4, &mut out, &mut work);
+        assert_eq!(out, [ref0, ref1], "paired batch mismatch at lv={lv}");
+    }
+}
+
+#[test]
+fn compact_fasta_rejects_invalid_utf8_headers() {
+    let dir = std::env::temp_dir().join(format!("phmmer_utf8_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Small file (single-thread reader path) with non-UTF-8 byte 0xFF in sequence name.
+    let bad_small = dir.join("bad_small.fa");
+    let mut bytes = b">ok_seq good desc\nACDEFGHIKLMNPQRSTVWY\n>bad_".to_vec();
+    bytes.push(0xFF);
+    bytes.extend_from_slice(b"_id desc\nACDEFGHIKLMNPQRSTVWY\n");
+    fs::write(&bad_small, &bytes).unwrap();
+
+    assert!(read_fasta(&bad_small).is_err(), "read_fasta must reject invalid UTF-8 header");
+    assert!(
+        read_fasta_compact_aa(&bad_small, false, 1).is_err(),
+        "read_fasta_compact_aa 1t must reject invalid UTF-8 header"
+    );
+    assert!(
+        read_fasta_compact_dna(&bad_small, false, 1).is_err(),
+        "read_fasta_compact_dna 1t must reject invalid UTF-8 header"
+    );
+
+    // >1.1 MiB file (parallel pread path) with invalid UTF-8 in a late record header.
+    let bad_big = dir.join("bad_big.fa");
+    let mut big = Vec::with_capacity(1_200_000);
+    for i in 0..4200usize {
+        big.extend_from_slice(format!(">seq_{i:04} ok\n").as_bytes());
+        big.extend_from_slice(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n");
+        big.extend_from_slice(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n");
+        big.extend_from_slice(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n");
+        big.extend_from_slice(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n");
+    }
+    big.extend_from_slice(b">late_bad_");
+    big.push(0xFE);
+    big.extend_from_slice(b" desc\nACDEFGHIKLMNPQRSTVWY\n");
+    assert!(big.len() > 1_048_576);
+    fs::write(&bad_big, &big).unwrap();
+
+    assert!(
+        read_fasta_compact_aa(&bad_big, false, 4).is_err(),
+        "read_fasta_compact_aa 4t parallel must reject invalid UTF-8 header"
+    );
+
+    // CLI phmmer must fail closed instead of printing an empty-name hit.
+    let q_fa = dir.join("q.fa");
+    fs::write(&q_fa, ">q1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_phmmer-fast"));
+    let st = Command::new(&bin)
+        .args(["phmmer", "--cpu", "1", q_fa.to_str().unwrap(), bad_small.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st.status.success(), "phmmer CLI must fail closed on invalid UTF-8 header");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_first_compute_null2_bias_thread_safe() {
+    use std::sync::{Arc, Barrier};
+
+    let raw = b"AGSAGGSAGSAAGGSAGSAGGSAGSAAGGSAGSAGGSAGSAAGGSAGSAGGSAGSAAGGS\
+                AGSAGGSAGSAAGGSAGSAGGSAGSAAGGSAGSAGGSAGSAAGGSAGSAGGSAGSAAGGS";
+    let enc: Vec<u8> = raw.iter().map(|&b| encode_aa(b)).collect();
+    let prof = build_single_seq_profile(
+        "bias".into(), "-".into(), "".into(), &enc, 0.02, 0.4, "BLOSUM62",
+    );
+    let mut work_i32 = vec![0i32; 4 * (prof.m_len + 1)];
+    let (_, em, et) = viterbi_i32(
+        &enc, &prof.emit_i32, prof.m_len, prof.k_alpha,
+        prof.gap_open, prof.gap_ext, &mut work_i32, SIMD_SCALAR,
+    );
+
+    let n_threads = 16usize;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let enc_arc = Arc::new(enc);
+    let emit_arc = Arc::new(prof.emit_i32);
+    let m_len = prof.m_len;
+    let k_alpha = prof.k_alpha;
+    let gap_open = prof.gap_open;
+    let gap_ext = prof.gap_ext;
+
+    let mut handles = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let b = Arc::clone(&barrier);
+        let s = Arc::clone(&enc_arc);
+        let e = Arc::clone(&emit_arc);
+        handles.push(std::thread::spawn(move || {
+            let mut w = Null2Work::default();
+            b.wait();
+            compute_null2_bias(&s, &e, m_len, k_alpha, gap_open, gap_ext, em, et, &mut w)
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let r0 = results[0];
+    assert!(r0.bias_bits > 20.0);
+    for (ti, r) in results.iter().enumerate() {
+        assert_eq!(r.from_m, r0.from_m, "thread {ti} from_m mismatch");
+        assert_eq!(r.from_t, r0.from_t, "thread {ti} from_t mismatch");
+        assert!(
+            (r.bias_bits - r0.bias_bits).abs() <= 1e-12,
+            "thread {ti} bias_bits mismatch: {} vs {}",
+            r.bias_bits,
+            r0.bias_bits
+        );
+    }
 }
