@@ -7,7 +7,7 @@
 
 ## Speedups
 
-[Peak speedup chart](#peak-speedups) · [Install a tool](#install-a-single-tool) · [Additional tools](ADDITIONAL.md) · [Licenses](NOTICE.md)
+[Peak speedup chart](#peak-speedups) · [Performance guide](PERFORMANCE.md) · [Install a tool](#install-a-single-tool) · [Additional tools](ADDITIONAL.md) · [Licenses](NOTICE.md)
 
 <sub>61 native tools and 10 Python runners. Select a tool for the full benchmark. Times read upstream → FastBio. CPU thread counts use <code>thr</code>, and <code>n/r</code> means upstream RAM was not recorded separately.</sub>
 
