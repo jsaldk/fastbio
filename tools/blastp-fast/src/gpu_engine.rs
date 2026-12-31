@@ -29,8 +29,8 @@ use crate::ungapped::init_hitlist_sort_by_score;
 
 /// Subjects at or above MAX_SUBJECT_OFFSET use AdjustSubjectRange; their extensions stay on host.
 const MAX_SUBJECT_OFFSET: usize = 90000;
-/// Concatenated length cap of a GPU query group (uint16_t diagonal table of 1024 entries = 2 KB/warp).
-const GPU_GROUP_RESIDUES: usize = 980;
+/// Concatenated length cap of a GPU query group (uint16_t diagonal table of 2048 entries = 4 KB/warp, SUBW=32).
+const GPU_GROUP_RESIDUES: usize = 2000;
 /// Max InitHits per Stage-1 sub-range before splitting the subject range to keep RAM/VRAM bounded.
 const MAX_HITS_PER_CHUNK: usize = 12_000_000;
 /// Max hits per (query, subject) submitted in Stage-2 Wave 1.

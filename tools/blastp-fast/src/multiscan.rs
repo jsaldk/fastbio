@@ -20,8 +20,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::db::SubjectSource;
+use crate::gapalign::GapAligner;
+use crate::itree::IntervalTree;
 use crate::lookup::{Matrix32, PV_ARRAY_BTS};
-use crate::prelim::{PrelimCollector, PrelimSearcher, SharedCollectors, Workspace, MAX_DBSEQ_LEN};
+use crate::prelim::{PrelimCollector, PrelimSearcher, SharedCollectors, MAX_DBSEQ_LEN};
 use crate::simd::{
     bp_two_hit_group_d16_dispatch, bp_two_hit_group_dispatch, try_pack_matrix32_i8, BpGroupView, BpRawHit, BpSmallCell,
 };
@@ -202,7 +204,6 @@ struct GroupScratch {
     offset: i32,
     hits: Vec<Vec<InitHsp>>,
     touched: Vec<u32>,
-    ws: Vec<Option<Workspace>>,
     qseqs: Vec<*const u8>,
     qlens: Vec<i32>,
     x_dropoffs: Vec<i32>,
@@ -232,7 +233,6 @@ impl GroupScratch {
             offset: window,
             hits: vec![Vec::new(); n],
             touched: Vec::new(),
-            ws: (0..n).map(|_| None).collect(),
             qseqs,
             qlens,
             x_dropoffs,
@@ -377,7 +377,13 @@ pub fn prelim_groups(searchers: &[PrelimSearcher], subjects: &(dyn SubjectSource
     let window = searchers[0].window_size;
     let shared = SharedCollectors::new(searchers);
     let worker = || {
-        let mut scratch: Vec<Option<GroupScratch>> = (0..groups.len()).map(|_| None).collect();
+        // Keep only ONE GroupScratch + ONE L1/L2-hot GapAligner + ONE IntervalTree per thread
+        // (instead of O(queries * threads) per-query Workspaces -> saves ~320 MiB RSS and keeps
+        // DP scratch cache-hot across every query in a super-batch).
+        let mut cur_gi = usize::MAX;
+        let mut cur_sc: Option<GroupScratch> = None;
+        let mut aligner = GapAligner::new();
+        let mut tree = IntervalTree::new(0, 1, 0, 1);
         let mut cols = shared.local();
         loop {
             let item = next.fetch_add(1, Ordering::Relaxed);
@@ -387,7 +393,11 @@ pub fn prelim_groups(searchers: &[PrelimSearcher], subjects: &(dyn SubjectSource
             let gi = item / chunks;
             let c = item % chunks;
             let g = &groups[gi];
-            let sc = scratch[gi].get_or_insert_with(|| GroupScratch::new(g, searchers, &fixed, window));
+            if cur_gi != gi {
+                cur_sc = Some(GroupScratch::new(g, searchers, &fixed, window));
+                cur_gi = gi;
+            }
+            let sc = cur_sc.as_mut().unwrap();
             for oid in c * SUBJECT_CHUNK..((c + 1) * SUBJECT_CHUNK).min(n) {
                 let subject = subjects.seq(oid as u32);
                 assert!(subject.len() <= MAX_DBSEQ_LEN, "subject longer than MAX_DBSEQ_LEN needs chunking, which is not ported");
@@ -401,21 +411,19 @@ pub fn prelim_groups(searchers: &[PrelimSearcher], subjects: &(dyn SubjectSource
                     }
                 }
                 two_hit_group(g, searchers, matrix8.as_ref(), matrix, subject, sc);
-                let touched = std::mem::take(&mut sc.touched);
-                for &k in &touched {
+                for &k in &sc.touched {
                     let k = k as usize;
                     let m = g.members[k];
                     let srch = &searchers[m];
-                    let mut hits = std::mem::take(&mut sc.hits[k]);
-                    init_hitlist_sort_by_score(&mut hits);
-                    let ws = sc.ws[k].get_or_insert_with(|| srch.new_workspace());
-                    if let Some(list) = srch.search_subject_from_hits_ref(ws, oid as u32, subject, &hits) {
+                    let hits = &mut sc.hits[k];
+                    if hits.len() > 1 {
+                        init_hitlist_sort_by_score(hits);
+                    }
+                    if let Some(list) = srch.search_subject_from_hits_parts(&mut aligner, &mut tree, oid as u32, subject, hits) {
                         cols.add(m, list);
                     }
                     hits.clear();
-                    sc.hits[k] = hits;
                 }
-                sc.touched = touched;
                 sc.touched.clear();
             }
         }

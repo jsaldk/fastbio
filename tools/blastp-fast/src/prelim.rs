@@ -180,7 +180,21 @@ impl PrelimSearcher {
         init_hits: &[InitHsp],
     ) -> Option<HspList> {
         let c = self.cutoffs(subject.len());
-        self.finish_subject_hits(ws, oid, subject, c, init_hits, None)
+        self.finish_subject_hits_parts(&mut ws.aligner, &mut ws.tree, oid, subject, c, init_hits, None)
+    }
+
+    /// Continues `search_subject` from externally computed initial hits using caller-owned
+    /// thread-local `GapAligner` and `IntervalTree` scratch (zero per-query Workspace bloat).
+    pub fn search_subject_from_hits_parts(
+        &self,
+        aligner: &mut GapAligner,
+        tree: &mut IntervalTree,
+        oid: u32,
+        subject: &[u8],
+        init_hits: &[InitHsp],
+    ) -> Option<HspList> {
+        let c = self.cutoffs(subject.len());
+        self.finish_subject_hits_parts(aligner, tree, oid, subject, c, init_hits, None)
     }
 
     /// Continues `search_subject` from externally computed initial hits (e.g. a GPU word
@@ -300,6 +314,20 @@ impl PrelimSearcher {
         init_hits: &[InitHsp],
         ext: Option<&mut dyn FnMut(&mut GapAligner, i32, i32, bool) -> GappedAlignment>,
     ) -> Option<HspList> {
+        self.finish_subject_hits_parts(&mut ws.aligner, &mut ws.tree, oid, subject, c, init_hits, ext)
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn finish_subject_hits_parts(
+        &self,
+        aligner: &mut GapAligner,
+        tree: &mut IntervalTree,
+        oid: u32,
+        subject: &[u8],
+        c: SubjectCutoffs,
+        init_hits: &[InitHsp],
+        ext: Option<&mut dyn FnMut(&mut GapAligner, i32, i32, bool) -> GappedAlignment>,
+    ) -> Option<HspList> {
         if init_hits.is_empty() {
             return None;
         }
@@ -327,8 +355,8 @@ impl PrelimSearcher {
             match ext {
                 Some(ext) => {
                     get_gapped_score_with(
-                        &mut ws.aligner,
-                        &mut ws.tree,
+                        aligner,
+                        tree,
                         &self.query,
                         subject,
                         self.matrix(),
@@ -343,8 +371,8 @@ impl PrelimSearcher {
                     let query = &self.query;
                     let costs = &params.costs;
                     get_gapped_score_with(
-                        &mut ws.aligner,
-                        &mut ws.tree,
+                        aligner,
+                        tree,
                         query,
                         subject,
                         self.matrix(),
