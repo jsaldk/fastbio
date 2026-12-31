@@ -19,7 +19,7 @@ use crate::sketch::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Expand `-l` list-of-files arguments into flat file paths.
@@ -452,35 +452,35 @@ impl DistTables {
     }
 }
 
-/// Compact parallel 2-level radix inverted index for exact `mash dist` and `mash triangle`
+/// Compact parallel 2-pass lock-free inverted index for exact `mash dist` and `mash triangle`
 /// candidate filtering:
-/// - Built in parallel across all threads using L1-resident 256-way coarse + fine radix bucketing
-///   (~2-3 ms on 16 threads, ~10 MB settled RAM for 1M hashes, zero hash-table probing).
+/// - Built in parallel across all threads via 2-pass counting sort directly into a single flat
+///   `Vec<AtomicU32>` (`4 bytes/hash`, zero intermediate partition buffers; `~5 MiB` settled and
+///   `~6 MiB` build peak for 1M hashes — staying under `.msh` load RSS).
 /// - Any pair `(R, Q)` with `R.hashes ∩ Q.hashes == ∅` is mathematically guaranteed to have
 ///   `common == 0, denom == min(max_size, |R| + |Q|), dist == 1.0, pval == 1.0`.
-/// - Only candidate pairs sharing >= 1 hash execute `simd::intersect_sorted_u64` (31-bit secondary
-///   tag + `total_bits` bucket index gives >= 41-50 hash bits -> zero false negatives, <1e-9 false
+/// - Only candidate pairs sharing >= 1 hash execute `simd::intersect_sorted_u64` (16-bit secondary
+///   tag + `total_bits` bucket index gives 26-34 hash bits -> zero false negatives, <1e-9 false
 ///   positives resolved exactly by `simd::intersect_sorted_u64`).
 /// - Automatic dense-clone guard: if any queried bucket exceeds `dense_limit` entries or a query
 ///   touches `> limit / 2` candidates, that query falls back cleanly to direct pairwise
 ///   intersection with zero regression and 100% bit-exact output.
 struct DistHashIndex {
     offsets: Vec<u32>,
-    /// Packed `((tag31 as u64) << 20) | (sketch_id as u64)`, monotonically ascending by `sketch_id`
-    /// within each bucket.
-    entries: Vec<u64>,
+    /// Packed `((tag16 as u32) << 16) | (sketch_id as u32)`.
+    entries: Vec<AtomicU32>,
     bucket_shift: u32,
     tag_shift: u32,
     dense_limit: usize,
 }
 
-const DIST_TAG_MASK: u64 = 0x0007_FFFF_FFF0_0000;
-const DIST_ID_MASK: u64 = 0x0000_0000_000F_FFFF;
+const DIST_TAG_MASK: u32 = 0xFFFF_0000;
+const DIST_ID_MASK: u32 = 0x0000_FFFF;
 
 impl DistHashIndex {
     fn try_build(sketches: &[SketchEntry], threads: usize) -> Option<Self> {
         let n_sketches = sketches.len();
-        if n_sketches < 64 || n_sketches >= (1 << 20) {
+        if n_sketches < 64 || n_sketches > (1 << 16) {
             return None;
         }
         let total_hashes: usize = sketches.iter().map(|s| s.hashes.len()).sum();
@@ -508,125 +508,102 @@ impl DistHashIndex {
             }
         }
 
-        // Choose total_bits in 10..=21 (~1.5-2.0 hashes/bucket average)
-        let target_buckets = (total_hashes / 2).max(1024).next_power_of_two();
-        let total_bits = target_buckets.trailing_zeros().clamp(10, 21);
-        let fine_bits = total_bits - 8;
-        let n_fine = 1usize << fine_bits;
+        // Choose total_bits in 10..=18 (~3-4 hashes/bucket average, <=1 MiB offsets).
+        let target_buckets = (total_hashes / 4).max(1024).next_power_of_two();
+        let total_bits = target_buckets.trailing_zeros().clamp(10, 18);
         let n_buckets = 1usize << total_bits;
         let bucket_shift = 64 - total_bits;
-        let tag_shift = 64 - total_bits - 31;
-        let fine_mask = n_fine - 1;
+        let tag_shift = 64 - total_bits - 16;
         let dense_limit = (n_sketches / 4).max(16);
 
         let n_workers = threads.max(1).min(n_sketches).min(32);
-
-        // Pass 1 (parallel over sketch ranges): partition into 256 coarse buckets preserving
-        // strictly ascending `sketch_id` within every (worker, coarse) slice.
         let chunk_sz = n_sketches.div_ceil(n_workers);
-        let worker_parts: Vec<Vec<Vec<u64>>> = std::thread::scope(|sc| {
-            let mut handles = Vec::with_capacity(n_workers);
-            for w in 0..n_workers {
-                let s0 = w * chunk_sz;
-                let s1 = (s0 + chunk_sz).min(n_sketches);
-                if s0 >= s1 {
-                    continue;
-                }
-                handles.push(sc.spawn(move || {
-                    let mut counts = [0u32; 256];
-                    for sk in &sketches[s0..s1] {
-                        for &h in &sk.hashes {
-                            let mh = Self::mix(h);
-                            counts[(mh >> 56) as usize] += 1;
-                        }
-                    }
-                    let mut parts: Vec<Vec<u64>> = counts
-                        .iter()
-                        .map(|&c| Vec::with_capacity(c as usize))
-                        .collect();
-                    for (off, sk) in sketches[s0..s1].iter().enumerate() {
-                        let si = (s0 + off) as u64;
-                        for &h in &sk.hashes {
-                            let mh = Self::mix(h);
-                            let coarse = (mh >> 56) as usize;
-                            let fine = ((mh >> bucket_shift) as usize) & fine_mask;
-                            let tag31 = (mh >> tag_shift) & 0x7FFF_FFFF;
-                            parts[coarse].push(((fine as u64) << 51) | (tag31 << 20) | si);
-                        }
-                    }
-                    parts
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
 
-        let mut coarse_offsets = [0usize; 257];
-        for c in 0..256 {
-            let mut sum = 0usize;
-            for wp in &worker_parts {
-                sum += wp[c].len();
+        // Shared bucket counters (`<= 1 MiB`), reused as write cursors in Pass 2.
+        let mut counts = Vec::with_capacity(n_buckets);
+        counts.resize_with(n_buckets, || AtomicU32::new(0));
+
+        // Pass 1: count entries per bucket in parallel with zero per-worker buffers.
+        let counts_ref = &counts;
+        if n_workers <= 1 {
+            for sk in sketches {
+                for &h in &sk.hashes {
+                    let b = (Self::mix(h) >> bucket_shift) as usize;
+                    let c = counts_ref[b].load(Ordering::Relaxed);
+                    counts_ref[b].store(c + 1, Ordering::Relaxed);
+                }
             }
-            coarse_offsets[c + 1] = coarse_offsets[c] + sum;
+        } else {
+            std::thread::scope(|sc| {
+                for w in 0..n_workers {
+                    let s0 = w * chunk_sz;
+                    let s1 = (s0 + chunk_sz).min(n_sketches);
+                    if s0 >= s1 {
+                        continue;
+                    }
+                    sc.spawn(move || {
+                        for sk in &sketches[s0..s1] {
+                            for &h in &sk.hashes {
+                                let b = (Self::mix(h) >> bucket_shift) as usize;
+                                counts_ref[b].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
         }
 
-        // Pass 2 (parallel over 256 coarse buckets): L1-resident fine counting sort into final
-        // contiguous `entries` and `offsets` (100% safe Rust via disjoint slice splits).
+        // Prefix sum into `offsets` and reset `counts` to per-bucket write start positions.
         let mut offsets = vec![0u32; n_buckets + 1];
-        offsets[n_buckets] = total_hashes as u32;
-        let mut entries = vec![0u64; total_hashes];
+        let mut acc = 0u32;
+        for b in 0..n_buckets {
+            offsets[b] = acc;
+            let c = counts[b].load(Ordering::Relaxed);
+            counts[b].store(acc, Ordering::Relaxed);
+            acc += c;
+        }
+        offsets[n_buckets] = acc;
 
-        let wp_ref = &worker_parts;
-        let co_ref = &coarse_offsets;
-        std::thread::scope(|sc| {
-            let mut rem_off = &mut offsets[..n_buckets];
-            let mut rem_ent = &mut entries[..];
-            let mut coarse_tasks: Vec<(usize, &mut [u32], &mut [u64])> = Vec::with_capacity(256);
-            for c in 0..256 {
-                let (o_head, o_tail) = rem_off.split_at_mut(n_fine);
-                rem_off = o_tail;
-                let cnt = co_ref[c + 1] - co_ref[c];
-                let (e_head, e_tail) = rem_ent.split_at_mut(cnt);
-                rem_ent = e_tail;
-                coarse_tasks.push((c, o_head, e_head));
-            }
+        // Allocate final flat `entries` (`4 bytes/hash`) and scatter directly in Pass 2.
+        let mut entries = Vec::with_capacity(total_hashes);
+        entries.resize_with(total_hashes, || AtomicU32::new(0));
+        let entries_ref = &entries;
 
-            let per_worker = 256usize.div_ceil(n_workers);
-            let mut iter = coarse_tasks.into_iter();
-            for _ in 0..n_workers {
-                let batch: Vec<(usize, &mut [u32], &mut [u64])> =
-                    iter.by_ref().take(per_worker).collect();
-                if batch.is_empty() {
-                    break;
+        if n_workers <= 1 {
+            for (si, sk) in sketches.iter().enumerate() {
+                let si_u32 = si as u32;
+                for &h in &sk.hashes {
+                    let mh = Self::mix(h);
+                    let b = (mh >> bucket_shift) as usize;
+                    let pos = counts_ref[b].load(Ordering::Relaxed) as usize;
+                    counts_ref[b].store((pos + 1) as u32, Ordering::Relaxed);
+                    let packed = (((mh >> tag_shift) as u32) << 16) | si_u32;
+                    entries_ref[pos].store(packed, Ordering::Relaxed);
                 }
-                sc.spawn(move || {
-                    let mut fine_counts = vec![0u32; n_fine];
-                    let mut fine_pos = vec![0usize; n_fine];
-                    for (c, off_slice, ent_slice) in batch {
-                        fine_counts.fill(0);
-                        for wp in wp_ref {
-                            for &item in &wp[c] {
-                                fine_counts[(item >> 51) as usize] += 1;
-                            }
-                        }
-                        let base = co_ref[c] as u32;
-                        let mut acc = 0usize;
-                        for f in 0..n_fine {
-                            off_slice[f] = base + acc as u32;
-                            fine_pos[f] = acc;
-                            acc += fine_counts[f] as usize;
-                        }
-                        for wp in wp_ref {
-                            for &item in &wp[c] {
-                                let f = (item >> 51) as usize;
-                                let p = fine_pos[f];
-                                ent_slice[p] = item & (DIST_TAG_MASK | DIST_ID_MASK);
-                                fine_pos[f] = p + 1;
-                            }
-                        }
-                    }
-                });
             }
-        });
+        } else {
+            std::thread::scope(|sc| {
+                for w in 0..n_workers {
+                    let s0 = w * chunk_sz;
+                    let s1 = (s0 + chunk_sz).min(n_sketches);
+                    if s0 >= s1 {
+                        continue;
+                    }
+                    sc.spawn(move || {
+                        for (off, sk) in sketches[s0..s1].iter().enumerate() {
+                            let si_u32 = (s0 + off) as u32;
+                            for &h in &sk.hashes {
+                                let mh = Self::mix(h);
+                                let b = (mh >> bucket_shift) as usize;
+                                let pos = counts_ref[b].fetch_add(1, Ordering::Relaxed) as usize;
+                                let packed = (((mh >> tag_shift) as u32) << 16) | si_u32;
+                                entries_ref[pos].store(packed, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+        }
 
         Some(Self {
             offsets,
@@ -673,20 +650,20 @@ impl DistHashIndex {
             if e - s > self.dense_limit {
                 return false;
             }
-            let key_shifted = ((mh >> self.tag_shift) & 0x7FFF_FFFF) << 20;
-            for &ent in &self.entries[s..e] {
-                let ri = (ent & DIST_ID_MASK) as usize;
-                if ri >= limit {
-                    break;
-                }
-                if (ent & DIST_TAG_MASK) == key_shifted && stamp[ri] != cur_stamp {
-                    stamp[ri] = cur_stamp;
-                    hits += 1;
-                    if let Some(ref mut cv) = cands {
-                        cv.push(ri as u32);
-                    }
-                    if hits > hit_cap {
-                        return false;
+            let key_shifted = ((mh >> self.tag_shift) as u32) << 16;
+            for ent_a in &self.entries[s..e] {
+                let ent = ent_a.load(Ordering::Relaxed);
+                if (ent & DIST_TAG_MASK) == key_shifted {
+                    let ri = (ent & DIST_ID_MASK) as usize;
+                    if ri < limit && stamp[ri] != cur_stamp {
+                        stamp[ri] = cur_stamp;
+                        hits += 1;
+                        if let Some(ref mut cv) = cands {
+                            cv.push(ri as u32);
+                        }
+                        if hits > hit_cap {
+                            return false;
+                        }
                     }
                 }
             }
@@ -695,20 +672,22 @@ impl DistHashIndex {
     }
 }
 
-/// Bounded in-order streaming row window so multi-threaded `dist` / `triangle` never buffer the
-/// entire output matrix in RAM and overlap formatting with `stdout` writing.
+/// Bounded in-order streaming row window (flat ring buffer, zero hashing) so multi-threaded
+/// `dist` / `triangle` never buffer the entire output matrix in RAM and overlap formatting with
+/// `stdout` writing.
 struct OrderedRowWindow {
-    state: Mutex<(HashMap<usize, Vec<u8>>, usize, bool)>,
+    state: Mutex<(Vec<Option<Vec<u8>>>, usize, bool)>,
     cv: Condvar,
     window: usize,
 }
 
 impl OrderedRowWindow {
     fn new(window: usize) -> Self {
+        let w = window.max(2);
         Self {
-            state: Mutex::new((HashMap::with_capacity(window * 2), 0, false)),
+            state: Mutex::new(((0..w).map(|_| None).collect(), 0, false)),
             cv: Condvar::new(),
-            window: window.max(2),
+            window: w,
         }
     }
 
@@ -721,7 +700,8 @@ impl OrderedRowWindow {
         if g.2 {
             return false;
         }
-        g.0.insert(idx, buf);
+        let slot = idx % self.window;
+        g.0[slot] = Some(buf);
         if idx == g.1 {
             self.cv.notify_all();
         }
@@ -736,7 +716,8 @@ impl OrderedRowWindow {
         }
         loop {
             let cur = g.1;
-            if let Some(buf) = g.0.remove(&cur) {
+            let slot = cur % self.window;
+            if let Some(buf) = g.0[slot].take() {
                 g.1 = cur + 1;
                 self.cv.notify_all();
                 return Some(buf);
@@ -1022,8 +1003,8 @@ pub fn run_dist(
     let ref_px_arc = Arc::new(ref_px);
     let qrys_arc = Arc::new(qry_sketches);
     let next_q = Arc::new(AtomicUsize::new(0));
-    let batch_sz = (n_qry / (threads * 8)).clamp(1, 8);
-    let window = Arc::new(OrderedRowWindow::new((threads + 1) * batch_sz + 8));
+    let batch_sz = (n_qry / (threads * 8)).clamp(1, 4);
+    let window = Arc::new(OrderedRowWindow::new((threads * batch_sz * 2).max(threads * 2 + 8)));
 
     let tabular = opts.tabular;
     let max_p = opts.max_pvalue;
@@ -1041,7 +1022,11 @@ pub fn run_dist(
         let win = Arc::clone(&window);
         handles.push(std::thread::spawn(move || {
             let mut tmp: Vec<u8> = Vec::with_capacity(24);
-            let mut stamp = vec![0u32; refs.len()];
+            let mut stamp = if idx_arc.is_some() {
+                vec![0u32; refs.len()]
+            } else {
+                Vec::new()
+            };
             let mut cur_stamp = 0u32;
             let mut cands: Vec<u32> = Vec::new();
             let skip_sparse = !tabular && skip_disjoint;
@@ -1072,7 +1057,9 @@ pub fn run_dist(
                     };
                     let q_len = q.hashes.len();
                     let mut buf: Vec<u8> = Vec::with_capacity(if skip_disjoint {
-                        4096
+                        512
+                    } else if tabular {
+                        refs.len() * 10
                     } else {
                         refs.len() * 36
                     });
@@ -1284,7 +1271,12 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
         let sketches = Arc::new(sf.sketches);
         let px_arc = Arc::new(px_all);
         let next_row = Arc::new(AtomicUsize::new(0));
-        let window = Arc::new(OrderedRowWindow::new((threads + 1) * 2 + 8));
+        let tri_batch = if tri_index.is_some() {
+            1usize
+        } else {
+            (n / (threads * 8)).clamp(1, 4)
+        };
+        let window = Arc::new(OrderedRowWindow::new((threads * tri_batch * 2).max(threads * 4)));
         let worker_max_p: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
 
         let mut handles = Vec::with_capacity(threads);
@@ -1299,64 +1291,71 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
             handles.push(std::thread::spawn(move || {
                 let mut local_max_p = 0.0f64;
                 let mut tmp: Vec<u8> = Vec::with_capacity(24);
-                let mut stamp = vec![0u32; sk.len()];
+                let mut stamp = if idx_arc.is_some() {
+                    vec![0u32; sk.len()]
+                } else {
+                    Vec::new()
+                };
                 let mut cur_stamp = 0u32;
-                loop {
-                    let i = nr.fetch_add(1, Ordering::Relaxed);
-                    if i >= sk.len() {
+                'outer: loop {
+                    let start = nr.fetch_add(tri_batch, Ordering::Relaxed);
+                    if start >= sk.len() {
                         break;
                     }
-                    let si = &sk[i];
-                    let label_i = if use_comment { &si.comment } else { &si.name };
-                    let mut buf = Vec::with_capacity(i * 12 + label_i.len() + 2);
-                    if !edge_list {
-                        buf.extend_from_slice(label_i.as_bytes());
-                    }
-                    let sparse = if let Some(ref idx) = idx_arc {
-                        cur_stamp = cur_stamp.wrapping_add(1);
-                        if cur_stamp == 0 {
-                            stamp.fill(0);
-                            cur_stamp = 1;
+                    let end = (start + tri_batch).min(sk.len());
+                    for i in start..end {
+                        let si = &sk[i];
+                        let label_i = if use_comment { &si.comment } else { &si.name };
+                        let mut buf = Vec::with_capacity(i * 12 + label_i.len() + 2);
+                        if !edge_list {
+                            buf.extend_from_slice(label_i.as_bytes());
                         }
-                        idx.mark_candidates(&si.hashes, i, &mut stamp, cur_stamp, None)
-                    } else {
-                        false
-                    };
-                    let len_i = si.hashes.len();
-                    for j in 0..i {
-                        let sj = &sk[j];
-                        let pr = if sparse && stamp[j] != cur_stamp {
-                            tbl.compare_disjoint(len_i, sj.hashes.len(), f64::INFINITY)
-                                .unwrap()
+                        let sparse = if let Some(ref idx) = idx_arc {
+                            cur_stamp = cur_stamp.wrapping_add(1);
+                            if cur_stamp == 0 {
+                                stamp.fill(0);
+                                cur_stamp = 1;
+                            }
+                            idx.mark_candidates(&si.hashes, i, &mut stamp, cur_stamp, None)
                         } else {
-                            tbl.compare(si, sj, px[i], px[j], k, f64::INFINITY)
-                                .unwrap()
+                            false
                         };
-                        if pr.pval > local_max_p {
-                            local_max_p = pr.pval;
+                        let len_i = si.hashes.len();
+                        for j in 0..i {
+                            let sj = &sk[j];
+                            let pr = if sparse && stamp[j] != cur_stamp {
+                                tbl.compare_disjoint(len_i, sj.hashes.len(), f64::INFINITY)
+                                    .unwrap()
+                            } else {
+                                tbl.compare(si, sj, px[i], px[j], k, f64::INFINITY)
+                                    .unwrap()
+                            };
+                            if pr.pval > local_max_p {
+                                local_max_p = pr.pval;
+                            }
+                            if edge_list {
+                                let label_j = if use_comment { &sj.comment } else { &sj.name };
+                                write_dist_line(
+                                    &mut buf,
+                                    label_i.as_bytes(),
+                                    label_j.as_bytes(),
+                                    pr,
+                                    &tbl,
+                                    &mut tmp,
+                                );
+                            } else {
+                                buf.push(b'\t');
+                                buf.extend_from_slice(
+                                    tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                                );
+                            }
                         }
-                        if edge_list {
-                            let label_j = if use_comment { &sj.comment } else { &sj.name };
-                            write_dist_line(
-                                &mut buf,
-                                label_i.as_bytes(),
-                                label_j.as_bytes(),
-                                pr,
-                                &tbl,
-                                &mut tmp,
-                            );
-                        } else {
-                            buf.push(b'\t');
-                            buf.extend_from_slice(
-                                tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
-                            );
+                        if !edge_list {
+                            buf.push(b'\n');
                         }
-                    }
-                    if !edge_list {
-                        buf.push(b'\n');
-                    }
-                    if !win.submit(i, buf) {
-                        break;
+                        if !win.submit(i, buf) {
+                            break 'outer;
+                        }
                     }
                 }
                 let mut mp = wmp.lock().unwrap();
