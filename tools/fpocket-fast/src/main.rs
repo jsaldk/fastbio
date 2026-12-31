@@ -99,6 +99,41 @@ fn main() {
             }
             run::process(f, &p, inner, mc_ref);
         });
+    } else if batch && files.len() > 1 && p.db_run && threads > 1 {
+        // Bounded-memory parallel batch execution in -d mode with largest-first chunk
+        // scheduling and exact deterministic input-order stdout.
+        let mc_ref: &dyn McBackend = mc.as_ref();
+        let chunk_size = (threads * 8).max(128);
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        let mut start = 0usize;
+        while start < files.len() {
+            let end = (start + chunk_size).min(files.len());
+            let slice = &files[start..end];
+            let clen = slice.len();
+            let mut order: Vec<usize> = (0..clen).collect();
+            let sizes: Vec<u64> = slice
+                .iter()
+                .map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+                .collect();
+            order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then(a.cmp(&b)));
+            let outer = threads.min(clen);
+            let inner = (threads / outer).max(1);
+            let computed = run::par_map(outer, &order, |_, &local_i| {
+                (local_i, run::process_db_to_vec(&slice[local_i], &p, inner, mc_ref))
+            });
+            let mut ordered: Vec<Vec<u8>> = vec![Vec::new(); clen];
+            for (local_i, buf) in computed {
+                ordered[local_i] = buf;
+            }
+            for b in ordered {
+                if !b.is_empty() {
+                    let _ = out.write_all(&b);
+                }
+            }
+            start = end;
+        }
+        let _ = out.flush();
     } else {
         for f in &files {
             run::process(f, &p, threads, mc.as_ref());

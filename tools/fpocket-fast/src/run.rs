@@ -115,19 +115,21 @@ pub fn detect(
         on: std::env::var_os("FPOCKET_FAST_PROFILE").is_some(),
         t: std::time::Instant::now(),
     };
-    let (pdb, wlig) = if threads > 1 {
-        std::thread::scope(|sc| {
+    let (mut pdb, wlig) = if !crate::params::is_cif(path) {
+        crate::pdb::read_pdb_pair(data, p)?
+    } else if threads > 1 {
+        let (a, b) = std::thread::scope(|sc| {
             let h = sc.spawn(|| read_structure(path, data, true, p));
             let a = read_structure(path, data, false, p);
             (a, h.join().expect("reader thread panicked"))
-        })
+        });
+        (a?, b?)
     } else {
         (
-            read_structure(path, data, false, p),
-            read_structure(path, data, true, p),
+            read_structure(path, data, false, p)?,
+            read_structure(path, data, true, p)?,
         )
     };
-    let (mut pdb, wlig) = (pdb?, wlig?);
     prof.lap("read");
     let mut verts = alpha_spheres(&pdb, p, threads);
     prof.lap("alpha_spheres");
@@ -246,6 +248,34 @@ pub fn detect(
     })
 }
 
+/// fpocket `process_pdb` for `-d` (database stdout) mode, returning formatted bytes
+/// so batch `-F list -d` runs can parallelize across files while preserving exact input order.
+pub fn process_db_to_vec(path: &str, p: &Params, threads: usize, mc: &dyn McBackend) -> Vec<u8> {
+    if path.is_empty() || path.len() >= 300 {
+        eprintln!("! Invalid length for the pdb file name. (Max: 300, Min 1)");
+        return Vec::new();
+    }
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => {
+            eprintln!("! File {} does not exist", path);
+            eprintln!("! PDB reading failed!");
+            return Vec::new();
+        }
+    };
+    let det = match detect(path, &data, p, threads, mc) {
+        Some(d) => d,
+        None => {
+            eprintln!("! PDB reading failed!");
+            return Vec::new();
+        }
+    };
+    let env: Vec<Vec<u32>> = surrounding_atoms_batch(&det.pdb, &det.pockets, &det.verts);
+    let mut buf = Vec::with_capacity(det.pockets.len() * 256 + 128);
+    crate::output::write_db_mt(path, &det.pdb, &det.pockets, &det.verts, &env, &mut buf, threads);
+    buf
+}
+
 /// fpocket `process_pdb`.
 pub fn process(path: &str, p: &Params, threads: usize, mc: &dyn McBackend) {
     if path.is_empty() || path.len() >= 300 {
@@ -268,17 +298,10 @@ pub fn process(path: &str, p: &Params, threads: usize, mc: &dyn McBackend) {
         }
     };
     if p.db_run {
-        let env: Vec<Vec<u32>> = det
-            .pockets
-            .iter()
-            .map(|pk| {
-                let tv: Vec<&Vert> = pk.verts.iter().map(|&i| &det.verts[i as usize]).collect();
-                surrounding_atoms(&det.pdb, &tv)
-            })
-            .collect();
+        let env: Vec<Vec<u32>> = surrounding_atoms_batch(&det.pdb, &det.pockets, &det.verts);
         let stdout = std::io::stdout();
         let mut lock = stdout.lock();
-        crate::output::write_db(path, &det.pdb, &det.pockets, &det.verts, &env, &mut lock);
+        crate::output::write_db_mt(path, &det.pdb, &det.pockets, &det.verts, &env, &mut lock, threads);
     } else {
         let t = std::time::Instant::now();
         crate::output::write_outputs(

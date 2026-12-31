@@ -189,3 +189,105 @@ fn single_core_oversubscription_completes() {
     assert!(st.success());
     assert!(t0.elapsed().as_secs() < 60);
 }
+
+#[test]
+fn db_batch_parallel_matches_single_thread_and_preserves_order() {
+    let d = workdir("db_batch");
+    let mut list_a = String::new();
+    let mut list_b = String::new();
+    for (idx, id) in ["1UBQ", "1ROB"].iter().enumerate() {
+        for sub in ["a", "b"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            std::fs::copy(
+                data(&format!("{}.pdb", id)),
+                d.join(sub).join(format!("{}.pdb", id)),
+            )
+            .unwrap();
+        }
+        list_a.push_str(&format!("{}\n", d.join("a").join(format!("{}.pdb", id)).display()));
+        list_b.push_str(&format!("{}\n", d.join("b").join(format!("{}.pdb", id)).display()));
+        if idx == 0 {
+            // Interleave a missing entry to verify non-fatal error resilience + ordering.
+            list_a.push_str(&format!("{}\n", d.join("a/missing.pdb").display()));
+            list_b.push_str(&format!("{}\n", d.join("b/missing.pdb").display()));
+        }
+    }
+    std::fs::write(d.join("list_a.txt"), list_a).unwrap();
+    std::fs::write(d.join("list_b.txt"), list_b).unwrap();
+
+    let out_mt = Command::new(bin())
+        .current_dir(&d)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args(["-F", "list_a.txt", "-d", "--device", "cpu", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(out_mt.status.success());
+
+    let out_1t = Command::new(bin())
+        .current_dir(&d)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args(["-F", "list_b.txt", "-d", "--device", "cpu", "--threads", "1"])
+        .output()
+        .unwrap();
+    assert!(out_1t.status.success());
+
+    assert_eq!(out_mt.stdout, out_1t.stdout, "-d batch stdout must be byte-exact and input-ordered");
+    assert!(!out_mt.stdout.is_empty());
+    for id in ["1UBQ", "1ROB"] {
+        for f in ["pocket1_atm.pdb", "pocket1_env_atm.pdb", "pocket1_vert.pqr"] {
+            let a = std::fs::read(d.join(format!("a/{}_out/{}", id, f))).unwrap();
+            let b = std::fs::read(d.join(format!("b/{}_out/{}", id, f))).unwrap();
+            assert_eq!(a, b, "-d {} differs for {}", f, id);
+        }
+    }
+}
+
+#[test]
+fn simd_scalar_matches_default_on_pdb_and_db_modes() {
+    let d = workdir("simd_parity");
+    for sub in ["def", "sca"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+        std::fs::copy(data("1ROB.pdb"), d.join(sub).join("1ROB.pdb")).unwrap();
+    }
+    let out_def = Command::new(bin())
+        .current_dir(d.join("def"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args(["-f", "1ROB.pdb", "-d", "--device", "cpu", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(out_def.status.success());
+    let out_sca = Command::new(bin())
+        .current_dir(d.join("sca"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("FPOCKET_FAST_SIMD", "scalar")
+        .args(["-f", "1ROB.pdb", "-d", "--device", "cpu", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(out_sca.status.success());
+    assert_eq!(out_def.stdout, out_sca.stdout, "scalar vs SIMD -d stdout mismatch");
+
+    for sub in ["def_n", "sca_n"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+        std::fs::copy(data("1ROB.pdb"), d.join(sub).join("1ROB.pdb")).unwrap();
+    }
+    let st_d = Command::new(bin())
+        .current_dir(d.join("def_n"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args(["-f", "1ROB.pdb", "--device", "cpu", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(st_d.status.success());
+    let st_s = Command::new(bin())
+        .current_dir(d.join("sca_n"))
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("FPOCKET_FAST_SIMD", "scalar")
+        .args(["-f", "1ROB.pdb", "--device", "cpu", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(st_s.status.success());
+    for f in ["_info.txt", "_out.pdb", "_pockets.pqr"] {
+        let a = std::fs::read(d.join(format!("def_n/1ROB_out/1ROB{}", f))).unwrap();
+        let b = std::fs::read(d.join(format!("sca_n/1ROB_out/1ROB{}", f))).unwrap();
+        assert_eq!(a, b, "scalar vs SIMD normal output mismatch for 1ROB{}", f);
+    }
+}

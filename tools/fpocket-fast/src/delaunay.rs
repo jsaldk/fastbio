@@ -6,7 +6,7 @@
 //! circumsphere reaches the bounding vertices (radius of millions of Angstrom)
 //! can be lost, which is irrelevant for alpha spheres and convex hull volumes.
 
-use crate::predicates::{insphere, orient3d};
+use crate::predicates::{insphere_f64, orient3d, orient3d_f64};
 
 const NONE: u32 = u32::MAX;
 /// Bounding tetrahedron half-size in grid units (2^42 micro-Angstrom ~ 4.4e6 A).
@@ -18,10 +18,9 @@ pub struct Tetrahedralization {
     pub tets: Vec<[u32; 4]>,
 }
 
-struct Mesh<'a> {
-    pts: &'a [[i64; 3]],
-    bound: [[i64; 3]; 4],
-    n: u32,
+struct Mesh {
+    pts: Vec<[i64; 3]>,
+    pts_f: Vec<[f64; 3]>,
     v: Vec<[u32; 4]>,
     nb: Vec<[u32; 4]>,
     alive: Vec<bool>,
@@ -31,14 +30,14 @@ struct Mesh<'a> {
     rng: u32,
 }
 
-impl<'a> Mesh<'a> {
+impl Mesh {
     #[inline(always)]
     fn p(&self, i: u32) -> &[i64; 3] {
-        if i < self.n {
-            &self.pts[i as usize]
-        } else {
-            &self.bound[(i - self.n) as usize]
-        }
+        &self.pts[i as usize]
+    }
+    #[inline(always)]
+    fn pf(&self, i: u32) -> &[f64; 3] {
+        &self.pts_f[i as usize]
     }
 
     fn alloc(&mut self, v: [u32; 4], nb: [u32; 4]) -> u32 {
@@ -66,8 +65,9 @@ impl<'a> Mesh<'a> {
         x
     }
 
-    fn locate(&mut self, q: &[i64; 3], start: u32) -> u32 {
+    fn locate(&mut self, qi: &[i64; 3], qf: &[f64; 3], start: u32) -> u32 {
         let mut t = start;
+        let mut prev = NONE;
         let mut guard = 0usize;
         'walk: loop {
             guard += 1;
@@ -75,15 +75,28 @@ impl<'a> Mesh<'a> {
                 panic!("delaunay: point location did not terminate");
             }
             let tv = self.v[t as usize];
+            let tnb = self.nb[t as usize];
             let r = (self.next_rand() & 3) as usize;
-            let ps = [self.p(tv[0]), self.p(tv[1]), self.p(tv[2]), self.p(tv[3])];
+            let pf = [
+                self.pf(tv[0]),
+                self.pf(tv[1]),
+                self.pf(tv[2]),
+                self.pf(tv[3]),
+            ];
+            let pi = [self.p(tv[0]), self.p(tv[1]), self.p(tv[2]), self.p(tv[3])];
             for k in 0..4 {
                 let i = (r + k) & 3;
-                let mut c = ps;
-                c[i] = q;
-                if orient3d(c[0], c[1], c[2], c[3]) < 0 {
-                    let nt = self.nb[t as usize][i];
+                let nt = tnb[i];
+                if nt == prev {
+                    continue;
+                }
+                let mut cf = pf;
+                let mut ci = pi;
+                cf[i] = qf;
+                ci[i] = qi;
+                if orient3d_f64(cf[0], cf[1], cf[2], cf[3], ci[0], ci[1], ci[2], ci[3]) < 0 {
                     debug_assert!(nt != NONE);
+                    prev = t;
                     t = nt;
                     continue 'walk;
                 }
@@ -104,7 +117,8 @@ impl<'a> Mesh<'a> {
         link_used: &mut Vec<usize>,
     ) -> Option<u32> {
         let q = *self.p(pi);
-        let t0 = self.locate(&q, start);
+        let qf = *self.pf(pi);
+        let t0 = self.locate(&q, &qf, start);
         for &w in self.v[t0 as usize].iter() {
             if *self.p(w) == q {
                 return None;
@@ -127,8 +141,9 @@ impl<'a> Mesh<'a> {
         while head < cavity.len() {
             let t = cavity[head];
             head += 1;
+            let nbs = self.nb[t as usize];
             for i in 0..4u8 {
-                let n = self.nb[t as usize][i as usize];
+                let n = nbs[i as usize];
                 if n == NONE {
                     boundary.push((t, i, NONE));
                     continue;
@@ -142,7 +157,12 @@ impl<'a> Mesh<'a> {
                     continue;
                 }
                 let nv = self.v[n as usize];
-                if insphere(
+                if insphere_f64(
+                    self.pf(nv[0]),
+                    self.pf(nv[1]),
+                    self.pf(nv[2]),
+                    self.pf(nv[3]),
+                    &qf,
                     self.p(nv[0]),
                     self.p(nv[1]),
                     self.p(nv[2]),
@@ -200,7 +220,7 @@ impl<'a> Mesh<'a> {
                     ((e[1] as u64) << 32) | e[0] as u64
                 };
                 let mut slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask;
-                let mut matched = false;
+                let mut first_tomb = usize::MAX;
                 loop {
                     let entry = link_tab[slot];
                     if entry.0 == key {
@@ -208,21 +228,22 @@ impl<'a> Mesh<'a> {
                         link_tab[slot].0 = u64::MAX - 1;
                         self.nb[nt as usize][j as usize] = ot;
                         self.nb[ot as usize][oj as usize] = nt;
-                        matched = true;
                         break;
                     }
                     if entry.0 == u64::MAX {
+                        let islot = if first_tomb != usize::MAX {
+                            first_tomb
+                        } else {
+                            link_used.push(slot);
+                            slot
+                        };
+                        link_tab[islot] = (key, nt, j);
                         break;
                     }
-                    slot = (slot + 1) & mask;
-                }
-                if !matched {
-                    let mut islot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask;
-                    while link_tab[islot].0 < u64::MAX - 1 {
-                        islot = (islot + 1) & mask;
+                    if entry.0 == u64::MAX - 1 && first_tomb == usize::MAX {
+                        first_tomb = slot;
                     }
-                    link_tab[islot] = (key, nt, j);
-                    link_used.push(islot);
+                    slot = (slot + 1) & mask;
                 }
             }
             last = nt;
@@ -238,19 +259,22 @@ impl<'a> Mesh<'a> {
     }
 }
 
+#[inline(always)]
+fn part1by2(mut x: u64) -> u64 {
+    x &= 0x1f_ffff;
+    x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+    x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+    x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+    x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+    (x | (x << 2)) & 0x1249_2492_4924_9249
+}
+
+#[inline(always)]
 fn morton_key(p: &[i64; 3], lo: &[i64; 3], shift: u32) -> u64 {
-    let mut key = 0u64;
-    let q = [
-        ((p[0] - lo[0]) >> shift) as u64,
-        ((p[1] - lo[1]) >> shift) as u64,
-        ((p[2] - lo[2]) >> shift) as u64,
-    ];
-    for b in (0..21).rev() {
-        for d in 0..3 {
-            key = (key << 1) | ((q[d] >> b) & 1);
-        }
-    }
-    key
+    let x = ((p[0] - lo[0]) >> shift) as u64;
+    let y = ((p[1] - lo[1]) >> shift) as u64;
+    let z = ((p[2] - lo[2]) >> shift) as u64;
+    (part1by2(x) << 2) | (part1by2(y) << 1) | part1by2(z)
 }
 
 /// Delaunay tetrahedralization of integer points. Duplicated points are inserted
@@ -284,10 +308,16 @@ pub fn tetrahedralize(pts: &[[i64; 3]]) -> Tetrahedralization {
         [c[0] - BIG, c[1] + BIG, c[2] - BIG],
         [c[0] - BIG, c[1] - BIG, c[2] + BIG],
     ];
+    let mut pts_all = Vec::with_capacity(n + 4);
+    pts_all.extend_from_slice(pts);
+    pts_all.extend_from_slice(&bound);
+    let pts_f: Vec<[f64; 3]> = pts_all
+        .iter()
+        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+        .collect();
     let mut mesh = Mesh {
-        pts,
-        bound,
-        n: n as u32,
+        pts: pts_all,
+        pts_f,
         v: Vec::with_capacity(7 * n + 16),
         nb: Vec::with_capacity(7 * n + 16),
         alive: Vec::with_capacity(7 * n + 16),
