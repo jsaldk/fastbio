@@ -72,26 +72,32 @@ impl SeqReader {
     }
 
     #[inline]
-    fn parse_header(line: &[u8], id: &mut Vec<u8>, comment: &mut Vec<u8>) {
-        id.clear();
-        comment.clear();
+    fn parse_header_slices(line: &[u8]) -> (&[u8], &[u8]) {
         let body = if !line.is_empty() && (line[0] == b'>' || line[0] == b'@') {
             &line[1..]
         } else {
             line
         };
         if let Some(pos) = body.iter().position(|&b| b == b' ' || b == b'\t') {
-            id.extend_from_slice(&body[..pos]);
+            let id = &body[..pos];
             let rest = &body[pos + 1..];
-            // Trim leading spaces/tabs just like kseq
             let start = rest
                 .iter()
                 .position(|&b| b != b' ' && b != b'\t')
                 .unwrap_or(rest.len());
-            comment.extend_from_slice(&rest[start..]);
+            (id, &rest[start..])
         } else {
-            id.extend_from_slice(body);
+            (body, &[])
         }
+    }
+
+    #[inline]
+    fn parse_header(line: &[u8], id: &mut Vec<u8>, comment: &mut Vec<u8>) {
+        id.clear();
+        comment.clear();
+        let (id_s, cm_s) = Self::parse_header_slices(line);
+        id.extend_from_slice(id_s);
+        comment.extend_from_slice(cm_s);
     }
 
     /// Read the next FASTA or FASTQ record into `rec`. Returns `Ok(true)` if a record was read.
@@ -185,12 +191,148 @@ impl SeqReader {
     }
 }
 
+/// Streaming events emitted by [`SeqReader::stream_records`].
+pub enum SeqEvent<'a> {
+    Start { id: &'a [u8], comment: &'a [u8] },
+    Chunk(&'a [u8]),
+    End(u64),
+}
+
+impl SeqReader {
+    /// Stream every record in bounded overlapping sequence chunks (`chunk_cap` bytes, carrying the
+    /// trailing `overlap` = `k - 1` bytes across chunks of the same record) without ever
+    /// materializing multi-megabyte chromosomes in RAM.
+    pub fn stream_records<F>(
+        &mut self,
+        chunk_cap: usize,
+        overlap: usize,
+        mut on_event: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(SeqEvent<'_>),
+    {
+        let cap = chunk_cap.max(overlap + 1024);
+        let mut seq_buf: Vec<u8> = Vec::with_capacity(cap + 4096);
+        let mut line = std::mem::take(&mut self.scratch_line);
+
+        let flush_chunk = |buf: &mut Vec<u8>, on_event: &mut F, final_flush: bool| {
+            if buf.is_empty() {
+                return;
+            }
+            on_event(SeqEvent::Chunk(buf));
+            if final_flush || overlap == 0 {
+                buf.clear();
+            } else if buf.len() > overlap {
+                let len = buf.len();
+                buf.copy_within(len - overlap..len, 0);
+                buf.truncate(overlap);
+            }
+        };
+
+        while !self.eof {
+            // Obtain next header without per-record heap allocation (ping-pong self.line_buf)
+            let header = if let Some(h) = self.pending_header.take() {
+                h
+            } else {
+                loop {
+                    let mut tmp = std::mem::take(&mut self.line_buf);
+                    let n = self.read_line_raw(&mut tmp)?;
+                    if n == 0 {
+                        self.eof = true;
+                        self.line_buf = tmp;
+                        self.scratch_line = line;
+                        return Ok(());
+                    }
+                    if !tmp.is_empty() && (tmp[0] == b'>' || tmp[0] == b'@') {
+                        break tmp;
+                    }
+                    self.line_buf = tmp;
+                }
+            };
+
+            let is_fastq = header[0] == b'@';
+            {
+                let (id_s, cm_s) = Self::parse_header_slices(&header);
+                on_event(SeqEvent::Start {
+                    id: id_s,
+                    comment: cm_s,
+                });
+            }
+            self.line_buf = header;
+
+            seq_buf.clear();
+            let mut rec_len = 0u64;
+
+            if !is_fastq {
+                loop {
+                    let n = self.read_line_raw(&mut line)?;
+                    if n == 0 {
+                        self.eof = true;
+                        break;
+                    }
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line[0] == b'>' {
+                        let recycled = std::mem::take(&mut self.line_buf);
+                        self.pending_header = Some(line);
+                        line = recycled;
+                        break;
+                    }
+                    rec_len += line.len() as u64;
+                    seq_buf.extend_from_slice(&line);
+                    if seq_buf.len() >= cap {
+                        flush_chunk(&mut seq_buf, &mut on_event, false);
+                    }
+                }
+                flush_chunk(&mut seq_buf, &mut on_event, true);
+                on_event(SeqEvent::End(rec_len));
+            } else {
+                loop {
+                    let n = self.read_line_raw(&mut line)?;
+                    if n == 0 {
+                        self.eof = true;
+                        break;
+                    }
+                    if !line.is_empty() && line[0] == b'+' {
+                        break;
+                    }
+                    rec_len += line.len() as u64;
+                    seq_buf.extend_from_slice(&line);
+                    if seq_buf.len() >= cap {
+                        flush_chunk(&mut seq_buf, &mut on_event, false);
+                    }
+                }
+                flush_chunk(&mut seq_buf, &mut on_event, true);
+                if !self.eof {
+                    let mut qual_len = 0u64;
+                    while qual_len < rec_len {
+                        let n = self.read_line_raw(&mut line)?;
+                        if n == 0 {
+                            self.eof = true;
+                            break;
+                        }
+                        qual_len += line.len() as u64;
+                    }
+                }
+                on_event(SeqEvent::End(rec_len));
+            }
+        }
+        self.scratch_line = line;
+        Ok(())
+    }
+}
+
 /// Detect whether a file looks like a Mash `.msh` file (by extension or non-FASTA/FASTQ binary header).
 pub fn is_msh_path(path: &str) -> bool {
     if path.ends_with(".msh") {
         return true;
     }
     if path == "-" {
+        return false;
+    }
+    // Never open non-regular files (e.g. FIFOs/process substitution) just to probe magic bytes.
+    if !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
         return false;
     }
     if let Ok(mut f) = File::open(path) {

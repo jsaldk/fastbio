@@ -761,6 +761,75 @@ size_t mash_hash_noncanon_run_avx2(
         if (safe_n > n) safe_n = n;
 
         size_t i = 0;
+        for (; i + 12 <= safe_n; i += 12) {
+            /* 4 scalar ALU lanes execute concurrently with 8 AVX2 vpmuludq lanes! */
+            const uint64_t C1 = 0x87c37b91114253d5ULL;
+            const uint64_t C2 = 0x4cf5ad432745937fULL;
+            uint64_t hs[4];
+            for (int u = 0; u < 4; u++) {
+                uint64_t sw0 = load_u64_le(buf + i + 8 + u);
+                uint64_t sw1 = load_u64_le(buf + i + 16 + u) & tail_mask;
+                uint64_t sk2 = sw1 * C2;
+                sk2 = ((sk2 << 33) | (sk2 >> 31)) * C1;
+                uint64_t h2 = ((uint64_t)seed ^ sk2) ^ (uint64_t)k;
+                uint64_t sk1 = sw0 * C1;
+                sk1 = ((sk1 << 31) | (sk1 >> 33)) * C2;
+                uint64_t h1 = ((uint64_t)seed ^ sk1) ^ (uint64_t)k;
+                h1 += h2; h2 += h1;
+                h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL;
+                h1 ^= h1 >> 33; h1 *= 0xc4ceb9fe1a85ec53ULL;
+                h1 ^= h1 >> 33;
+                h2 ^= h2 >> 33; h2 *= 0xff51afd7ed558ccdULL;
+                h2 ^= h2 >> 33; h2 *= 0xc4ceb9fe1a85ec53ULL;
+                h2 ^= h2 >> 33;
+                hs[u] = h1 + h2;
+            }
+
+            __m256i w0a = _mm256_set_epi64x(
+                (long long)load_u64_le(buf + i + 3), (long long)load_u64_le(buf + i + 2),
+                (long long)load_u64_le(buf + i + 1), (long long)load_u64_le(buf + i));
+            __m256i w1a = _mm256_set_epi64x(
+                (long long)(load_u64_le(buf + i + 11) & tail_mask), (long long)(load_u64_le(buf + i + 10) & tail_mask),
+                (long long)(load_u64_le(buf + i + 9) & tail_mask),  (long long)(load_u64_le(buf + i + 8) & tail_mask));
+            __m256i w0b = _mm256_set_epi64x(
+                (long long)load_u64_le(buf + i + 7), (long long)load_u64_le(buf + i + 6),
+                (long long)load_u64_le(buf + i + 5), (long long)load_u64_le(buf + i + 4));
+            __m256i w1b = _mm256_set_epi64x(
+                (long long)(load_u64_le(buf + i + 15) & tail_mask), (long long)(load_u64_le(buf + i + 14) & tail_mask),
+                (long long)(load_u64_le(buf + i + 13) & tail_mask), (long long)(load_u64_le(buf + i + 12) & tail_mask));
+
+            __m256i ha = mm3_4way_9_15_avx2(w0a, w1a, k, seed);
+            __m256i hb = mm3_4way_9_15_avx2(w0b, w1b, k, seed);
+            if (!use64) {
+                ha = _mm256_and_si256(ha, mask32);
+                hb = _mm256_and_si256(hb, mask32);
+                hs[0] &= 0xFFFFFFFFULL; hs[1] &= 0xFFFFFFFFULL;
+                hs[2] &= 0xFFFFFFFFULL; hs[3] &= 0xFFFFFFFFULL;
+            }
+
+            uint32_t ma = cmp_ule_mask4_avx2(ha, thresh_biased, sign_bit);
+            uint32_t mb = cmp_ule_mask4_avx2(hb, thresh_biased, sign_bit);
+            uint32_t sc_hit = (hs[0] <= threshold) | (hs[1] <= threshold) |
+                              (hs[2] <= threshold) | (hs[3] <= threshold);
+            if (__builtin_expect((ma | mb | sc_hit) != 0, 0)) {
+                if (ma | mb) {
+                    uint64_t tmp[8];
+                    _mm256_storeu_si256((__m256i *)tmp, ha);
+                    _mm256_storeu_si256((__m256i *)(tmp + 4), hb);
+                    uint32_t m = ma | (mb << 4);
+                    while (m && out_n < out_cap) {
+                        int idx = __builtin_ctz(m);
+                        out_hashes[out_n++] = tmp[idx];
+                        m &= m - 1;
+                    }
+                }
+                for (int u = 0; u < 4; u++) {
+                    if (hs[u] <= threshold && out_n < out_cap) {
+                        out_hashes[out_n++] = hs[u];
+                    }
+                }
+            }
+        }
         for (; i + 8 <= safe_n; i += 8) {
             __m256i w0a = _mm256_set_epi64x(
                 (long long)load_u64_le(buf + i + 3), (long long)load_u64_le(buf + i + 2),
