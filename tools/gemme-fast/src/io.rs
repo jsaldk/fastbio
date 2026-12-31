@@ -529,6 +529,14 @@ pub fn open_fasta_query(path: &Path) -> Result<FastaStreamHandle, String> {
         }
     }
     if !has_more {
+        if is_regular && file_pos < file_len {
+            return Err(format!(
+                "unexpected EOF reading {} at offset {} (expected length {})",
+                path.display(),
+                file_pos,
+                file_len
+            ));
+        }
         rest_offset = file_pos;
     }
 
@@ -960,8 +968,10 @@ pub fn stream_fasta_column_stats_cpu(
         } else {
             // Single-thread or non-seekable (FIFO/pipe): stream directly from the already-opened handle.
             let mut parser = StreamingChunkParser::new(&handle.path, &handle.wt, t2, simd);
+            let mut cursor = handle.rest_offset;
             if !handle.leftover.is_empty() {
                 parser.feed(&handle.leftover)?;
+                cursor += handle.leftover.len() as u64;
                 handle.leftover.clear();
             }
             let mut buf = vec![0u8; 256 * 1024];
@@ -972,6 +982,15 @@ pub fn stream_fasta_column_stats_cpu(
                     break;
                 }
                 parser.feed(&buf[..n])?;
+                cursor += n as u64;
+            }
+            if handle.is_regular && cursor < handle.file_len {
+                return Err(format!(
+                    "unexpected EOF reading {} at offset {} (expected length {})",
+                    handle.path.display(),
+                    cursor,
+                    handle.file_len
+                ));
             }
             let mut local = parser.finish()?;
             total_seqs += local.n_seqs;

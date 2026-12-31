@@ -198,10 +198,17 @@ mod tests {
 
             for bad_byte in (0x00u8..=0x20u8).chain(0x80u8..=0xFFu8) {
                 let mut block = [b'A'; 128];
-                block[64 + (bad_byte as usize % 64)] = bad_byte;
+                let bad_pos = 64 + (bad_byte as usize % 64);
+                block[bad_pos] = bad_byte;
                 let mut dst = [0xEEu8; 128];
                 let decoded = unsafe { decode_ascii_run_avx512(block.as_ptr(), dst.as_mut_ptr(), 128) };
-                assert!(decoded <= 96, "byte 0x{bad_byte:02x} was not rejected by AVX-512 printable check");
+                let expected_decoded = bad_pos & !15;
+                assert_eq!(
+                    decoded, expected_decoded,
+                    "byte 0x{bad_byte:02x} at {bad_pos} expected decoded={expected_decoded}, got {decoded}"
+                );
+                assert!(decoded <= bad_pos);
+                assert!(dst[..decoded].iter().all(|&v| v == 0));
             }
         }
     }
@@ -350,6 +357,38 @@ mod tests {
         }
         let h_long = open_fasta_query(&p_long).unwrap();
         assert!(stream_fasta_column_stats_cpu(h_long, &t2_100, 4, CpuSimd::detect()).is_err());
+
+        // Premature EOF on a regular file truncated at a complete record boundary beyond 64 KiB
+        // must fail closed in single-thread streaming mode (not return partial counts).
+        let p_trunc = dir.join("trunc_after_open.fa");
+        let trunc_len: u64;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&p_trunc).unwrap();
+            let seq = "ACDEFGHIKLMNPQRSTVWY".repeat(5); // 100 aa
+            writeln!(f, ">Q\n{seq}").unwrap();
+            let mut cut_at = 0u64;
+            for k in 1..1500 {
+                writeln!(f, ">S{k}\n{seq}").unwrap();
+                if k == 800 {
+                    f.flush().unwrap();
+                    cut_at = f.metadata().unwrap().len();
+                }
+            }
+            assert!(cut_at > 64 * 1024);
+            trunc_len = cut_at;
+        }
+        let h_trunc = open_fasta_query(&p_trunc).unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&p_trunc).unwrap();
+            f.set_len(trunc_len).unwrap();
+        }
+        let trunc_err = stream_fasta_column_stats_cpu(h_trunc, &t2_100, 1, CpuSimd::detect())
+            .expect_err("truncated regular file must fail closed in single-thread mode");
+        assert!(
+            trunc_err.contains("unexpected EOF"),
+            "expected unexpected EOF error, got: {trunc_err}"
+        );
 
         // Non-seekable Unix FIFO (single-open, no reopen hang/data loss)
         #[cfg(unix)]
