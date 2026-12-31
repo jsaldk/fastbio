@@ -46,8 +46,6 @@ pub struct Parameters {
     pub backbone_nh_dense: Vec<Option<[f64; 3]>>,
     pub backbone_co_dense: Vec<Option<[f64; 3]>>,
     pub angular_dense: Vec<bool>,
-    pub ignore_res3_fast: Vec<[u8; 3]>,
-    pub ignore_has_non3: bool,
     pub bbn_type_id: u16,
     pub bbc_type_id: u16,
     pub bb_fast_setup: bool,
@@ -481,8 +479,6 @@ impl Parameters {
             backbone_nh_dense: Vec::new(),
             backbone_co_dense: Vec::new(),
             angular_dense: Vec::new(),
-            ignore_res3_fast: Vec::new(),
-            ignore_has_non3: false,
             bbn_type_id: u16::MAX,
             bbc_type_id: u16::MAX,
             bb_fast_setup: false,
@@ -741,16 +737,6 @@ impl Parameters {
                 self.angular_dense[id as usize] = true;
             }
         }
-        self.ignore_res3_fast.clear();
-        self.ignore_has_non3 = false;
-        for k in &self.ignore_residues {
-            let b = k.as_bytes();
-            if b.len() == 3 {
-                self.ignore_res3_fast.push([b[0], b[1], b[2]]);
-            } else {
-                self.ignore_has_non3 = true;
-            }
-        }
         self.bbn_type_id = self.type_ids.get("BBN").copied().unwrap_or(u16::MAX);
         self.bbc_type_id = self.type_ids.get("BBC").copied().unwrap_or(u16::MAX);
         self.bb_fast_setup = !self.charge.contains_key("BBN")
@@ -763,17 +749,6 @@ impl Parameters {
 
     #[inline(always)]
     pub fn is_ignored_res3(&self, raw3: &[u8]) -> bool {
-        if raw3.len() == 3 {
-            let key = [raw3[0], raw3[1], raw3[2]];
-            for &ig in &self.ignore_res3_fast {
-                if ig == key {
-                    return true;
-                }
-            }
-            if !self.ignore_has_non3 {
-                return false;
-            }
-        }
         let s = std::str::from_utf8(raw3).unwrap_or("");
         self.ignore_residues.contains(s)
     }

@@ -385,3 +385,40 @@ fn folding_and_charge_profiles_match_naive_group_sums() {
         assert!((q_f - nf).abs() < 1e-12);
     }
 }
+
+#[test]
+fn live_ignore_residues_mutation_honored_by_parse_pdb() {
+    let pdb_with_water = "\
+ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 10.00           C
+HETATM    3  O   HOH A 101       5.000   0.000   0.000  1.00 10.00           O
+END
+";
+    let mut params = Parameters::default_propka35();
+    let parsed_default =
+        propka_fast::pdb::parse_pdb(pdb_with_water, "w", &params, false, None).unwrap();
+    assert!(
+        !parsed_default.conformations[0]
+            .atoms
+            .iter()
+            .any(|a| a.res_name.as_str() == "HOH"),
+        "default parameters should ignore HOH"
+    );
+
+    assert!(params.ignore_residues.remove("HOH"));
+    let parsed_keep_hoh =
+        propka_fast::pdb::parse_pdb(pdb_with_water, "w", &params, false, None).unwrap();
+    assert!(
+        parsed_keep_hoh.conformations[0]
+            .atoms
+            .iter()
+            .any(|a| a.res_name.as_str() == "HOH"),
+        "parse_pdb must honor live removal of HOH from Parameters::ignore_residues"
+    );
+
+    params.ignore_residues.insert("ALA".to_string());
+    let parsed_skip_ala =
+        propka_fast::pdb::parse_pdb(pdb_with_water, "w", &params, false, None).unwrap();
+    assert_eq!(parsed_skip_ala.conformations[0].atoms.len(), 1);
+    assert_eq!(parsed_skip_ala.conformations[0].atoms[0].res_name.as_str(), "HOH");
+}

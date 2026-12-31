@@ -297,6 +297,19 @@ pub fn parse_pdb(
     let mut old_residue: Option<[u8; 4]> = None;
     let mut model: i32 = 1;
 
+    // Build a per-call snapshot from the live `params.ignore_residues` set so library
+    // mutations after `Parameters::default_propka35()` are always honored without hashing per line.
+    let mut ignore_res3: Vec<[u8; 3]> = Vec::with_capacity(params.ignore_residues.len());
+    let mut ignore_has_non3 = false;
+    for k in &params.ignore_residues {
+        let b = k.as_bytes();
+        if b.len() == 3 {
+            ignore_res3.push([b[0], b[1], b[2]]);
+        } else {
+            ignore_has_non3 = true;
+        }
+    }
+
     for raw_line in (FastLines { d: content.as_bytes(), pos: 0, done: false }) {
         let line = match raw_line.last() {
             Some(&b'\r') => &raw_line[..raw_line.len() - 1],
@@ -326,7 +339,11 @@ pub fn parse_pdb(
             continue;
         }
 
-        if params.is_ignored_res3(&line[17..20]) {
+        let raw3 = &line[17..20];
+        let key = [raw3[0], raw3[1], raw3[2]];
+        if ignore_res3.contains(&key)
+            || (ignore_has_non3 && params.ignore_residues.contains(std::str::from_utf8(raw3).unwrap_or("")))
+        {
             continue;
         }
         if let Some(cf) = chains_filter {

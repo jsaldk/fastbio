@@ -381,8 +381,8 @@ impl HeavyAtomSoA {
         let v_buried = _mm256_set1_pd(q.buried_sq);
         let v_min4 = _mm256_set1_pd(MIN_DISTANCE_4TH);
         let v_rkey = _mm256_set1_epi64x(q.group_rkey as i64);
-        let mut v_vol = _mm256_setzero_pd();
 
+        let mut vol = *volume;
         let mut cnt = *num_buried;
         let mut i = 0usize;
 
@@ -402,19 +402,24 @@ impl HeavyAtomSoA {
                 let same = _mm256_castsi256_pd(_mm256_cmpeq_epi64(rk, v_rkey));
                 let m_desolv = _mm256_andnot_pd(same, lt_desolv);
                 let m_buried = _mm256_andnot_pd(same, lt_buried);
-                if _mm256_movemask_pd(m_desolv) != 0 {
+                let dm = _mm256_movemask_pd(m_desolv);
+                if dm != 0 {
                     let sq2 = _mm256_mul_pd(sq, sq);
                     let denom = _mm256_max_pd(sq2, v_min4);
-                    let contrib = _mm256_and_pd(m_desolv, _mm256_div_pd(_mm256_loadu_pd(vdw.add(i)), denom));
-                    v_vol = _mm256_add_pd(v_vol, contrib);
+                    let contrib = _mm256_div_pd(_mm256_loadu_pd(vdw.add(i)), denom);
+                    let mut c = [0.0f64; 4];
+                    _mm256_storeu_pd(c.as_mut_ptr(), contrib);
+                    // Accumulate in exact sequential atom order to match scalar rounding.
+                    if dm & 1 != 0 { vol += c[0]; }
+                    if dm & 2 != 0 { vol += c[1]; }
+                    if dm & 4 != 0 { vol += c[2]; }
+                    if dm & 8 != 0 { vol += c[3]; }
                 }
                 cnt += (_mm256_movemask_pd(m_buried) as u32).count_ones();
             }
             i += 4;
         }
-        let mut va = [0.0f64; 4];
-        _mm256_storeu_pd(va.as_mut_ptr(), v_vol);
-        *volume += (va[0] + va[1]) + (va[2] + va[3]);
+        *volume = vol;
         *num_buried = cnt;
         if i < len {
             self.scan_range_scalar(start + i, end, q, volume, num_buried);
@@ -447,8 +452,8 @@ impl HeavyAtomSoA {
         let v_buried = _mm512_set1_pd(q.buried_sq);
         let v_min4 = _mm512_set1_pd(MIN_DISTANCE_4TH);
         let v_rkey = _mm512_set1_epi64(q.group_rkey as i64);
-        let mut v_vol = _mm512_setzero_pd();
 
+        let mut vol = *volume;
         let mut cnt = *num_buried;
         let mut i = 0usize;
 
@@ -471,15 +476,21 @@ impl HeavyAtomSoA {
                     let sq2 = _mm512_mul_pd(sq, sq);
                     let denom = _mm512_max_pd(sq2, v_min4);
                     let contrib = _mm512_maskz_div_pd(m_desolv, _mm512_loadu_pd(vdw.add(i)), denom);
-                    v_vol = _mm512_add_pd(v_vol, contrib);
+                    let mut c = [0.0f64; 8];
+                    _mm512_storeu_pd(c.as_mut_ptr(), contrib);
+                    // Accumulate in exact sequential atom order to match scalar rounding.
+                    let mut m = m_desolv;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        vol += c[lane];
+                        m &= m - 1;
+                    }
                 }
                 cnt += (m_buried as u32).count_ones();
             }
             i += 8;
         }
-        let mut va = [0.0f64; 8];
-        _mm512_storeu_pd(va.as_mut_ptr(), v_vol);
-        *volume += ((va[0] + va[1]) + (va[2] + va[3])) + ((va[4] + va[5]) + (va[6] + va[7]));
+        *volume = vol;
         *num_buried = cnt;
         if i < len {
             self.scan_range_scalar(start + i, end, q, volume, num_buried);
@@ -858,5 +869,113 @@ pub fn backbone_reorganization(conf: &mut Conformation, params: &Parameters) {
             }
         }
         g.energy_local = dpka * weight;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::group::{Atom, Group, SmallBonds, TinyStr};
+    use crate::params::Parameters;
+
+    fn make_atom(res_num: i32, elem: &str, name: &str, pos: Vec3) -> Atom {
+        Atom {
+            name: TinyStr::from_str_trunc(name),
+            numb: res_num,
+            pos,
+            res_num,
+            res_name: TinyStr::from_str_trunc("ALA"),
+            chain_id: b'A',
+            is_hetatm: false,
+            element: TinyStr::from_str_trunc(elem),
+            icode: ' ',
+            terminal: None,
+            bonded: SmallBonds::new(),
+            group_id: None,
+            group_type_id: u16::MAX,
+            cysteine_bridge: false,
+            is_protonated: false,
+            steric_num_lone_pairs_set: false,
+            charge: 0.0,
+            charge_set: false,
+            steric_number: 0,
+            number_of_lone_pairs: 0,
+            number_of_protons_to_add: 0,
+            num_pi_elec_2_3_bonds: 0,
+            num_pi_elec_conj_2_3_bonds: 0,
+            sybyl_type: TinyStr::from_str_trunc(""),
+            sybyl_assigned: false,
+        }
+    }
+
+    #[test]
+    fn desolvation_simd_matches_scalar_exact_at_half_ulp_rounding_boundary() {
+        // Exact 8-atom sequence O,O,O,O,O,N,C4,C4 at 3.0 A from a charge -1 group under
+        // default PROPKA 3.5 parameters. Lane-wise vector reduction changes 0.45499999999999996
+        // into 0.45500000000000007 (formatting 0.45 vs 0.46); sequential accumulation preserves
+        // exact scalar bit-identity and formatted determinant output across all SIMD widths.
+        let params = Parameters::default_propka35();
+        let specs: [(&str, &str); 8] = [
+            ("O", "O"),
+            ("O", "O"),
+            ("O", "O"),
+            ("O", "O"),
+            ("O", "O"),
+            ("N", "N"),
+            ("C", "CB"),
+            ("C", "CB"),
+        ];
+        let atoms: Vec<Atom> = specs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(elem, name))| {
+                make_atom((idx + 2) as i32, elem, name, Vec3::new(3.0, 0.0, 0.0))
+            })
+            .collect();
+        let grp_atom = make_atom(1, "C", "CG", Vec3::new(0.0, 0.0, 0.0));
+        let soa = HeavyAtomSoA::build(&atoms, &params);
+        let q = DesolvQuery {
+            gx: 0.0,
+            gy: 0.0,
+            gz: 0.0,
+            group_rkey: make_res_key(b'A', 1),
+            desolv_sq: params.desolv_cutoff * params.desolv_cutoff,
+            buried_sq: params.buried_cutoff * params.buried_cutoff,
+        };
+
+        let eval_energy = |simd: CpuSimd| -> (f64, String, u32) {
+            let mut vol = 0.0;
+            let mut nb = 0u32;
+            soa.scan_range(0, soa.xs.len(), &q, simd, &mut vol, &mut nb);
+            let mut g = Group::new(&grp_atom, 0, "COO", None);
+            g.charge = -1.0;
+            g.center = Vec3::new(0.0, 0.0, 0.0);
+            g.num_volume = nb as f64;
+            g.buried = calculate_weight(&params, g.num_volume);
+            let scale_factor =
+                1.0 - (1.0 - params.desolv_surface_scaling) * (1.0 - g.buried);
+            let vol_after = (vol - params.desolv_allowance).max(0.0);
+            g.energy_volume = g.charge * params.desolv_prefactor * vol_after * scale_factor;
+            (g.energy_volume, format!("{:6.2}", g.energy_volume), nb)
+        };
+
+        let (e_scalar, fmt_scalar, nb_scalar) = eval_energy(CpuSimd::Scalar);
+        assert_eq!(fmt_scalar.trim(), "0.45", "scalar energy was {e_scalar:?}");
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let (e_avx2, fmt_avx2, nb_avx2) = eval_energy(CpuSimd::Avx2);
+            assert_eq!(e_avx2.to_bits(), e_scalar.to_bits(), "avx2 {e_avx2:?} != scalar {e_scalar:?}");
+            assert_eq!(fmt_avx2, fmt_scalar);
+            assert_eq!(nb_avx2, nb_scalar);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            let (e_512, fmt_512, nb_512) = eval_energy(CpuSimd::Avx512);
+            assert_eq!(e_512.to_bits(), e_scalar.to_bits(), "avx512 {e_512:?} != scalar {e_scalar:?}");
+            assert_eq!(fmt_512, fmt_scalar);
+            assert_eq!(nb_512, nb_scalar);
+        }
     }
 }
