@@ -1078,7 +1078,7 @@ static inline int eval_pair_arcs_simd(
         double  la = blo[a], ha = bhi[a];
         int32_t kla = klo[a], kha = khi[a];
         int b = a - 1;
-        while (b >= 0 && (blo[b] > la || (blo[b] == la && klo[b] > kla))) {
+        while (b >= 0 && (blo[b] > la || (blo[b] == la && (bhi[b] < ha || (bhi[b] == ha && klo[b] > kla))))) {
             blo[b + 1] = blo[b]; bhi[b + 1] = bhi[b];
             klo[b + 1] = klo[b]; khi[b + 1] = khi[b];
             b--;

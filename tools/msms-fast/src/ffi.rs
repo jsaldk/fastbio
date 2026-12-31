@@ -8,7 +8,7 @@ pub const MSMS_SIMD_AVX512: i32 = 3;
 pub const MSMS_MAX_ARCS_PER_PAIR: usize = 32;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MsmsExposedArc {
     pub i: i32,
     pub j: i32,
@@ -315,5 +315,92 @@ pub fn simd_name(mode: i32) -> &'static str {
         MSMS_SIMD_AVX512 => "avx512",
         MSMS_SIMD_AVX2 => "avx2",
         _ => "scalar",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_arc_equal_start_tiebreak_matches_scalar_and_simd() {
+        let probe = 1.5f64;
+        let coords = [
+            (-1.5f64, 0.0f64, 0.0f64, 1.0f64),
+            (1.5, 0.0, 0.0, 1.0),
+            (0.0, 3.0, -2.0, 1.5),
+            (0.0, 1.5, 0.0, 1.0),
+        ];
+        let ax: Vec<f64> = coords.iter().map(|c| c.0).collect();
+        let ay: Vec<f64> = coords.iter().map(|c| c.1).collect();
+        let az: Vec<f64> = coords.iter().map(|c| c.2).collect();
+        let ar_exp: Vec<f64> = coords.iter().map(|c| c.3 + probe).collect();
+        let mut atom_xyzr = Vec::with_capacity(coords.len() * 4);
+        for &(x, y, z, r) in &coords {
+            atom_xyzr.extend_from_slice(&[x, y, z, r + probe]);
+        }
+
+        // Complete neighbor lists for all 4 atoms (each atom lists the other 3 in ascending order).
+        let nbr_off: Vec<i32> = vec![0, 3, 6, 9, 12];
+        let nbr_idx: Vec<i32> = vec![1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2];
+        let pair_i: Vec<i32> = vec![0, 0, 0, 1, 1, 2];
+        let pair_j: Vec<i32> = vec![1, 2, 3, 2, 3, 3];
+
+        let eval = |mode: i32| -> Vec<MsmsExposedArc> {
+            let mut out = vec![
+                MsmsExposedArc {
+                    i: 0,
+                    j: 0,
+                    k0: 0,
+                    k1: 0,
+                    theta0: 0.0,
+                    theta1: 0.0,
+                };
+                64
+            ];
+            let n = unsafe {
+                msms_eval_pairs_compact(
+                    pair_i.as_ptr(),
+                    pair_j.as_ptr(),
+                    0,
+                    pair_i.len() as i32,
+                    ax.as_ptr(),
+                    ay.as_ptr(),
+                    az.as_ptr(),
+                    ar_exp.as_ptr(),
+                    atom_xyzr.as_ptr(),
+                    nbr_off.as_ptr(),
+                    nbr_idx.as_ptr(),
+                    mode,
+                    out.as_mut_ptr(),
+                    out.len() as i32,
+                )
+            };
+            assert!(n > 0);
+            out.truncate(n as usize);
+            out
+        };
+
+        let ref_arcs = eval(MSMS_SIMD_SCALAR);
+        let pair01: Vec<&MsmsExposedArc> = ref_arcs.iter().filter(|a| a.i == 0 && a.j == 1).collect();
+        assert!(!pair01.is_empty(), "expected exposed arc for pair (0,1)");
+        assert!(
+            pair01.iter().any(|a| a.k1 == 3),
+            "expected wider blocker 3 selected for pair (0,1), got {:?}",
+            pair01
+        );
+
+        for mode in [MSMS_SIMD_AVX2, MSMS_SIMD_AVX512, MSMS_SIMD_AUTO] {
+            let got = eval(mode);
+            assert_eq!(got.len(), ref_arcs.len(), "arc count mismatch for mode {mode}");
+            for (a, b) in got.iter().zip(ref_arcs.iter()) {
+                assert_eq!(a.i, b.i, "i mismatch mode {mode}");
+                assert_eq!(a.j, b.j, "j mismatch mode {mode}");
+                assert_eq!(a.k0, b.k0, "k0 mismatch mode {mode}: {:?} vs {:?}", a, b);
+                assert_eq!(a.k1, b.k1, "k1 mismatch mode {mode}: {:?} vs {:?}", a, b);
+                assert!((a.theta0 - b.theta0).abs() <= 1e-12, "theta0 mismatch mode {mode}");
+                assert!((a.theta1 - b.theta1).abs() <= 1e-12, "theta1 mismatch mode {mode}");
+            }
+        }
     }
 }

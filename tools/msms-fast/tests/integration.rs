@@ -366,3 +366,56 @@ fn parallel_parsers_utf8_and_error_lines() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pair_arc_equal_start_tiebreak_ses_parity() {
+    let dir = temp_dir("pair_tiebreak");
+    let inp = dir.join("tie4.xyzr");
+    fs::write(
+        &inp,
+        "-1.5 0.0 0.0 1.0\n1.5 0.0 0.0 1.0\n0.0 3.0 -2.0 1.5\n0.0 1.5 0.0 1.0\n",
+    )
+    .unwrap();
+
+    let run_mode = |tag: &str, simd: &str| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let of = dir.join(tag);
+        let af = dir.join(tag);
+        let out = Command::new(bin())
+            .args([
+                "-if",
+                inp.to_str().unwrap(),
+                "-of",
+                of.to_str().unwrap(),
+                "-af",
+                af.to_str().unwrap(),
+                "-density",
+                "3.0",
+                "-t",
+                "1",
+                "--simd",
+                simd,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "msms-fast --simd {simd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            fs::read(dir.join(format!("{tag}.vert"))).unwrap(),
+            fs::read(dir.join(format!("{tag}.face"))).unwrap(),
+            fs::read(dir.join(format!("{tag}.area"))).unwrap(),
+        )
+    };
+
+    let ref_scalar = run_mode("scalar", "scalar");
+    for simd in ["avx2", "avx512", "auto"] {
+        let got = run_mode(simd, simd);
+        assert_eq!(ref_scalar.2, got.2, "per-atom .area mismatch for --simd {simd}");
+        assert_eq!(ref_scalar.0, got.0, ".vert mismatch for --simd {simd}");
+        assert_eq!(ref_scalar.1, got.1, ".face mismatch for --simd {simd}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
