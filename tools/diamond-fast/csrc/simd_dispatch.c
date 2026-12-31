@@ -49,6 +49,19 @@ const char* df_simd_isa_name(void) {
     }
 }
 
+uint64_t df_mask_tantan_periods_dispatch(const uint8_t* red, size_t len, uint32_t max_p) {
+    switch (df_simd_isa_id()) {
+#if defined(__x86_64__)
+        case 2:
+            return df_mask_tantan_periods_avx512(red, len, max_p);
+        case 1:
+            return df_mask_tantan_periods_avx2(red, len, max_p);
+#endif
+        default:
+            return df_mask_tantan_periods_scalar(red, len, max_p);
+    }
+}
+
 void df_scan_targets_dispatch(
     const DfSeedCtx* ctx,
     const uint8_t*   t_seqs,

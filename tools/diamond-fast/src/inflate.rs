@@ -219,7 +219,31 @@ pub fn is_gzip(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b
 }
 
-/// Decompress a (possibly multi-member) gzip stream.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 0..256u32 {
+            let mut c = i;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+            t[i as usize] = c;
+        }
+        t
+    });
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// Decompress a (possibly multi-member) gzip stream, verifying RFC 1952 CRC32 and ISIZE per member.
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(data.len().saturating_mul(3));
     let mut pos = 0usize;
@@ -255,6 +279,7 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
         if p > data.len() {
             return Err("truncated gzip header".into());
         }
+        let member_start = out.len();
         let mut b = Bits { d: data, pos: p, bit: 0, n: 0 };
         inflate_raw(&mut b, &mut out)?;
         b.align();
@@ -262,11 +287,43 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
         if consumed + 8 > data.len() {
             return Err("truncated gzip trailer".into());
         }
+        let expected_crc = u32::from_le_bytes([
+            data[consumed],
+            data[consumed + 1],
+            data[consumed + 2],
+            data[consumed + 3],
+        ]);
+        let expected_isize = u32::from_le_bytes([
+            data[consumed + 4],
+            data[consumed + 5],
+            data[consumed + 6],
+            data[consumed + 7],
+        ]);
+        let actual_crc = crc32_ieee(&out[member_start..]);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "gzip CRC32 mismatch in member {}: expected {expected_crc:#010x}, got {actual_crc:#010x}",
+                members + 1
+            ));
+        }
+        let actual_isize = (out.len() - member_start) as u32;
+        if actual_isize != expected_isize {
+            return Err(format!(
+                "gzip ISIZE mismatch in member {}: expected {expected_isize}, got {actual_isize}",
+                members + 1
+            ));
+        }
         pos = consumed + 8;
         members += 1;
     }
     if members == 0 && !data.is_empty() {
         return Err("not a valid gzip stream".into());
+    }
+    if pos < data.len() {
+        return Err(format!(
+            "truncated or invalid trailing gzip member at byte offset {pos} ({} trailing bytes)",
+            data.len() - pos
+        ));
     }
     Ok(out)
 }

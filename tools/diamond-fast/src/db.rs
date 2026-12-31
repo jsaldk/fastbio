@@ -24,7 +24,13 @@ use std::io::{BufWriter, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::fasta::{load_fasta_for_dmnd, ChunkParsed, LoadedFasta};
+#[cfg(not(unix))]
+use crate::fasta::load_fasta_threads;
 use crate::fasta::{load_fasta, soft_mask_low_complexity_parallel, SeqSet};
+#[cfg(unix)]
+use crate::scoring::AA_SENTINEL;
 
 const MAGIC: &[u8; 8] = b"DMDF0001";
 const VERSION: u32 = 1;
@@ -166,18 +172,193 @@ pub fn build_dmnd(in_path: &Path, out_path: &Path, mask: bool) -> Result<(usize,
     build_dmnd_threads(in_path, out_path, mask, 1)
 }
 
+#[cfg(unix)]
+fn write_dmnd_chunks(path: &Path, chunks: &[ChunkParsed], soft_masked: bool) -> Result<(usize, u64), String> {
+    let total_seqs: usize = chunks.iter().map(|c| c.lengths.len()).sum();
+    if total_seqs == 0 {
+        return Err("empty FASTA input".into());
+    }
+    let total_letters: u64 = chunks.iter().map(|c| c.total_letters).sum();
+    let max_len: u32 = chunks.iter().map(|c| c.max_len).max().unwrap_or(0);
+    let seqs_len: u64 = 1u64 + chunks.iter().map(|c| c.seqs.len() as u64).sum::<u64>();
+    let ids_len: u64 = chunks.iter().map(|c| c.ids.len() as u64).sum();
+    let titles_len: u64 = chunks.iter().map(|c| c.titles.len() as u64).sum();
+
+    let n = total_seqs as u64;
+    let seqs_off = HEADER_SIZE as u64;
+    let offsets_off = align64(seqs_off + seqs_len);
+    let offsets_bytes = n * 8;
+    let lengths_off = align64(offsets_off + offsets_bytes);
+    let lengths_bytes = n * 4;
+    let id_offsets_off = align64(lengths_off + lengths_bytes);
+    let id_offsets_bytes = (n + 1) * 8;
+    let title_offsets_off = align64(id_offsets_off + id_offsets_bytes);
+    let title_offsets_bytes = (n + 1) * 8;
+    let ids_off = align64(title_offsets_off + title_offsets_bytes);
+    let titles_off = align64(ids_off + ids_len);
+
+    let mut hdr = [0u8; HEADER_SIZE];
+    hdr[0..8].copy_from_slice(MAGIC);
+    hdr[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    let flags: u32 = if soft_masked { 1 } else { 0 };
+    hdr[12..16].copy_from_slice(&flags.to_le_bytes());
+    hdr[16..24].copy_from_slice(&n.to_le_bytes());
+    hdr[24..32].copy_from_slice(&total_letters.to_le_bytes());
+    hdr[32..40].copy_from_slice(&(max_len as u64).to_le_bytes());
+    hdr[40..48].copy_from_slice(&seqs_off.to_le_bytes());
+    hdr[48..56].copy_from_slice(&seqs_len.to_le_bytes());
+    hdr[56..64].copy_from_slice(&offsets_off.to_le_bytes());
+    hdr[64..72].copy_from_slice(&lengths_off.to_le_bytes());
+    hdr[72..80].copy_from_slice(&id_offsets_off.to_le_bytes());
+    hdr[80..88].copy_from_slice(&title_offsets_off.to_le_bytes());
+    hdr[88..96].copy_from_slice(&ids_off.to_le_bytes());
+    hdr[96..104].copy_from_slice(&ids_len.to_le_bytes());
+    hdr[104..112].copy_from_slice(&titles_off.to_le_bytes());
+    hdr[112..120].copy_from_slice(&titles_len.to_le_bytes());
+
+    let f = File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(8 * 1024 * 1024, f);
+    let mut pos = 0u64;
+    let pad_to = |w: &mut BufWriter<File>, pos: &mut u64, target: u64| -> Result<(), String> {
+        if target > *pos {
+            let zeros = [0u8; 64];
+            let rem = (target - *pos) as usize;
+            w.write_all(&zeros[..rem]).map_err(|e| format!("write error: {e}"))?;
+            *pos = target;
+        }
+        Ok(())
+    };
+
+    w.write_all(&hdr).map_err(|e| format!("write error: {e}"))?;
+    pos += HEADER_SIZE as u64;
+
+    w.write_all(&[AA_SENTINEL]).map_err(|e| format!("write error: {e}"))?;
+    for ch in chunks {
+        w.write_all(&ch.seqs).map_err(|e| format!("write error: {e}"))?;
+    }
+    pos += seqs_len;
+
+    pad_to(&mut w, &mut pos, offsets_off)?;
+    let mut seq_base = 1u64;
+    let mut u64_batch = Vec::with_capacity(4096);
+    for ch in chunks {
+        for &off in &ch.offsets {
+            u64_batch.push((seq_base + off).to_le());
+            if u64_batch.len() == 4096 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+                };
+                w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+                u64_batch.clear();
+            }
+        }
+        seq_base += ch.seqs.len() as u64;
+    }
+    if !u64_batch.is_empty() {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+        };
+        w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+        u64_batch.clear();
+    }
+    pos += offsets_bytes;
+
+    pad_to(&mut w, &mut pos, lengths_off)?;
+    for ch in chunks {
+        let len_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(ch.lengths.as_ptr() as *const u8, ch.lengths.len() * 4)
+        };
+        w.write_all(len_bytes).map_err(|e| format!("write error: {e}"))?;
+    }
+    pos += lengths_bytes;
+
+    pad_to(&mut w, &mut pos, id_offsets_off)?;
+    let mut acc = 0u64;
+    u64_batch.push(0u64.to_le());
+    for ch in chunks {
+        for &il in &ch.id_lens {
+            acc += il as u64;
+            u64_batch.push(acc.to_le());
+            if u64_batch.len() == 4096 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+                };
+                w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+                u64_batch.clear();
+            }
+        }
+    }
+    if !u64_batch.is_empty() {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+        };
+        w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+        u64_batch.clear();
+    }
+    pos += id_offsets_bytes;
+
+    pad_to(&mut w, &mut pos, title_offsets_off)?;
+    acc = 0u64;
+    u64_batch.push(0u64.to_le());
+    for ch in chunks {
+        for &tl in &ch.title_lens {
+            acc += tl as u64;
+            u64_batch.push(acc.to_le());
+            if u64_batch.len() == 4096 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+                };
+                w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+                u64_batch.clear();
+            }
+        }
+    }
+    if !u64_batch.is_empty() {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(u64_batch.as_ptr() as *const u8, u64_batch.len() * 8)
+        };
+        w.write_all(bytes).map_err(|e| format!("write error: {e}"))?;
+        u64_batch.clear();
+    }
+    pos += title_offsets_bytes;
+
+    pad_to(&mut w, &mut pos, ids_off)?;
+    for ch in chunks {
+        w.write_all(&ch.ids).map_err(|e| format!("write error: {e}"))?;
+    }
+    pos += ids_len;
+
+    pad_to(&mut w, &mut pos, titles_off)?;
+    for ch in chunks {
+        w.write_all(&ch.titles).map_err(|e| format!("write error: {e}"))?;
+    }
+    let _ = pos;
+    w.flush().map_err(|e| format!("flush error: {e}"))?;
+    Ok((total_seqs, total_letters))
+}
+
 pub fn build_dmnd_threads(
     in_path: &Path,
     out_path: &Path,
     mask: bool,
     threads: usize,
 ) -> Result<(usize, u64), String> {
-    let mut set = load_fasta(in_path)?;
-    if mask {
-        soft_mask_low_complexity_parallel(&mut set.seqs, &set.offsets, &set.lengths, threads);
+    #[cfg(unix)]
+    {
+        match load_fasta_for_dmnd(in_path, threads, mask)? {
+            LoadedFasta::Chunks(chunks) => write_dmnd_chunks(out_path, &chunks, mask),
+            LoadedFasta::Single(set) => {
+                write_dmnd(out_path, &set, mask)?;
+                Ok((set.len(), set.total_letters))
+            }
+        }
     }
-    write_dmnd(out_path, &set, mask)?;
-    Ok((set.len(), set.total_letters))
+    #[cfg(not(unix))]
+    {
+        let set = load_fasta_threads(in_path, threads, mask)?;
+        write_dmnd(out_path, &set, mask)?;
+        Ok((set.len(), set.total_letters))
+    }
 }
 
 struct MmapRegion {
