@@ -178,7 +178,7 @@ fn fixed_tables() -> &'static (Huff, Huff) {
     })
 }
 
-fn codes(b: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dst: &Huff) -> Result<()> {
+fn codes(b: &mut Bits, out: &mut Vec<u8>, out_start: usize, lit: &Huff, dst: &Huff) -> Result<()> {
     loop {
         let s = lit.decode(b)? as usize;
         if s < 256 {
@@ -196,7 +196,7 @@ fn codes(b: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dst: &Huff) -> Result<()> 
                 return err("gzip: bad distance symbol");
             }
             let d = DBASE[ds] as usize + b.get(DEXT[ds] as u32)? as usize;
-            if d > out.len() {
+            if d > out.len() - out_start {
                 return err("gzip: distance too far back");
             }
             let start = out.len() - d;
@@ -216,7 +216,7 @@ fn codes(b: &mut Bits, out: &mut Vec<u8>, lit: &Huff, dst: &Huff) -> Result<()> 
     }
 }
 
-fn inflate(b: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
+fn inflate(b: &mut Bits, out: &mut Vec<u8>, out_start: usize) -> Result<()> {
     loop {
         let last = b.get(1)?;
         match b.get(2)? {
@@ -238,7 +238,7 @@ fn inflate(b: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
             }
             1 => {
                 let (lit, dst) = fixed_tables();
-                codes(b, out, lit, dst)?;
+                codes(b, out, out_start, lit, dst)?;
             }
             2 => {
                 let nlen = b.get(5)? as usize + 257;
@@ -281,7 +281,7 @@ fn inflate(b: &mut Bits, out: &mut Vec<u8>) -> Result<()> {
                 }
                 let lit = Huff::new(&lens[..nlen])?;
                 let dst = Huff::new(&lens[nlen..total])?;
-                codes(b, out, &lit, &dst)?;
+                codes(b, out, out_start, &lit, &dst)?;
             }
             _ => return err("gzip: invalid block type"),
         }
@@ -348,7 +348,7 @@ pub fn gunzip(d: &[u8]) -> Result<Vec<u8>> {
         }
         let out_start = out.len();
         let mut b = Bits { d, pos: p, bit: 0, cnt: 0 };
-        inflate(&mut b, &mut out)?;
+        inflate(&mut b, &mut out, out_start)?;
         b.align();
         let consumed = b.pos - (b.cnt / 8) as usize;
         if consumed + 8 > d.len() {
@@ -468,5 +468,33 @@ mod tests {
         hcrc.extend_from_slice(&(hc ^ 1).to_le_bytes());
         hcrc.extend_from_slice(&za[10..]);
         assert!(super::gunzip(&hcrc).is_err());
+
+        // Cross-member back-reference must be rejected even when CRC32 & ISIZE match:
+        // Member 1 ends in space (0x20); member 2 emits one literal space + length-3 match.
+        // Distance 1 (valid) decodes to four spaces; flipping 1 bit to distance 2 reaches into
+        // member 1 and must fail closed with distance-too-far-back.
+        let m1_payload = b"ATOM      1  N   ALA A ";
+        let m2_payload = b"    ";
+        let m1 = super::gzip_stored(m1_payload);
+        // Fixed-Huffman deflate block: BFINAL=1, BTYPE=01, lit 0x20 (0b01010000),
+        // len 3 sym 257 (0b0000001), dist 1 sym 0 (0b00000), EOB sym 256 (0b0000000).
+        let bits_dist1: u32 = 0b011 | (0b0000_1010 << 3) | (0b100_0000 << 11) | (0b00000 << 18);
+        let mut m2_valid = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        m2_valid.extend_from_slice(&bits_dist1.to_le_bytes());
+        m2_valid.extend_from_slice(&super::crc32(m2_payload).to_le_bytes());
+        m2_valid.extend_from_slice(&(m2_payload.len() as u32).to_le_bytes());
+
+        let mut concat_valid = m1.clone();
+        concat_valid.extend_from_slice(&m2_valid);
+        let mut want = m1_payload.to_vec();
+        want.extend_from_slice(m2_payload);
+        assert_eq!(super::gunzip(&concat_valid).unwrap(), want);
+
+        // Single-bit flip in the 5-bit distance code (sym 0 -> sym 1, distance 1 -> distance 2).
+        let mut m2_cross = m2_valid.clone();
+        m2_cross[10 + 2] ^= 1 << 6;
+        let mut concat_cross = m1;
+        concat_cross.extend_from_slice(&m2_cross);
+        assert!(super::gunzip(&concat_cross).is_err());
     }
 }
