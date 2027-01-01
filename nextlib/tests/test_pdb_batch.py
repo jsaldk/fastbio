@@ -1,12 +1,16 @@
 """Comprehensive tests for optional NextLib fast-PDB + verified in-process FastGZ batch API."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import gzip
 import os
 from pathlib import Path
 import struct
 import tempfile
+from threading import Event, Lock
 import unittest
+from unittest.mock import patch
+import weakref
 import zlib
 
 from nextlib import (
@@ -21,6 +25,7 @@ from nextlib import (
     parse_fast_single_chain_ca,
     read_pdb_bytes_bounded,
 )
+from nextlib import pdb_batch
 
 
 def _atom_line(serial: int, name: str, resname: str, chain: str, resseq: int, x: float, y: float, z: float, alt: str = " ") -> bytes:
@@ -248,6 +253,38 @@ class PdbBatchTests(unittest.TestCase):
                     self.assertEqual([c.seq for c in chains], ["AMG", "AMG"])
                     self.assertEqual(sorted(seen), ["a_plain", "b_comp"])
 
+    def test_plain_growth_must_not_exceed_the_reserved_bytes(self):
+        # Grow after the stat used for admission, but stay below the global limit.
+        # The reader must not allocate the difference without a reservation.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first = root / "a.pdb"
+            (root / "b.pdb").write_bytes(b"b")
+            first.write_bytes(b"a" * 64)
+            spec = discover_family_pdbs(root)[0]
+
+            class GrowOnAdmission(DecompressionBudget):
+                def reserve(self, amount):
+                    super().reserve(amount)
+                    first.write_bytes(b"a" * 128)
+
+            for mode in ("single", "stream", "atomic"):
+                for workers in ((1,) if mode == "single" else (1, 4)):
+                    with self.subTest(mode=mode, workers=workers):
+                        first.write_bytes(b"a" * 64)
+                        budget = GrowOnAdmission(max_file_bytes=512, max_total_bytes=1024)
+                        with self.assertRaises(ValueError):
+                            if mode == "single":
+                                read_pdb_bytes_bounded(spec, budget=budget, use_fastgz=False)
+                            elif mode == "stream":
+                                list(iter_pdb_batch_bytes(root, workers=workers, budget=budget, use_fastgz=False))
+                            else:
+                                load_pdb_batch_bytes(root, workers=workers, budget=budget, use_fastgz=False)
+                        self.assertEqual(budget.used, 0)
+                        # The same bytes must still load when admitted at their actual size.
+                        self.assertEqual(read_pdb_bytes_bounded(spec, budget=budget), b"a" * 128)
+                        self.assertEqual(budget.used, 0)
+
     def test_budget_enforces_total_cap_and_live_streaming_lease(self):
         # 40,554 B file under max_total_bytes=16384, max_file_bytes=65536 must fail immediately.
         big_pdb = _sample_pdb(250)
@@ -316,6 +353,204 @@ class PdbBatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_pdb_batch_bytes(d, allow_gz=True, workers=4, budget=b_atomic, use_fastgz=True)
             self.assertEqual(b_atomic.used, 0)
+
+    def test_atomic_interrupted_wait_releases_active_lease(self):
+        result = Future.result
+
+        def interrupt_after_success(future, *args, **kwargs):
+            result(future, *args, **kwargs)
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("a.pdb", "b.pdb"):
+                (Path(td) / name).write_bytes(b"x" * 64)
+            budget = DecompressionBudget(max_file_bytes=64, max_total_bytes=128)
+            with patch.object(Future, "result", new=interrupt_after_success):
+                with self.assertRaises(KeyboardInterrupt):
+                    load_pdb_batch_bytes(td, workers=2, budget=budget, use_fastgz=False)
+            self.assertEqual(budget.used, 0)
+
+    def test_atomic_error_traceback_drops_staged_payload(self):
+        class TrackedPayload(bytearray):
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("a.pdb", "b.pdb"):
+                (Path(td) / name).write_bytes(b"x" * 64)
+            for workers in (1, 2):
+                with self.subTest(workers=workers):
+                    budget = DecompressionBudget(max_file_bytes=64, max_total_bytes=128)
+                    ready = Event()
+                    refs = []
+
+                    def decode(spec, limit, handle):
+                        if spec.stem == "a":
+                            data = TrackedPayload(64)
+                            refs.append(weakref.ref(data))
+                            ready.set()
+                            return data
+                        self.assertTrue(ready.wait(5))
+                        raise ValueError("late read failure")
+
+                    with patch("nextlib.pdb_batch._decode_spec_bytes", new=decode):
+                        try:
+                            load_pdb_batch_bytes(td, workers=workers, budget=budget, use_fastgz=False)
+                        except ValueError as exc:
+                            # assertRaises would clear the traceback before the lifetime check.
+                            self.assertEqual(str(exc), "late read failure")
+                            self.assertEqual(budget.used, 0)
+                            self.assertEqual(len(refs), 1)
+                            self.assertIsNone(refs[0]())
+                        else:
+                            self.fail("expected the second read to fail")
+
+    def test_running_worker_keeps_lease_until_joined(self):
+        class Payload(bytearray):
+            pass
+
+        started = Event()
+        shutdown = Event()
+        payload_refs = []
+        live_at_release = []
+
+        class InspectBudget(DecompressionBudget):
+            def release(self, amount):
+                live_at_release.append(payload_refs[0]() is not None)
+                super().release(amount)
+
+        class ShutdownUnblocksDecoder(ThreadPoolExecutor):
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                shutdown.set()
+                super().shutdown(wait, cancel_futures=cancel_futures)
+
+        def decode(spec, limit, handle):
+            payload = Payload(limit)
+            payload_refs.append(weakref.ref(payload))
+            started.set()
+            if not shutdown.wait(5):
+                raise TimeoutError("test executor never shut down")
+            return payload
+
+        def interrupted_result(future):
+            if not started.wait(5):
+                raise TimeoutError("test decoder never started")
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("a.pdb", "b.pdb"):
+                (Path(directory) / name).write_bytes(b"x" * 64)
+            budget = InspectBudget(64, 64)
+            with (
+                patch.object(pdb_batch, "ThreadPoolExecutor", ShutdownUnblocksDecoder),
+                patch.object(pdb_batch, "_decode_spec_bytes", decode),
+                patch.object(Future, "result", interrupted_result),
+            ):
+                iterator = iter_pdb_batch_bytes(
+                    directory, workers=4, budget=budget, use_fastgz=False
+                )
+                with self.assertRaises(KeyboardInterrupt):
+                    next(iterator)
+            self.assertEqual(live_at_release, [False])
+            self.assertEqual(budget.used, 0)
+
+    def test_shared_budget_admits_competing_atomic_batches_without_deadlock(self):
+        timeout = 5
+        budget = DecompressionBudget(max_file_bytes=10, max_total_bytes=10)
+        first_read = Event()
+        second_attempt = Event()
+        finish_first = Event()
+        batch_lock = getattr(budget, "_atomic_batch_lock", Lock())
+        original_wait = budget._cv.wait
+        original_decode = pdb_batch._decode_spec_bytes
+
+        class ObservableBatchLock:
+            def __enter__(self):
+                if first_read.is_set():
+                    second_attempt.set()
+                if not batch_lock.acquire(timeout=timeout):
+                    raise TimeoutError("atomic batch arbitration stalled")
+
+            def __exit__(self, *_exc):
+                batch_lock.release()
+
+        def bounded_wait():
+            if not original_wait(timeout=timeout):
+                raise TimeoutError("atomic batch could not reserve more bytes")
+
+        with tempfile.TemporaryDirectory() as td:
+            left, right, single = (Path(td) / name for name in ("left", "right", "single"))
+            for directory in (left, right, single):
+                directory.mkdir()
+            for directory in (left, right):
+                (directory / "a.pdb").write_bytes(b"aaaa")
+                (directory / "b.pdb").write_bytes(b"bbbb")
+            (single / "only.pdb").write_bytes(b"xx")
+
+            def decode(spec, limit, handle):
+                if spec.path == left / "a.pdb":
+                    first_read.set()
+                    if not finish_first.wait(timeout):
+                        raise TimeoutError("first batch was not released")
+                elif spec.path == right / "a.pdb":
+                    second_attempt.set()
+                return original_decode(spec, limit, handle)
+
+            with (
+                patch.object(budget, "_atomic_batch_lock", ObservableBatchLock(), create=True),
+                patch.object(budget._cv, "wait", bounded_wait),
+                patch.object(pdb_batch, "_decode_spec_bytes", decode),
+                ThreadPoolExecutor(max_workers=3) as pool,
+            ):
+                first = pool.submit(load_pdb_batch_bytes, left, budget=budget, use_fastgz=False)
+                try:
+                    self.assertTrue(first_read.wait(timeout))
+                    second = pool.submit(load_pdb_batch_bytes, right, budget=budget, use_fastgz=False)
+                    self.assertTrue(second_attempt.wait(timeout))
+                    individual = pool.submit(load_pdb_batch_bytes, single, budget=budget, use_fastgz=False)
+                    self.assertEqual(individual.result(timeout), [("only", b"xx")])
+                finally:
+                    finish_first.set()
+                for future in (first, second):
+                    self.assertEqual(future.result(timeout + 1), [("a", b"aaaa"), ("b", b"bbbb")])
+        self.assertEqual(budget.used, 0)
+        self.assertLessEqual(budget.peak_used, budget.max_total_bytes)
+
+    def test_streaming_drops_payload_before_reusing_lease(self):
+        class TrackedPayload(bytearray):
+            pass
+
+        cap = 1024 * 1024
+        size = 1_016_000
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            for name in ("a.pdb", "b.pdb"):
+                with (directory / name).open("wb") as stream:
+                    stream.truncate(size)
+
+            for workers in (1, 4):
+                with self.subTest(workers=workers):
+                    budget = DecompressionBudget(max_file_bytes=cap, max_total_bytes=cap)
+                    payloads = []
+                    observed = []
+
+                    def decode(spec, limit, handle):
+                        payload = TrackedPayload(size)
+                        payloads.append(weakref.ref(payload))
+                        live_bytes = sum(len(item) for ref in payloads if (item := ref()) is not None)
+                        observed.append((live_bytes, budget.used))
+                        return payload
+
+                    with patch("nextlib.pdb_batch._decode_spec_bytes", new=decode):
+                        iterator = iter_pdb_batch_bytes(directory, workers=workers, budget=budget, use_fastgz=False)
+                        try:
+                            self.assertEqual(len(next(iterator)[1]), size)
+                            self.assertEqual(len(next(iterator)[1]), size)
+                        finally:
+                            iterator.close()
+
+                    self.assertEqual(observed, [(size, size), (size, size)])
+                    self.assertTrue(all(ref() is None for ref in payloads))
+                    self.assertEqual(budget.used, 0)
 
     @unittest.skipUnless(os.name == "posix", "non-UTF-8 raw filesystem bytes are POSIX-specific")
     def test_non_utf8_unix_path_parity(self):
