@@ -176,6 +176,7 @@ struct Matcher<'a> {
     comp_bias_scale: f32,
     bias_buf: Vec<f32>,
     qp: QueryProfile,
+    qp1: QueryProfile,
     bws: BandedWs,
     scalar: sw::ScalarKernel,
     simd: Option<simd::SimdKernel>,
@@ -200,6 +201,7 @@ impl<'a> Matcher<'a> {
             comp_bias_scale: p.comp_bias_corr_scale,
             bias_buf: Vec::new(),
             qp: QueryProfile::empty(m),
+            qp1: QueryProfile::empty(m),
             bws: BandedWs::default(),
             scalar: sw::ScalarKernel::default(),
             simd: if use_simd { Some(simd::SimdKernel::new()) } else { None },
@@ -210,18 +212,64 @@ impl<'a> Matcher<'a> {
         self.qp.reset(q, self.m, self.comp_bias, self.comp_bias_scale, &mut self.bias_buf, self.simd.is_some());
     }
 
+    fn prepare_profile1(&mut self, q: &[u8]) {
+        self.qp1.reset(q, self.m, self.comp_bias, self.comp_bias_scale, &mut self.bias_buf, self.simd.is_some());
+    }
+
     /// `Matcher::getSWResult` using `self.qp`.
     fn sw_result(&mut self, t: &[u8], db_key: u32, sp: &SwParams, is_identity: bool) -> Res {
+        self.sw_result_hint(t, db_key, sp, is_identity, false)
+    }
+
+    fn sw_result_hint(&mut self, t: &[u8], db_key: u32, sp: &SwParams, is_identity: bool, guaranteed_word: bool) -> Res {
         let mut bt = Vec::new();
         let al: SAlign = if !is_identity {
             match self.simd.as_mut() {
-                Some(k) => sw::ssw_align(k, &mut self.qp, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws),
-                None => sw::ssw_align(&mut self.scalar, &mut self.qp, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws),
+                Some(k) => sw::ssw_align_hint(k, &mut self.qp, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws, guaranteed_word),
+                None => sw::ssw_align_hint(&mut self.scalar, &mut self.qp, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws, guaranteed_word),
             }
         } else {
             sw::score_identical(&self.qp, t, self.ev, sp.sw_mode, &mut bt)
         };
         self.finish_res(al, self.qp.qlen as u32, t.len() as u32, db_key, sp, bt)
+    }
+
+    fn sw_result_word_pair(&mut self, t0: &[u8], key0: u32, t1: &[u8], key1: u32, sp: &SwParams) -> (Res, Res) {
+        let mut bt0 = Vec::new();
+        let mut bt1 = Vec::new();
+        let (a0, a1) = match self.simd.as_mut() {
+            Some(k) => sw::ssw_align_word_pair(k, &mut self.qp, t0, t1, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt0, &mut bt1, &mut self.bws),
+            None => sw::ssw_align_word_pair(&mut self.scalar, &mut self.qp, t0, t1, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt0, &mut bt1, &mut self.bws),
+        };
+        let qlen = self.qp.qlen as u32;
+        (
+            self.finish_res(a0, qlen, t0.len() as u32, key0, sp, bt0),
+            self.finish_res(a1, qlen, t1.len() as u32, key1, sp, bt1),
+        )
+    }
+
+    fn sw_result_word_indep_pair(&mut self, t0: &[u8], key0: u32, t1: &[u8], key1: u32, sp: &SwParams) -> (Res, Res) {
+        let mut bt0 = Vec::new();
+        let mut bt1 = Vec::new();
+        let (a0, a1) = match self.simd.as_mut() {
+            Some(k) => sw::ssw_align_word_indep_pair(k, &mut self.qp, t0, &mut self.qp1, t1, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt0, &mut bt1, &mut self.bws),
+            None => sw::ssw_align_word_indep_pair(&mut self.scalar, &mut self.qp, t0, &mut self.qp1, t1, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt0, &mut bt1, &mut self.bws),
+        };
+        let qlen0 = self.qp.qlen as u32;
+        let qlen1 = self.qp1.qlen as u32;
+        (
+            self.finish_res(a0, qlen0, t0.len() as u32, key0, sp, bt0),
+            self.finish_res(a1, qlen1, t1.len() as u32, key1, sp, bt1),
+        )
+    }
+
+    fn sw_result_hint1(&mut self, t: &[u8], db_key: u32, sp: &SwParams, guaranteed_word: bool) -> Res {
+        let mut bt = Vec::new();
+        let al: SAlign = match self.simd.as_mut() {
+            Some(k) => sw::ssw_align_hint(k, &mut self.qp1, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws, guaranteed_word),
+            None => sw::ssw_align_hint(&mut self.scalar, &mut self.qp1, t, self.go, self.ge, sp.sw_mode, sp.eval_thr, self.ev, sp.cov_mode, sp.cov_thr, &mut bt, &mut self.bws, guaranteed_word),
+        };
+        self.finish_res(al, self.qp1.qlen as u32, t.len() as u32, db_key, sp, bt)
     }
 
     fn identity_res_raw(&mut self, q: &[u8], db_key: u32, sp: &SwParams, need_bt: bool) -> Res {
@@ -545,18 +593,47 @@ pub fn align_subset_for_clust(
         let (mut passed, mut rejected) = (0usize, 0usize);
         let seq_id_thr = p.min_seq_id;
         let aln_len_thr = p.min_aln_len as i32;
-        for h in hits {
-            if !(passed < p.max_accept && rejected < p.max_rejected) {
-                break;
-            }
+        let mut hi = 0usize;
+        while hi < hits.len() && passed < p.max_accept && rejected < p.max_rejected {
+            let h = hits[hi];
             let tk = h.target;
             let tseq = db.seq(tk as usize);
             if !can_be_covered(p.cov, p.cov_mode, qlen as f32, tseq.len() as f32) {
                 rejected += 1;
+                hi += 1;
                 continue;
             }
             let is_identity = qk == tk;
-            let mut r = mt.sw_result(tseq, tk, &sp, is_identity);
+            let gw0 = !is_identity && sw::diag_exceeds_byte_limit(&mt.qp, tseq, h.diag);
+            // Pair two consecutive coverable non-self guaranteed-word hits into dual-stream AVX2.
+            if gw0 && use_simd && hi + 1 < hits.len() && passed + 2 <= p.max_accept && rejected + 2 <= p.max_rejected {
+                let h1 = hits[hi + 1];
+                let tk1 = h1.target;
+                let tseq1 = db.seq(tk1 as usize);
+                if tk1 != qk
+                    && can_be_covered(p.cov, p.cov_mode, qlen as f32, tseq1.len() as f32)
+                    && sw::diag_exceeds_byte_limit(&mt.qp, tseq1, h1.diag)
+                {
+                    let (r0, r1) = mt.sw_result_word_pair(tseq, tk, tseq1, tk1, &sp);
+                    if check_criteria(&r0, false, sp.eval_thr, seq_id_thr, aln_len_thr, sp.cov_mode, sp.cov_thr) {
+                        results.push(r0);
+                        passed += 1;
+                        rejected = 0;
+                    } else {
+                        rejected += 1;
+                    }
+                    if check_criteria(&r1, false, sp.eval_thr, seq_id_thr, aln_len_thr, sp.cov_mode, sp.cov_thr) {
+                        results.push(r1);
+                        passed += 1;
+                        rejected = 0;
+                    } else {
+                        rejected += 1;
+                    }
+                    hi += 2;
+                    continue;
+                }
+            }
+            let mut r = mt.sw_result_hint(tseq, tk, &sp, is_identity, gw0);
             if is_identity {
                 r.qcov = 1.0;
                 r.dbcov = 1.0;
@@ -569,6 +646,7 @@ pub fn align_subset_for_clust(
             } else {
                 rejected += 1;
             }
+            hi += 1;
         }
         if p.alt_alignment > 0 {
             let first = results.len();
@@ -625,7 +703,12 @@ pub fn align_subset_for_clust(
             }
         }
         if non_self_cells > 0 {
-            active.push((non_self_cells, i as u32));
+            let key = if non_self_cells >= 2_000_000 {
+                (1u64 << 63) | (non_self_cells & ((1u64 << 63) - 1))
+            } else {
+                ((qlen as u64).div_ceil(16) << 40) | (non_self_cells & ((1u64 << 40) - 1))
+            };
+            active.push((key, i as u32));
         } else if sim_type != 1 {
             // Fast self-only path when similarity_type != 1 (score not read by clust).
             let mut res = Vec::with_capacity(1);
@@ -655,6 +738,65 @@ pub fn align_subset_for_clust(
     if prof {
         sw::prof_reset();
     }
+    // Helper: check if query `i` has exactly 1 coverable non-self hit (and optionally 1 self hit)
+    // within `max_accept`/`max_rejected`, returning `(non_self_hit, has_self_hit)` for dual-query pairing.
+    let single_nonself_info = |i: usize| -> Option<(PrefHit, bool)> {
+        if !use_simd || p.alt_alignment != 0 {
+            return None;
+        }
+        let hits = &pref[i];
+        if hits.is_empty() || hits.len() > p.max_accept.min(p.max_rejected) {
+            return None;
+        }
+        let qk = qkeys[i];
+        let qlen = db.len[qk as usize] as f32;
+        let mut nonself: Option<PrefHit> = None;
+        let mut has_self = false;
+        for &h in hits {
+            if !can_be_covered(p.cov, p.cov_mode, qlen, db.len[h.target as usize] as f32) {
+                continue;
+            }
+            if h.target == qk {
+                if has_self {
+                    return None;
+                }
+                has_self = true;
+            } else {
+                if nonself.is_some() {
+                    return None;
+                }
+                nonself = Some(h);
+            }
+        }
+        nonself.map(|h| (h, has_self))
+    };
+
+    let finish_single_pair_rec = |mt: &mut Matcher, qk: u32, qseq: &[u8], r_ns: Res, has_self: bool, use_qp1: bool| -> Vec<AlnRec> {
+        let seq_id_thr = p.min_seq_id;
+        let aln_len_thr = p.min_aln_len as i32;
+        let mut results: Vec<Res> = Vec::with_capacity(2);
+        if has_self {
+            let mut bt = Vec::new();
+            let al = if use_qp1 {
+                sw::score_identical(&mt.qp1, qseq, mt.ev, sp.sw_mode, &mut bt)
+            } else {
+                sw::score_identical(&mt.qp, qseq, mt.ev, sp.sw_mode, &mut bt)
+            };
+            let mut sr = mt.finish_res(al, qseq.len() as u32, qseq.len() as u32, qk, &sp, bt);
+            sr.qcov = 1.0;
+            sr.dbcov = 1.0;
+            sr.seq_id = 1.0;
+            results.push(sr);
+        }
+        if check_criteria(&r_ns, false, sp.eval_thr, seq_id_thr, aln_len_thr, sp.cov_mode, sp.cov_thr) {
+            results.push(r_ns);
+        }
+        if results.len() > 1 {
+            results.sort_by(compare_hits);
+        }
+        results.into_iter().map(|r| AlnRec { target: r.db_key, score: r.score, seq_id: fast_seq_id_f32(r.seq_id) }).collect()
+    };
+
     let out_ptr = SendPtr(out.as_mut_ptr());
     let next = AtomicUsize::new(0);
     let na = active.len();
@@ -667,22 +809,63 @@ pub fn align_subset_for_clust(
             let m = &m;
             let ev = &ev;
             let run_one = &run_one;
+            let sp = &sp;
+            let single_nonself_info = &single_nonself_info;
+            let finish_single_pair_rec = &finish_single_pair_rec;
             s.spawn(move || {
                 let ts = std::time::Instant::now();
                 let mut mt = Matcher::new(m, ev, p, use_simd);
                 loop {
                     let cur = next.load(Ordering::Relaxed);
-                    let chunk = if cur < threads * 16 { 1 } else if cur < threads * 128 { 4 } else { 32 };
+                    let chunk = if cur < threads * 16 { 2 } else if cur < threads * 128 { 8 } else { 32 };
                     let start = next.fetch_add(chunk, Ordering::Relaxed);
                     if start >= na {
                         break;
                     }
                     let end = (start + chunk).min(na);
-                    for &(_, i_u32) in &active_ref[start..end] {
-                        let i = i_u32 as usize;
-                        let v = run_one(&mut mt, i);
+                    let mut idx = start;
+                    while idx < end {
+                        let i0 = active_ref[idx].1 as usize;
+                        if idx + 1 < end {
+                            let i1 = active_ref[idx + 1].1 as usize;
+                            let qk0 = qkeys[i0];
+                            let qk1 = qkeys[i1];
+                            let qlen0 = db.len[qk0 as usize] as usize;
+                            let qlen1 = db.len[qk1 as usize] as usize;
+                            if qlen0.div_ceil(16) == qlen1.div_ceil(16) {
+                                if let (Some((h0, self0)), Some((h1, self1))) = (single_nonself_info(i0), single_nonself_info(i1)) {
+                                    let qseq0 = db.seq(qk0 as usize);
+                                    let qseq1 = db.seq(qk1 as usize);
+                                    let tseq0 = db.seq(h0.target as usize);
+                                    let tseq1 = db.seq(h1.target as usize);
+                                    mt.prepare_profile(qseq0);
+                                    mt.prepare_profile1(qseq1);
+                                    let gw0 = sw::diag_exceeds_byte_limit(&mt.qp, tseq0, h0.diag);
+                                    let gw1 = sw::diag_exceeds_byte_limit(&mt.qp1, tseq1, h1.diag);
+                                    let (r0, r1) = if gw0 && gw1 {
+                                        mt.sw_result_word_indep_pair(tseq0, h0.target, tseq1, h1.target, sp)
+                                    } else {
+                                        (
+                                            mt.sw_result_hint(tseq0, h0.target, sp, false, gw0),
+                                            mt.sw_result_hint1(tseq1, h1.target, sp, gw1),
+                                        )
+                                    };
+                                    let v0 = finish_single_pair_rec(&mut mt, qk0, qseq0, r0, self0, false);
+                                    let v1 = finish_single_pair_rec(&mut mt, qk1, qseq1, r1, self1, true);
+                                    // SAFETY: disjoint indices written once.
+                                    unsafe {
+                                        *out_ptr.0.add(i0) = v0;
+                                        *out_ptr.0.add(i1) = v1;
+                                    }
+                                    idx += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        let v = run_one(&mut mt, i0);
                         // SAFETY: disjoint indices written once.
-                        unsafe { *out_ptr.0.add(i) = v };
+                        unsafe { *out_ptr.0.add(i0) = v };
+                        idx += 1;
                     }
                 }
                 if prof {
@@ -777,18 +960,49 @@ fn align_query(
     let (mut passed, mut rejected) = (0usize, 0usize);
     let seq_id_thr = p.min_seq_id;
     let aln_len_thr = p.min_aln_len as i32;
-    for h in hits {
-        if !(passed < p.max_accept && rejected < p.max_rejected) {
-            break;
-        }
+    let mut hi = 0usize;
+    let use_simd_mt = mt.simd.is_some();
+    while hi < hits.len() && passed < p.max_accept && rejected < p.max_rejected {
+        let h = hits[hi];
         let ti = h.target as usize;
         let tseq = t.seq(ti);
         if !can_be_covered(p.cov, p.cov_mode, qlen as f32, tseq.len() as f32) {
             rejected += 1;
+            hi += 1;
             continue;
         }
         let is_identity = qi == ti && allow_id;
-        let mut r = mt.sw_result(tseq, ti as u32, sp, is_identity);
+        let gw0 = !is_identity && qlen >= 40 && tseq.len() >= 40 && h.score >= 80 && sw::diag_exceeds_byte_limit(&mt.qp, tseq, h.diag);
+        if gw0 && use_simd_mt && hi + 1 < hits.len() && passed + 2 <= p.max_accept && rejected + 2 <= p.max_rejected {
+            let h1 = hits[hi + 1];
+            let ti1 = h1.target as usize;
+            let tseq1 = t.seq(ti1);
+            if !(qi == ti1 && allow_id)
+                && tseq1.len() >= 40
+                && h1.score >= 80
+                && can_be_covered(p.cov, p.cov_mode, qlen as f32, tseq1.len() as f32)
+                && sw::diag_exceeds_byte_limit(&mt.qp, tseq1, h1.diag)
+            {
+                let (r0, r1) = mt.sw_result_word_pair(tseq, ti as u32, tseq1, ti1 as u32, sp);
+                if check_criteria(&r0, false, sp.eval_thr, seq_id_thr, aln_len_thr, sp.cov_mode, sp.cov_thr) {
+                    results.push(r0);
+                    passed += 1;
+                    rejected = 0;
+                } else {
+                    rejected += 1;
+                }
+                if check_criteria(&r1, false, sp.eval_thr, seq_id_thr, aln_len_thr, sp.cov_mode, sp.cov_thr) {
+                    results.push(r1);
+                    passed += 1;
+                    rejected = 0;
+                } else {
+                    rejected += 1;
+                }
+                hi += 2;
+                continue;
+            }
+        }
+        let mut r = mt.sw_result_hint(tseq, ti as u32, sp, is_identity, gw0);
         if is_identity {
             r.qcov = 1.0;
             r.dbcov = 1.0;
@@ -801,6 +1015,7 @@ fn align_query(
         } else {
             rejected += 1;
         }
+        hi += 1;
     }
     if p.alt_alignment > 0 {
         let first = results.len();

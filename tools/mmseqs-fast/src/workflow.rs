@@ -74,7 +74,7 @@ pub fn read_inputs_threads(paths: &[String], m: &SubMatrix, shuffle: bool, threa
         order.extend((s..n).step_by(32));
     }
     let file_of = order.iter().map(|&i| file_of[i]).collect();
-    Ok((db.permuted_threads(&order, threads), file_of))
+    Ok((db.into_permuted_threads(&order, m, threads), file_of))
 }
 
 /// Which workflow a parameter set is checked for.
