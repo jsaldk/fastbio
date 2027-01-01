@@ -80,6 +80,12 @@ int squidly_cpu_init(void) {
     return g_sgemm != NULL ? 1 : 0;
 }
 
+int squidly_cpu_openblas_active(void) {
+    ensure_init();
+    int ov = __atomic_load_n(&g_isa_override, __ATOMIC_ACQUIRE);
+    return (ov < 0 && g_sgemm != NULL) ? 1 : 0;
+}
+
 void squidly_cpu_set_isa_override(int mode) {
     ensure_init();
     __atomic_store_n(&g_isa_override, mode, __ATOMIC_RELEASE);

@@ -12,6 +12,9 @@ extern "C" {
  * Returns 1 if OpenBLAS was loaded, 0 if using built-in C kernels. */
 int squidly_cpu_init(void);
 
+/* Returns 1 when OpenBLAS is loaded and no SQUIDLY_ISA override is active. */
+int squidly_cpu_openblas_active(void);
+
 /* Active ISA dispatch level: 0 = scalar, 1 = avx2+fma, 2 = avx512f */
 int squidly_cpu_isa_level(void);
 

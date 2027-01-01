@@ -80,6 +80,7 @@ pub fn tokenize_esm2(seq: &str) -> Vec<i32> {
 
 extern "C" {
     pub fn squidly_cpu_init() -> c_int;
+    pub fn squidly_cpu_openblas_active() -> c_int;
     pub fn squidly_cpu_isa_level() -> c_int;
     pub fn squidly_cpu_set_isa_override(mode: c_int);
     pub fn squidly_cpu_sgemm_nt(
@@ -405,6 +406,66 @@ fn gemm_f16_nt_parallel(
     bias: &[f32],
 ) {
     use rayon::prelude::*;
+    if m == 0 || n == 0 {
+        return;
+    }
+    // Crossover: tiny token counts (m < 96) are B-bandwidth-bound so direct in-register F16C
+    // avoids writing an intermediate FP32 strip; for m >= 96 (typical enzymes/batches), strip
+    // FP16->FP32 + OpenBLAS SGEMM is compute-bound and 3.5x-4x faster.
+    let use_blas = m >= 96 && unsafe { squidly_cpu_openblas_active() != 0 };
+    if use_blas {
+        const N_CHUNK: usize = 128;
+        let n_chunks = n.div_ceil(N_CHUNK);
+        let c_ptr = SyncMutPtr(c.as_mut_ptr());
+        let run_chunk = |b_strip: &mut Vec<f32>, ci: usize| {
+            let n_start = ci * N_CHUNK;
+            let n_end = (n_start + N_CHUNK).min(n);
+            let n_len = n_end - n_start;
+            let elems = n_len * k;
+            if b_strip.len() < elems {
+                b_strip.resize(elems, 0.0f32);
+            }
+            unsafe {
+                squidly_cpu_f16_to_f32(
+                    b_f16.as_ptr().add(n_start * k),
+                    b_strip.as_mut_ptr(),
+                    elems,
+                );
+                let c_raw = c_ptr;
+                squidly_cpu_sgemm_nt(
+                    m as c_int,
+                    n_len as c_int,
+                    k as c_int,
+                    a.as_ptr(),
+                    k as c_int,
+                    b_strip.as_ptr(),
+                    k as c_int,
+                    c_raw.0.add(n_start),
+                    n as c_int,
+                );
+                let bias_sl = &bias[n_start..n_end];
+                for row in 0..m {
+                    let row_ptr = c_raw.0.add(row * n + n_start);
+                    let dst = std::slice::from_raw_parts_mut(row_ptr, n_len);
+                    for j in 0..n_len {
+                        dst[j] += bias_sl[j];
+                    }
+                }
+            }
+        };
+        if rayon::current_num_threads() <= 1 || n_chunks <= 1 {
+            let mut b_strip = Vec::new();
+            for ci in 0..n_chunks {
+                run_chunk(&mut b_strip, ci);
+            }
+        } else {
+            (0..n_chunks)
+                .into_par_iter()
+                .for_each_init(Vec::<f32>::new, |b_strip, ci| run_chunk(b_strip, ci));
+        }
+        return;
+    }
+
     const N_CHUNK: usize = 64;
     let n_chunks = n.div_ceil(N_CHUNK);
     if rayon::current_num_threads() <= 1 || n_chunks <= 1 {
@@ -615,7 +676,7 @@ impl<'a> CpuEsm2Engine<'a> {
         let use_par_attn = rayon::current_num_threads() > 1 && n_tasks > 1;
         let mut seq_scores = if use_par_attn { Vec::new() } else { vec![0.0f32; max_seq_len] };
 
-        for lw in &self.weights.layers {
+        for (li, lw) in self.weights.layers.iter().enumerate() {
             let attn_ln_w = self.weights.f32_slice(lw.attn_ln_w, d);
             let attn_ln_b = self.weights.f32_slice(lw.attn_ln_b, d);
             layernorm(&x, attn_ln_w, attn_ln_b, &mut norm);
@@ -628,43 +689,47 @@ impl<'a> CpuEsm2Engine<'a> {
             for si in 0..n_seqs {
                 let s0 = cu_seqlens[si];
                 let s_len = cu_seqlens[si + 1] - s0;
-                for pos in 0..s_len {
-                    let row = &mut qkv[(s0 + pos) * 3 * d..(s0 + pos + 1) * 3 * d];
-                    let c_row = &rope_cos[pos * half_d..(pos + 1) * half_d];
-                    let s_row = &rope_sin[pos * half_d..(pos + 1) * half_d];
-                    for hi in 0..h {
-                        for di in 0..half_d {
-                            let i0 = hi * hd + di;
-                            let i1 = i0 + half_d;
-                            let cv = c_row[di];
-                            let sv = s_row[di];
+                qkv[s0 * 3 * d..(s0 + s_len) * 3 * d]
+                    .par_chunks_mut(3 * d)
+                    .enumerate()
+                    .for_each(|(pos, row)| {
+                        let c_row = &rope_cos[pos * half_d..(pos + 1) * half_d];
+                        let s_row = &rope_sin[pos * half_d..(pos + 1) * half_d];
+                        for hi in 0..h {
+                            for di in 0..half_d {
+                                let i0 = hi * hd + di;
+                                let i1 = i0 + half_d;
+                                let cv = c_row[di];
+                                let sv = s_row[di];
 
-                            let q0 = row[i0] * q_scale;
-                            let q1 = row[i1] * q_scale;
-                            row[i0] = q0 * cv - q1 * sv;
-                            row[i1] = q1 * cv + q0 * sv;
+                                let q0 = row[i0] * q_scale;
+                                let q1 = row[i1] * q_scale;
+                                row[i0] = q0 * cv - q1 * sv;
+                                row[i1] = q1 * cv + q0 * sv;
 
-                            let k0 = row[d + i0];
-                            let k1 = row[d + i1];
-                            row[d + i0] = k0 * cv - k1 * sv;
-                            row[d + i1] = k1 * cv + k0 * sv;
+                                let k0 = row[d + i0];
+                                let k1 = row[d + i1];
+                                row[d + i0] = k0 * cv - k1 * sv;
+                                row[d + i1] = k1 * cv + k0 * sv;
+                            }
                         }
-                    }
-                }
+                    });
             }
 
-            // Multi-head attention (per sequence, SIMD dot + axpy)
+            // Multi-head attention (per sequence, SIMD dot + axpy with reused scores buffer)
             if use_par_attn {
                 let attn_ptr = SyncMutPtr(attn_out.as_mut_ptr());
                 let qkv_ref = &qkv;
                 let cu_ref = &cu_seqlens;
-                (0..n_tasks).into_par_iter().for_each(|task| {
+                (0..n_tasks).into_par_iter().for_each_init(Vec::<f32>::new, |scores, task| {
                     let si = task / h;
                     let hi = task % h;
                     let s0 = cu_ref[si];
                     let s_len = cu_ref[si + 1] - s0;
                     let h_off = hi * hd;
-                    let mut scores = vec![0.0f32; s_len];
+                    if scores.len() < s_len {
+                        scores.resize(s_len, 0.0f32);
+                    }
                     let o_base = attn_ptr;
                     for qi in 0..s_len {
                         let q_ptr = unsafe { qkv_ref.as_ptr().add((s0 + qi) * 3 * d + h_off) };
@@ -736,9 +801,13 @@ impl<'a> CpuEsm2Engine<'a> {
             // O projection + bias + residual
             let o_b = self.weights.f32_slice(lw.o_b, d);
             linear_nt_bias(t_total, d, d, &attn_out, lw.o_w, o_b, &mut delta, &mut w_buf);
-            for i in 0..x.len() {
-                x[i] += delta[i];
-            }
+            x.par_chunks_mut(d)
+                .zip(delta.par_chunks(d))
+                .for_each(|(xr, dr)| {
+                    for j in 0..d {
+                        xr[j] += dr[j];
+                    }
+                });
 
             // FFN LayerNorm
             let ffn_ln_w = self.weights.f32_slice(lw.ffn_ln_w, d);
@@ -753,8 +822,18 @@ impl<'a> CpuEsm2Engine<'a> {
             // FC2 + bias + residual
             let fc2_b = self.weights.f32_slice(lw.fc2_b, d);
             linear_nt_bias(t_total, d, d_ff, &ffn, lw.fc2_w, fc2_b, &mut delta, &mut w_buf);
-            for i in 0..x.len() {
-                x[i] += delta[i];
+            x.par_chunks_mut(d)
+                .zip(delta.par_chunks(d))
+                .for_each(|(xr, dr)| {
+                    for j in 0..d {
+                        xr[j] += dr[j];
+                    }
+                });
+
+            if t_total >= 96 {
+                if let Some(&(lo, hi)) = self.weights.layer_byte_ranges.get(li) {
+                    self.weights.release_range(lo, hi);
+                }
             }
         }
 
