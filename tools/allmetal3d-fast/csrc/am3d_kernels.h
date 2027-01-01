@@ -36,6 +36,16 @@ typedef struct {
 void am3d_sgemm_avx2(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate);
 void am3d_sgemm_avx512(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate);
 void am3d_sgemm_avx2_p(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate, float* packed_b);
+void am3d_sgemm_avx2_multi_kd(
+    int M, int N, int K,
+    int n_kd,
+    const float* const* As, int lda,
+    const float* B, int ldb,
+    float* const* Cs, int ldc,
+    const int* accs,
+    float* packed_b
+);
+void am3d_fft64_x8_avx2(float re[64][8], float im[64][8], const float* tw_re, const float* tw_im, int dir);
 void am3d_sgemm_avx512_p(int M, int N, int K, const float* A, int lda, const float* B, int ldb, float* C, int ldc, int accumulate, float* packed_b);
 void am3d_cgemv_f_avx2(const float* W_hat, const float* X_hat, float* Y_hat, int F);
 void am3d_cgemv_f_avx512(const float* W_hat, const float* X_hat, float* Y_hat, int F);

@@ -527,16 +527,47 @@ fn run() -> Result<(), String> {
                     return Err(format!("CUDA IdentityModel failed (rc={rc})"));
                 }
             } else {
-                for s in 0..sites.len() {
-                    unsafe {
-                        am3d_cpu_id_forward_site(
-                            &id_w,
-                            id_voxels[s * BOX_FLOATS..(s + 1) * BOX_FLOATS].as_ptr(),
-                            site_probs[s],
-                            id_out[s * 6..(s + 1) * 6].as_mut_ptr(),
-                            geo_out[s * 7..(s + 1) * 7].as_mut_ptr(),
-                        );
+                let n_sites = sites.len();
+                let nt = args.threads.max(1).min(n_sites);
+                if nt <= 1 {
+                    for s in 0..n_sites {
+                        unsafe {
+                            am3d_cpu_id_forward_site(
+                                &id_w,
+                                id_voxels[s * BOX_FLOATS..(s + 1) * BOX_FLOATS].as_ptr(),
+                                site_probs[s],
+                                id_out[s * 6..(s + 1) * 6].as_mut_ptr(),
+                                geo_out[s * 7..(s + 1) * 7].as_mut_ptr(),
+                            );
+                        }
                     }
+                } else {
+                    let id_w_addr = (&id_w as *const Am3dIdentityWeights) as usize;
+                    let id_out_addr = id_out.as_mut_ptr() as usize;
+                    let geo_out_addr = geo_out.as_mut_ptr() as usize;
+                    let next_site = AtomicUsize::new(0);
+                    let vox_ref = &id_voxels;
+                    let probs_ref = &site_probs;
+                    thread::scope(|sc| {
+                        for _ in 0..nt {
+                            let next_ref = &next_site;
+                            sc.spawn(move || loop {
+                                let s = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if s >= n_sites {
+                                    break;
+                                }
+                                unsafe {
+                                    am3d_cpu_id_forward_site(
+                                        id_w_addr as *const Am3dIdentityWeights,
+                                        vox_ref[s * BOX_FLOATS..(s + 1) * BOX_FLOATS].as_ptr(),
+                                        probs_ref[s],
+                                        (id_out_addr as *mut f32).add(s * 6),
+                                        (geo_out_addr as *mut f32).add(s * 7),
+                                    );
+                                }
+                            });
+                        }
+                    });
                 }
             }
 
