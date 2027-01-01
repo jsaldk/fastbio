@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 use topology::Topology;
-use trajectory::{NetCdfStream, Trajectory};
+use trajectory::{Trajectory, TrajectoryStream};
 
 fn print_usage() {
     println!("|------------------------------------------------------------------------------------------------------------|");
@@ -366,7 +366,7 @@ fn main() {
 
     let use_cpu_stream = !(want_gpu && gpu.is_some());
     let stream_opt = if use_cpu_stream {
-        NetCdfStream::open(&cli.nc, keep_mask.as_deref()).unwrap_or_else(|e| {
+        TrajectoryStream::open(&cli.nc, keep_mask.as_deref()).unwrap_or_else(|e| {
             eprintln!("Trajectory error: {}", e);
             process::exit(1);
         })
@@ -495,6 +495,7 @@ fn main() {
         &results.component_names,
         &results.fields,
         cli.format,
+        cli.threads,
     )
     .unwrap_or_else(|e| {
         eprintln!("Output error: {}", e);
@@ -508,6 +509,7 @@ fn main() {
             &results.component_names,
             energies,
             cli.format,
+            cli.threads,
         )
         .unwrap_or_else(|e| {
             eprintln!("Energy output error: {}", e);
@@ -603,5 +605,144 @@ mod tests {
         assert_eq!(mask, vec![false, true, true, true]);
         assert_eq!(topo.n_atoms(), 3);
         assert_eq!(topo.atom_names, vec!["H1", "H2", "EPW"]);
+    }
+
+    fn write_test_dcd(path: &std::path::Path, n_atoms: usize, n_frames: usize, with_uc: bool, big_endian: bool) {
+        use std::io::Write;
+        let enc_u32 = |v: u32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+        let enc_f32 = |v: f32| if big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&enc_u32(84));
+        buf.extend_from_slice(b"CORD");
+        for i in 0..20usize {
+            let val = if i == 10 && with_uc { 1u32 } else if i == 0 { n_frames as u32 } else { 0u32 };
+            buf.extend_from_slice(&enc_u32(val));
+        }
+        buf.extend_from_slice(&enc_u32(84));
+        // Title block
+        let title = b"TEST DCD";
+        buf.extend_from_slice(&enc_u32(title.len() as u32));
+        buf.extend_from_slice(title);
+        buf.extend_from_slice(&enc_u32(title.len() as u32));
+        // Natoms block
+        buf.extend_from_slice(&enc_u32(4));
+        buf.extend_from_slice(&enc_u32(n_atoms as u32));
+        buf.extend_from_slice(&enc_u32(4));
+        for f in 0..n_frames {
+            if with_uc {
+                buf.extend_from_slice(&enc_u32(48));
+                buf.extend_from_slice(&[0u8; 48]);
+                buf.extend_from_slice(&enc_u32(48));
+            }
+            for axis in 0..3 {
+                buf.extend_from_slice(&enc_u32((n_atoms * 4) as u32));
+                for a in 0..n_atoms {
+                    let v = (f as f32) * 0.25 + (a as f32) * 1.1 + (axis as f32) * 3.5;
+                    buf.extend_from_slice(&enc_f32(v));
+                }
+                buf.extend_from_slice(&enc_u32((n_atoms * 4) as u32));
+            }
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&buf).unwrap();
+    }
+
+    #[test]
+    fn test_dcd_stream_matches_in_memory_and_fails_on_truncation() {
+        let dir = std::env::temp_dir().join(format!("ft_dcd_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for &(with_uc, big_endian) in &[(false, false), (true, false), (false, true)] {
+            let p = dir.join(format!("t_{}_{}.dcd", with_uc as u8, big_endian as u8));
+            write_test_dcd(&p, 19, 11, with_uc, big_endian);
+            let mask: Vec<bool> = (0..19).map(|i| i % 4 != 3).collect();
+            for km in [None, Some(mask.as_slice())] {
+                let traj = Trajectory::load(&p, km, 1).unwrap();
+                let stream = TrajectoryStream::open(&p, km).unwrap().expect("expected DcdStream");
+                assert_eq!(stream.n_frames(), traj.frames.len());
+                assert_eq!(stream.n_atoms(), traj.n_atoms);
+                let mut raw = Vec::new();
+                let mut fr = Frame { xs: vec![], ys: vec![], zs: vec![] };
+                for f in 0..stream.n_frames() {
+                    stream.read_frame_into(f, &mut raw, &mut fr).unwrap();
+                    assert_eq!(fr.xs, traj.frames[f].xs);
+                    assert_eq!(fr.ys, traj.frames[f].ys);
+                    assert_eq!(fr.zs, traj.frames[f].zs);
+                }
+            }
+        }
+        // Truncated DCD must fail closed
+        let bad = dir.join("trunc.dcd");
+        write_test_dcd(&bad, 19, 5, false, false);
+        let bytes = std::fs::read(&bad).unwrap();
+        std::fs::write(&bad, &bytes[..bytes.len() - 16]).unwrap();
+        assert!(TrajectoryStream::open(&bad, None).is_err(), "truncated DCD must error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_netcdf3_ssse3_decode_matches_scalar() {
+        let dir = std::env::temp_dir().join(format!("ft_nc_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.nc");
+        // Minimal valid NetCDF3 Classic file with coordinates(frame=3, atom=17, spatial=3) float32
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"CDF\x01");
+        buf.extend_from_slice(&3u32.to_be_bytes()); // numrecs
+        // dims (tag 10, count 3)
+        buf.extend_from_slice(&10u32.to_be_bytes());
+        buf.extend_from_slice(&3u32.to_be_bytes());
+        for (name, len) in [("frame", 0u32), ("atom", 17u32), ("spatial", 3u32)] {
+            buf.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            while buf.len() % 4 != 0 { buf.push(0); }
+            buf.extend_from_slice(&len.to_be_bytes());
+        }
+        // global attrs absent
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        // vars (tag 11, count 1)
+        buf.extend_from_slice(&11u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        let vname = b"coordinates";
+        buf.extend_from_slice(&(vname.len() as u32).to_be_bytes());
+        buf.extend_from_slice(vname);
+        while buf.len() % 4 != 0 { buf.push(0); }
+        buf.extend_from_slice(&3u32.to_be_bytes()); // ndims
+        for d in [0u32, 1, 2] { buf.extend_from_slice(&d.to_be_bytes()); }
+        buf.extend_from_slice(&0u32.to_be_bytes()); // var attrs absent
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&5u32.to_be_bytes()); // NC_FLOAT
+        let vsize = (17 * 3 * 4) as u32;
+        buf.extend_from_slice(&vsize.to_be_bytes());
+        let begin_pos = buf.len();
+        buf.extend_from_slice(&0u32.to_be_bytes()); // placeholder begin
+        let begin = buf.len() as u32;
+        buf[begin_pos..begin_pos + 4].copy_from_slice(&begin.to_be_bytes());
+        for f in 0..3usize {
+            for a in 0..17usize {
+                let x = (f * 100 + a) as f32 * 0.5 - 3.25;
+                let y = (f * 100 + a) as f32 * -0.75 + 1.5;
+                let z = (f * 100 + a) as f32 * 0.125 + 9.0;
+                buf.extend_from_slice(&x.to_be_bytes());
+                buf.extend_from_slice(&y.to_be_bytes());
+                buf.extend_from_slice(&z.to_be_bytes());
+            }
+        }
+        std::fs::write(&p, &buf).unwrap();
+        let stream = TrajectoryStream::open(&p, None).unwrap().expect("expected NetCdfStream");
+        let mut raw = Vec::new();
+        let mut fr = Frame { xs: vec![], ys: vec![], zs: vec![] };
+        for f in 0..3usize {
+            stream.read_frame_into(f, &mut raw, &mut fr).unwrap();
+            for a in 0..17usize {
+                let x = (f * 100 + a) as f32 * 0.5 - 3.25;
+                let y = (f * 100 + a) as f32 * -0.75 + 1.5;
+                let z = (f * 100 + a) as f32 * 0.125 + 9.0;
+                assert_eq!(fr.xs[a].to_bits(), x.to_bits());
+                assert_eq!(fr.ys[a].to_bits(), y.to_bits());
+                assert_eq!(fr.zs[a].to_bits(), z.to_bits());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
