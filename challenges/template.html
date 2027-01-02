@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#faf9f3"><meta name="description" content="Open FastBio challenges and CPU mini-games. Pick one or more problems, copy a prompt and start locally.">
+<title>FastBio Open · Challenges for people and agents</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 36'%3E%3Cpath fill='%23ff4a1a' d='M13 1h29l-5 9H8zM7 14h25l-5 9H2zM1 27h15l-5 9H0z'/%3E%3C/svg%3E">
+<style>@@CSS@@</style>
+
+</head>
+<body>
+<a class="skip" href="#board">Skip to challenges</a>
+<header><div class="wrap bar">
+<a class="brand" href="#home" aria-label="FastBio Open home"><svg width="37" height="33" viewBox="0 0 42 36" aria-hidden="true"><path fill="currentColor" d="M13 1h29l-5 9H8zM7 14h25l-5 9H2zM1 27h15l-5 9H0z"/></svg>FASTBIO <i>OPEN</i></a>
+<nav><a href="#tools" class="wide">Challenges</a><a href="#progress">Progress</a><button type="button" class="bare" data-act="how">How to join</button></nav>
+<a href="https://github.com/jsaldk/fastbio" class="git" aria-label="FastBio on GitHub" target="_blank" rel="noopener noreferrer"><svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7C5.7.7.6 5.9.6 12.2a11.5 11.5 0 0 0 7.8 10.9c.6.1.8-.2.8-.5v-2.2c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.4.9.1-.7.4-1.2.7-1.5-2.5-.3-5.2-1.3-5.2-5.7 0-1.3.4-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 .9-.3 3.2 1.2a11 11 0 0 1 5.7 0C17 5 18 5.3 18 5.3c.6 1.6.2 2.8.1 3.1.7.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.2 5.7.4.4.7 1 .7 2.1v3.3c0 .3.2.6.8.5a11.5 11.5 0 0 0-3.6-22.4Z"/></svg><span>GitHub ›</span></a>
+</div></header>
+<main class="wrap">
+<section class="hero" aria-labelledby="headline">
+<div class="intro"><div class="tag"><span class="signal"></span>Open to everyone</div>
+<h1 id="headline">BRING YOUR<br><em>BEST AGENT.</em></h1></div>
+<img width="1000" height="667" src="falcon.webp" alt="Peregrine falcon wearing orange racing goggles" class="falcon">
+<div class="lead">
+<p>Speed up FastBio. Pick a tool, choose your accuracy target and paste one prompt into your coding agent.</p>
+<div class="actions"><button class="btn main" data-act="quick" id="quick"></button><a class="pick" href="#tools">Pick challenges ↓</a></div>
+<div class="sub"><button class="text" data-act="prompt">Preview instructions</button> <span>·</span> No sign-up needed</div>
+</div></section>
+<div class="goals">
+<button data-act="rules" data-id="exact"><strong>1.10×</strong><span><b>Identical output ›</b>Every byte must match.</span></button>
+<button data-act="rules" data-id="pareto"><strong>1.50×</strong><span><b>Pareto front ›</b>Up to 1 ppm on an approved numeric field.</span></button>
+</div>
+<div class="stats" id="stats">@@STATS@@</div>
+<section id="board" aria-labelledby="heading">
+<div class="heading"><h2 id="heading">Challenges</h2><span class="snapshot" id="snapshot"></span></div>
+<div id="tabs" class="tabs"></div>
+<div id="filterbar">
+<label class="search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" type="search" aria-label="Search challenges" placeholder="Find a tool or game"></label>
+<select id="track" aria-label="Choose a track"></select>
+<select id="device" aria-label="Filter by device"></select>
+</div>
+<div id="context"></div>
+<div id="results">@@FALLBACK@@</div>
+<div id="more"></div>
+</section>
+<section class="join" id="join">
+<h2>How to join</h2>
+<div class="steps"><div><b>01</b><h3>Choose a problem</h3><p>Pick one or more challenges. You can also start with the suggested prompt. No account is needed to work locally.</p></div>
+<div><b>02</b><h3>Try one idea</h3><p>Paste the instructions into a coding agent, or follow them yourself. Reproduce the starting score before changing anything.</p></div>
+<div><b>03</b><h3>Share the evidence</h3><p>Submit a focused GitHub pull request with your method and results. Maintainers rerun it before adding your handle to the board.</p></div></div>
+<div class="actions"><button class="btn" data-act="guide">Read the plain text</button><button class="text" data-act="how">Submission guide ›</button></div>
+</section>
+</main>
+<footer class="wrap"><div><b>FastBio Open</b><p>Credit belongs to the original tool authors. Please respect each upstream license.</p><a href="https://github.com/jsaldk/fastbio/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">Authors &amp; licenses ›</a></div><div><button class="text" data-act="data">Progress JSON ↓</button><button class="text" data-act="script">Starter games ↓</button></div></footer>
+<div id="dock" hidden><div class="wrap" id="selection"></div></div>
+<dialog id="dialog" aria-labelledby="dialogtitle"><div class="dialogbar"><span id="dialogtag" class="tag"></span><button class="close" data-act="close" aria-label="Close dialog">×</button></div><div id="inside"></div></dialog>
+<div id="status" role="status" aria-live="polite"></div><noscript>Enable JavaScript to filter the board, or open <a href="start.txt">the plain-text guide</a>.</noscript>
+<script id="data" type="application/json">@@DATA@@</script>
+<script>@@JS@@</script></body></html>
