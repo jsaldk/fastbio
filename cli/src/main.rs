@@ -2727,7 +2727,16 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
 }
 
 fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
+    locate_binary_in(tool, env::current_exe().ok().as_deref(), find_repo_root, find_in_path)
+}
+
+fn locate_binary_in(
+    tool: &ToolSpec,
+    exe: Option<&Path>,
+    root_dir: impl FnOnce() -> Option<PathBuf>,
+    on_path: impl FnOnce(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(exe) = exe {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(tool.bin);
             if sibling.is_file() {
@@ -2735,7 +2744,7 @@ fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(root) = find_repo_root() {
+    if let Some(root) = root_dir() {
         let dist = root.join("dist").join("bin").join(tool.bin);
         if dist.is_file() {
             return Some(dist);
@@ -2749,10 +2758,18 @@ fn locate_tool_binary(tool: &ToolSpec) -> Option<PathBuf> {
             return Some(target);
         }
     }
-    find_in_path(tool.bin)
+    on_path(tool.bin)
 }
 
 fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
+    locate_cuda_in(tool, bin_path, find_repo_root)
+}
+
+fn locate_cuda_in(
+    tool: &ToolSpec,
+    bin_path: Option<&Path>,
+    root_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if tool.cuda_so.is_empty() {
         return None;
     }
@@ -2770,7 +2787,7 @@ fn locate_cuda_so(tool: &ToolSpec, bin_path: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(root) = find_repo_root() {
+    if let Some(root) = root_dir() {
         for name in [tool.cuda_so, cu13.as_str(), cu12.as_str()] {
             let c = root.join("dist").join("bin").join(name);
             if c.is_file() {
@@ -2818,6 +2835,40 @@ fn cmd_help(show_all: bool) {
     println!("  fastbio enzymm -i protein.pdb -o hits.tsv");
 }
 
+// Keep discovery state local to one listing. Never reuse paths across executions.
+#[cfg(feature = "catalog-snapshot")]
+#[derive(Default)]
+struct CatalogSnapshot {
+    exe: Option<PathBuf>,
+    root: std::cell::OnceCell<Option<PathBuf>>,
+    dirs: std::cell::OnceCell<Vec<PathBuf>>,
+}
+
+#[cfg(feature = "catalog-snapshot")]
+impl CatalogSnapshot {
+    fn locate(&self, tool: &ToolSpec) -> (Option<PathBuf>, Option<PathBuf>) {
+        let root = || self.root.get_or_init(find_repo_root).clone();
+        let on_path = |bin: &str| {
+            let dirs = self.dirs.get_or_init(|| {
+                let Some(path) = env::var_os("PATH") else { return Vec::new() };
+                let mut seen = std::collections::BTreeSet::new();
+                env::split_paths(&path)
+                    .filter(|dir| seen.insert(dir.as_os_str().to_owned()))
+                    .filter(|dir| {
+                        // An empty PATH component denotes the current working directory.
+                        dir.as_os_str().is_empty() || dir.is_dir()
+                    })
+                    .collect()
+            });
+            dirs.iter().map(|dir| dir.join(bin)).find(|p| p.is_file())
+        };
+        let bin = locate_binary_in(tool, self.exe.as_deref(), root, on_path);
+        // Missing binaries always render as "not built", regardless of libraries.
+        let cuda = bin.as_deref().and_then(|p| locate_cuda_in(tool, Some(p), root));
+        (bin, cuda)
+    }
+}
+
 fn cmd_list(show_all: bool) {
     println!(
         "{}",
@@ -2837,9 +2888,20 @@ fn cmd_list(show_all: bool) {
         "---------------------------",
         "------------------------------"
     );
+    #[cfg(feature = "catalog-snapshot")]
+    let snapshot = CatalogSnapshot {
+        exe: env::current_exe().ok(),
+        ..Default::default()
+    };
     for t in catalog(show_all) {
-        let bin = locate_tool_binary(t);
-        let cuda = locate_cuda_so(t, bin.as_deref());
+        #[cfg(feature = "catalog-snapshot")]
+        let (bin, cuda) = snapshot.locate(t);
+        #[cfg(not(feature = "catalog-snapshot"))]
+        let (bin, cuda) = {
+            let bin = locate_tool_binary(t);
+            let cuda = locate_cuda_so(t, bin.as_deref());
+            (bin, cuda)
+        };
         let status_plain = match (&bin, &cuda) {
             (Some(_), Some(_)) => "gpu+cpu",
             (Some(_), None) => "cpu",
@@ -3447,6 +3509,20 @@ mod tests {
         assert_eq!(find_tool("dssp").unwrap().bin, "mkdssp-fast");
         for t in TOOLS.iter().filter(|t| t.name != "dssp-fast") {
             assert_eq!(t.bin, t.name);
+        }
+    }
+
+    #[cfg(feature = "catalog-snapshot")]
+    #[test]
+    fn listing_matches_individual_queries() {
+        let snapshot = CatalogSnapshot {
+            exe: env::current_exe().ok(),
+            ..Default::default()
+        };
+        for t in catalog(true) {
+            let bin = locate_tool_binary(t);
+            let cuda = bin.as_deref().and_then(|p| locate_cuda_so(t, Some(p)));
+            assert_eq!(snapshot.locate(t), (bin, cuda), "{}", t.name);
         }
     }
 
