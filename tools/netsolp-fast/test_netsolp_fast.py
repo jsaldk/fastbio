@@ -52,6 +52,17 @@ class NetsolpFastTest(unittest.TestCase):
         self.assertEqual(int(lut[ord("L")]), 4)
         self.assertEqual(self.mod.make_batches(self.mod.np.array([10, 20, 30]), 64, 8), [(0, 2), (2, 3)])
 
+    def test_lazy_cli_imports(self):
+        import subprocess
+        code = (
+            "import importlib.util, sys; "
+            f"spec = importlib.util.spec_from_file_location('ns_lazy', {str(HERE / 'netsolp_fast.py')!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "assert 'torch' not in sys.modules and 'numpy' not in sys.modules"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

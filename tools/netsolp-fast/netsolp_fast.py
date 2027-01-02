@@ -28,11 +28,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
 MAX_LEN = 1022
 EMBED_DIM = 1280
 NUM_LAYERS = 33
@@ -52,15 +47,24 @@ TOKEN_TO_IDX = {
     "O": 28, ".": 29, "-": 30,
 }
 
-_NP_DTYPES = {
-    1: np.float32,
-    2: np.uint8,
-    3: np.int8,
-    6: np.int32,
-    7: np.int64,
-    10: np.float16,
-    11: np.float64,
-}
+_NP_DTYPES_CACHE: dict[int, object] | None = None
+_NETSOLP_CLS: type | None = None
+
+
+def _get_np_dtypes():
+    global _NP_DTYPES_CACHE
+    if _NP_DTYPES_CACHE is None:
+        import numpy as np
+        _NP_DTYPES_CACHE = {
+            1: np.float32,
+            2: np.uint8,
+            3: np.int8,
+            6: np.int32,
+            7: np.int64,
+            10: np.float16,
+            11: np.float64,
+        }
+    return _NP_DTYPES_CACHE
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +155,9 @@ def _parse_tensor_proto(buf: memoryview, start: int, end: int) -> tuple[str, np.
         elif f == 9:  # raw_data
             raw_span = v
 
-    np_dtype = _NP_DTYPES.get(dtype_code)
+    import numpy as np
+
+    np_dtype = _get_np_dtypes().get(dtype_code)
     if np_dtype is None:
         return name, np.empty(0, dtype=np.float32)
 
@@ -231,170 +237,210 @@ class _LayerWeights:
             setattr(self, k, v)
 
 
-class NetSolPESM1b(nn.Module):
-    """Exact dequantized ESM-1b + linear classification head loaded from a NetSolP quantized ONNX."""
+def _get_netsolp_cls() -> type:
+    global _NETSOLP_CLS
+    if _NETSOLP_CLS is not None:
+        return _NETSOLP_CLS
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
 
-    def __init__(self, onnx_path: Path, device: torch.device, dtype: torch.dtype):
-        super().__init__()
-        self.device = device
-        self.dtype = dtype
-        nodes, inits = _parse_onnx_graph(onnx_path)
+    class NetSolPESM1b(nn.Module):
+        """Exact dequantized ESM-1b + linear classification head loaded from a NetSolP quantized ONNX."""
 
-        producer = {out: node for node in nodes for out in node[3]}
-        consumers: dict[str, list[tuple[str, str, list[str], list[str]]]] = {}
-        for node in nodes:
-            for inp in node[2]:
-                consumers.setdefault(inp, []).append(node)
+        def __init__(self, onnx_path: Path, device: torch.device, dtype: torch.dtype):
+            super().__init__()
+            self.device = device
+            self.dtype = dtype
+            nodes, inits = _parse_onnx_graph(onnx_path)
 
-        def deq(w_name: str, s_name: str, zp_name: str, transpose: bool = False, out_dtype: torch.dtype = dtype) -> torch.Tensor:
-            w_np = inits[w_name]
-            scale = float(inits[s_name].reshape(()))
-            zp = float(inits[zp_name].reshape(()))
-            t = torch.from_numpy(np.array(w_np, copy=True)).to(device)
-            t = (t.float() - zp) * scale
-            if transpose:
-                t = t.t().contiguous()
-            return t.to(out_dtype)
+            producer = {out: node for node in nodes for out in node[3]}
+            consumers: dict[str, list[tuple[str, str, list[str], list[str]]]] = {}
+            for node in nodes:
+                for inp in node[2]:
+                    consumers.setdefault(inp, []).append(node)
 
-        def f32(name: str, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
-            return torch.from_numpy(np.array(inits[name], copy=True)).to(device=device, dtype=out_dtype)
+            def deq(w_name: str, s_name: str, zp_name: str, transpose: bool = False, out_dtype: torch.dtype = dtype) -> torch.Tensor:
+                w_np = inits[w_name]
+                scale = float(inits[s_name].reshape(()))
+                zp = float(inits[zp_name].reshape(()))
+                t = torch.from_numpy(np.array(w_np, copy=True)).to(device)
+                t = (t.float() - zp) * scale
+                if transpose:
+                    t = t.t().contiguous()
+                return t.to(out_dtype)
 
-        self.embed_tokens = deq(
-            "model.embed_tokens.weight_quantized",
-            "model.embed_tokens.weight_scale",
-            "model.embed_tokens.weight_zero_point",
-            transpose=False,
-            out_dtype=torch.float32,
-        )
-        self.embed_positions = deq(
-            "model.embed_positions.weight_quantized",
-            "model.embed_positions.weight_scale",
-            "model.embed_positions.weight_zero_point",
-            transpose=False,
-            out_dtype=torch.float32,
-        )
-        self.emb_ln_before_w = f32("model.emb_layer_norm_before.weight")
-        self.emb_ln_before_b = f32("model.emb_layer_norm_before.bias")
-        self.emb_ln_after_w = f32("model.emb_layer_norm_after.weight")
-        self.emb_ln_after_b = f32("model.emb_layer_norm_after.bias")
-        self.clf_w = f32("clf_head.weight")
-        self.clf_b = f32("clf_head.bias")
+            def f32(name: str, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+                return torch.from_numpy(np.array(inits[name], copy=True)).to(device=device, dtype=out_dtype)
 
-        # Collect the 198 weight MatMulInteger nodes (6 per transformer layer: Q, K, V, out, fc1, fc2)
-        weight_mms = [n for n in nodes if n[0] == "MatMulInteger" and n[2][1] in inits]
-        if len(weight_mms) != NUM_LAYERS * 6:
-            raise ValueError(f"expected {NUM_LAYERS * 6} weight MatMulInteger nodes, found {len(weight_mms)} in {onnx_path}")
+            self.embed_tokens = deq(
+                "model.embed_tokens.weight_quantized",
+                "model.embed_tokens.weight_scale",
+                "model.embed_tokens.weight_zero_point",
+                transpose=False,
+                out_dtype=torch.float32,
+            )
+            self.embed_positions = deq(
+                "model.embed_positions.weight_quantized",
+                "model.embed_positions.weight_scale",
+                "model.embed_positions.weight_zero_point",
+                transpose=False,
+                out_dtype=torch.float32,
+            )
+            self.emb_ln_before_w = f32("model.emb_layer_norm_before.weight")
+            self.emb_ln_before_b = f32("model.emb_layer_norm_before.bias")
+            self.emb_ln_after_w = f32("model.emb_layer_norm_after.weight")
+            self.emb_ln_after_b = f32("model.emb_layer_norm_after.bias")
+            self.clf_w = f32("clf_head.weight")
+            self.clf_b = f32("clf_head.bias")
 
-        def _find_qkv_bias(mm_node) -> str:
-            # Trace MatMulInteger -> Cast -> Mul -> Add(out, Slice(in_proj_bias, ...))
-            cur = mm_node[3][0]
-            for _ in range(5):
-                nxt = consumers.get(cur, [])
-                if not nxt:
-                    break
-                op, _, ins, outs = nxt[0]
-                if op == "Add":
-                    other = ins[1] if ins[0] == cur else ins[0]
-                    src = producer.get(other)
-                    if src and src[0] == "Slice" and src[2][0] in inits:
-                        return src[2][0]
-                    raise ValueError(f"unexpected QKV bias producer for {mm_node[1]}: {src}")
-                cur = outs[0]
-            raise ValueError(f"could not trace in_proj_bias from {mm_node[1]}")
+            # Collect the 198 weight MatMulInteger nodes (6 per transformer layer: Q, K, V, out, fc1, fc2)
+            weight_mms = [n for n in nodes if n[0] == "MatMulInteger" and n[2][1] in inits]
+            if len(weight_mms) != NUM_LAYERS * 6:
+                raise ValueError(f"expected {NUM_LAYERS * 6} weight MatMulInteger nodes, found {len(weight_mms)} in {onnx_path}")
 
-        def _mm_weight(mm_node) -> torch.Tensor:
-            w_name = mm_node[2][1]
-            zp_name = mm_node[2][3]
-            # Scale is the 2nd input of `<name>_scales_mul` or `<base>_scale`
-            base = w_name[:-len("_quantized")] if w_name.endswith("_quantized") else w_name
-            s_name = f"{base}_scale"
-            return deq(w_name, s_name, zp_name, transpose=True, out_dtype=dtype)
+            def _find_qkv_bias(mm_node) -> str:
+                # Trace MatMulInteger -> Cast -> Mul -> Add(out, Slice(in_proj_bias, ...))
+                cur = mm_node[3][0]
+                for _ in range(5):
+                    nxt = consumers.get(cur, [])
+                    if not nxt:
+                        break
+                    op, _, ins, outs = nxt[0]
+                    if op == "Add":
+                        other = ins[1] if ins[0] == cur else ins[0]
+                        src = producer.get(other)
+                        if src and src[0] == "Slice" and src[2][0] in inits:
+                            return src[2][0]
+                        raise ValueError(f"unexpected QKV bias producer for {mm_node[1]}: {src}")
+                    cur = outs[0]
+                raise ValueError(f"could not trace in_proj_bias from {mm_node[1]}")
 
-        self.layers: list[_LayerWeights] = []
-        for idx in range(NUM_LAYERS):
-            mm_q, mm_k, mm_v, mm_o, mm_1, mm_2 = weight_mms[idx * 6 : (idx + 1) * 6]
-            in_proj_bias_name = _find_qkv_bias(mm_q)
-            assert in_proj_bias_name == _find_qkv_bias(mm_k) == _find_qkv_bias(mm_v)
-            assert inits[in_proj_bias_name].shape == (3 * EMBED_DIM,)
+            def _mm_weight(mm_node) -> torch.Tensor:
+                w_name = mm_node[2][1]
+                zp_name = mm_node[2][3]
+                # Scale is the 2nd input of `<name>_scales_mul` or `<base>_scale`
+                base = w_name[:-len("_quantized")] if w_name.endswith("_quantized") else w_name
+                s_name = f"{base}_scale"
+                return deq(w_name, s_name, zp_name, transpose=True, out_dtype=dtype)
 
-            wq = _mm_weight(mm_q)
-            wk = _mm_weight(mm_k)
-            wv = _mm_weight(mm_v)
-            assert wq.shape == wk.shape == wv.shape == (EMBED_DIM, EMBED_DIM)
-            qkv_w = torch.cat((wq, wk, wv), dim=0).contiguous()
-            del wq, wk, wv
+            self.layers: list[_LayerWeights] = []
+            for idx in range(NUM_LAYERS):
+                mm_q, mm_k, mm_v, mm_o, mm_1, mm_2 = weight_mms[idx * 6 : (idx + 1) * 6]
+                in_proj_bias_name = _find_qkv_bias(mm_q)
+                assert in_proj_bias_name == _find_qkv_bias(mm_k) == _find_qkv_bias(mm_v)
+                assert inits[in_proj_bias_name].shape == (3 * EMBED_DIM,)
 
-            wo = _mm_weight(mm_o)
-            w1 = _mm_weight(mm_1)
-            w2 = _mm_weight(mm_2)
-            assert wo.shape == (EMBED_DIM, EMBED_DIM)
-            assert w1.shape == (4 * EMBED_DIM, EMBED_DIM)
-            assert w2.shape == (EMBED_DIM, 4 * EMBED_DIM)
+                wq = _mm_weight(mm_q)
+                wk = _mm_weight(mm_k)
+                wv = _mm_weight(mm_v)
+                assert wq.shape == wk.shape == wv.shape == (EMBED_DIM, EMBED_DIM)
+                qkv_w = torch.cat((wq, wk, wv), dim=0).contiguous()
+                del wq, wk, wv
 
-            pfx = f"model.layers.{idx}"
-            self.layers.append(_LayerWeights(
-                attn_ln_w=f32(f"{pfx}.self_attn_layer_norm.weight"),
-                attn_ln_b=f32(f"{pfx}.self_attn_layer_norm.bias"),
-                qkv_w=qkv_w,
-                qkv_b=f32(in_proj_bias_name, dtype),
-                out_w=wo,
-                out_b=f32(f"{pfx}.self_attn.out_proj.bias", dtype),
-                ffn_ln_w=f32(f"{pfx}.final_layer_norm.weight"),
-                ffn_ln_b=f32(f"{pfx}.final_layer_norm.bias"),
-                fc1_w=w1,
-                fc1_b=f32(f"{pfx}.fc1.bias", dtype),
-                fc2_w=w2,
-                fc2_b=f32(f"{pfx}.fc2.bias", dtype),
-            ))
+                wo = _mm_weight(mm_o)
+                w1 = _mm_weight(mm_1)
+                w2 = _mm_weight(mm_2)
+                assert wo.shape == (EMBED_DIM, EMBED_DIM)
+                assert w1.shape == (4 * EMBED_DIM, EMBED_DIM)
+                assert w2.shape == (EMBED_DIM, 4 * EMBED_DIM)
 
-        del nodes, inits
+                pfx = f"model.layers.{idx}"
+                self.layers.append(_LayerWeights(
+                    attn_ln_w=f32(f"{pfx}.self_attn_layer_norm.weight"),
+                    attn_ln_b=f32(f"{pfx}.self_attn_layer_norm.bias"),
+                    qkv_w=qkv_w,
+                    qkv_b=f32(in_proj_bias_name, dtype),
+                    out_w=wo,
+                    out_b=f32(f"{pfx}.self_attn.out_proj.bias", dtype),
+                    ffn_ln_w=f32(f"{pfx}.final_layer_norm.weight"),
+                    ffn_ln_b=f32(f"{pfx}.final_layer_norm.bias"),
+                    fc1_w=w1,
+                    fc1_b=f32(f"{pfx}.fc1.bias", dtype),
+                    fc2_w=w2,
+                    fc2_b=f32(f"{pfx}.fc2.bias", dtype),
+                ))
 
-    def forward(self, tokens: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        """tokens: (B, T) int64; lengths: (B,) int64. Returns sigmoid probabilities (B,) float32."""
-        bsz, width = tokens.shape
-        pad_mask = tokens.eq(PADDING_IDX)
-        non_pad = ~pad_mask
+            del nodes, inits
 
-        # Embeddings + ESM-1b token_dropout (exact match to ONNX nodes 0..33 where cls_idx=32 == mask_idx=32)
-        x = F.embedding(tokens, self.embed_tokens)
-        mask_tok = tokens.eq(CLS_IDX)
-        x = x.masked_fill(mask_tok.unsqueeze(-1), 0.0)
-        src_lengths = non_pad.sum(dim=-1).float().clamp(min=1.0)
-        mask_ratio = mask_tok.sum(dim=-1).float() / src_lengths
-        scale = 0.88 / (1.0 - mask_ratio).clamp(min=1e-6)
-        x = x * scale[:, None, None]
+        def forward(self, tokens: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+            """tokens: (B, T) int64; lengths: (B,) int64. Returns sigmoid probabilities (B,) float32."""
+            bsz, width = tokens.shape
+            pad_mask = tokens.eq(PADDING_IDX)
+            non_pad = ~pad_mask
 
-        # Learned positional embeddings (padding_idx=1 -> valid positions are 2, 3, ..., L+2)
-        non_pad_i = non_pad.to(torch.int64)
-        pos_idx = torch.cumsum(non_pad_i, dim=1) * non_pad_i + PADDING_IDX
-        x = x + F.embedding(pos_idx, self.embed_positions)
-        x = F.layer_norm(x, (EMBED_DIM,), self.emb_ln_before_w, self.emb_ln_before_b, eps=1e-5)
-        x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
+            # Embeddings + ESM-1b token_dropout (exact match to ONNX nodes 0..33 where cls_idx=32 == mask_idx=32)
+            x = F.embedding(tokens, self.embed_tokens)
+            mask_tok = tokens.eq(CLS_IDX)
+            x = x.masked_fill(mask_tok.unsqueeze(-1), 0.0)
+            src_lengths = non_pad.sum(dim=-1).float().clamp(min=1.0)
+            mask_ratio = mask_tok.sum(dim=-1).float() / src_lengths
+            scale = 0.88 / (1.0 - mask_ratio).clamp(min=1e-6)
+            x = x * scale[:, None, None]
 
-        # Proper attention padding mask (eliminates upstream ONNX batch-partner padding leakage)
-        has_pad = bool(pad_mask.any().item())
-        attn_mask = non_pad[:, None, None, :] if has_pad else None
+            # Learned positional embeddings (padding_idx=1 -> valid positions are 2, 3, ..., L+2)
+            non_pad_i = non_pad.to(torch.int64)
+            pos_idx = torch.cumsum(non_pad_i, dim=1) * non_pad_i + PADDING_IDX
+            x = x + F.embedding(pos_idx, self.embed_positions)
+            x = F.layer_norm(x, (EMBED_DIM,), self.emb_ln_before_w, self.emb_ln_before_b, eps=1e-5)
+            x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
 
-        # 33 Transformer layers: fp32 residual stream + LayerNorm, fp16/bf16 Linear + SDPA
-        for layer in self.layers:
-            h = F.layer_norm(x, (EMBED_DIM,), layer.attn_ln_w, layer.attn_ln_b, eps=1e-5).to(self.dtype)
-            qkv = F.linear(h, layer.qkv_w, layer.qkv_b).view(bsz, width, 3, NUM_HEADS, HEAD_DIM)
-            q = qkv[:, :, 0].transpose(1, 2)
-            k = qkv[:, :, 1].transpose(1, 2)
-            v = qkv[:, :, 2].transpose(1, 2)
-            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
-            attn_out = attn_out.transpose(1, 2).reshape(bsz, width, EMBED_DIM)
-            x = x + F.linear(attn_out, layer.out_w, layer.out_b).float()
+            # Proper attention padding mask (eliminates upstream ONNX batch-partner padding leakage)
+            has_pad = bool(pad_mask.any().item())
+            attn_mask = non_pad[:, None, None, :] if has_pad else None
 
-            h = F.layer_norm(x, (EMBED_DIM,), layer.ffn_ln_w, layer.ffn_ln_b, eps=1e-5).to(self.dtype)
-            h = F.gelu(F.linear(h, layer.fc1_w, layer.fc1_b), approximate="none")
-            x = x + F.linear(h, layer.fc2_w, layer.fc2_b).float()
+            # 33 Transformer layers: fp32 residual stream + LayerNorm, fp16/bf16 Linear + SDPA
+            for layer in self.layers:
+                h = F.layer_norm(x, (EMBED_DIM,), layer.attn_ln_w, layer.attn_ln_b, eps=1e-5).to(self.dtype)
+                qkv = F.linear(h, layer.qkv_w, layer.qkv_b).view(bsz, width, 3, NUM_HEADS, HEAD_DIM)
+                q = qkv[:, :, 0].transpose(1, 2)
+                k = qkv[:, :, 1].transpose(1, 2)
+                v = qkv[:, :, 2].transpose(1, 2)
+                attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+                attn_out = attn_out.transpose(1, 2).reshape(bsz, width, EMBED_DIM)
+                x = x + F.linear(attn_out, layer.out_w, layer.out_b).float()
 
-        x = F.layer_norm(x, (EMBED_DIM,), self.emb_ln_after_w, self.emb_ln_after_b, eps=1e-5)
-        pool_mask = non_pad & (~tokens.eq(CLS_IDX)) & (~tokens.eq(EOS_IDX))
-        x_mean = (x * pool_mask.unsqueeze(-1).float()).sum(dim=1) / lengths.unsqueeze(-1).float().clamp(min=1.0)
-        logits = F.linear(x_mean, self.clf_w, self.clf_b).squeeze(-1)
-        return torch.sigmoid(logits)
+                h = F.layer_norm(x, (EMBED_DIM,), layer.ffn_ln_w, layer.ffn_ln_b, eps=1e-5).to(self.dtype)
+                h = F.gelu(F.linear(h, layer.fc1_w, layer.fc1_b), approximate="none")
+                x = x + F.linear(h, layer.fc2_w, layer.fc2_b).float()
+
+            x = F.layer_norm(x, (EMBED_DIM,), self.emb_ln_after_w, self.emb_ln_after_b, eps=1e-5)
+            pool_mask = non_pad & (~tokens.eq(CLS_IDX)) & (~tokens.eq(EOS_IDX))
+            x_mean = (x * pool_mask.unsqueeze(-1).float()).sum(dim=1) / lengths.unsqueeze(-1).float().clamp(min=1.0)
+            logits = F.linear(x_mean, self.clf_w, self.clf_b).squeeze(-1)
+            return torch.sigmoid(logits)
+
+    _NETSOLP_CLS = NetSolPESM1b
+    return NetSolPESM1b
+
+
+def __getattr__(name: str):
+    if name == "NetSolPESM1b":
+        cls = _get_netsolp_cls()
+        globals()[name] = cls
+        return cls
+    if name == "_NP_DTYPES":
+        val = _get_np_dtypes()
+        globals()[name] = val
+        return val
+    if name == "np":
+        import numpy as np
+        globals()[name] = np
+        return np
+    if name == "torch":
+        import torch
+        globals()[name] = torch
+        return torch
+    if name == "nn":
+        import torch.nn as nn
+        globals()[name] = nn
+        return nn
+    if name == "F":
+        import torch.nn.functional as F
+        globals()[name] = F
+        return F
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +473,8 @@ def read_fasta(path: Path) -> tuple[list[str], list[str]]:
 
 
 def build_lut() -> np.ndarray:
+    import numpy as np
+
     lut = np.full(256, UNK_IDX, dtype=np.int64)
     for ch, idx in TOKEN_TO_IDX.items():
         lut[ord(ch)] = idx
@@ -455,8 +503,12 @@ def score_model(
     dtype: torch.dtype,
     label: str,
 ) -> tuple[np.ndarray, float, float]:
+    import numpy as np
+    import torch
+
+    netsolp_cls = _get_netsolp_cls()
     t0 = time.time()
-    model = NetSolPESM1b(onnx_path, device=device, dtype=dtype).eval()
+    model = netsolp_cls(onnx_path, device=device, dtype=dtype).eval()
     if device.type == "cuda":
         torch.cuda.synchronize()
     t_load = time.time() - t0
@@ -497,7 +549,7 @@ def score_model(
             del model
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            model = NetSolPESM1b(onnx_path, device=device, dtype=torch.float32).eval()
+            model = netsolp_cls(onnx_path, device=device, dtype=torch.float32).eval()
             for k in bad:
                 preds[k] = run_slice(int(k), int(k) + 1)[0].float().cpu().numpy()[0]
 
@@ -533,6 +585,9 @@ def main() -> int:
             csv.writer(handle, delimiter="\t").writerow(["sid", "predicted_solubility", "predicted_usability"])
         tmp.replace(args.out)
         return 0
+
+    import numpy as np
+    import torch
 
     if args.require_gpu and (args.cpu or not torch.cuda.is_available()):
         raise SystemExit("CUDA unavailable; refusing CPU fallback for NetSolP")
