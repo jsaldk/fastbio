@@ -8,14 +8,14 @@ use crate::simd::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Minimal reusable spin-yield barrier for low-latency parallel phases (pure std).
-struct SpinBarrier {
+pub(crate) struct SpinBarrier {
     n_threads: usize,
     count: AtomicUsize,
     gen: AtomicUsize,
 }
 
 impl SpinBarrier {
-    fn new(n_threads: usize) -> Self {
+    pub(crate) fn new(n_threads: usize) -> Self {
         Self {
             n_threads,
             count: AtomicUsize::new(0),
@@ -24,7 +24,7 @@ impl SpinBarrier {
     }
 
     #[inline]
-    fn wait(&self, local_gen: &mut usize) {
+    pub(crate) fn wait(&self, local_gen: &mut usize) {
         let g = *local_gen;
         if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n_threads {
             self.count.store(0, Ordering::Release);
@@ -341,8 +341,8 @@ pub fn syev_desc_par(
     }
     e[n - 1] = 0.0;
 
-    // Phase 3: Implicit QL iteration (tql2) with contiguous SIMD Givens rotations on `q_t`
-    tql2_inplace(&mut d, &mut e, &mut q_t, n, simd_level);
+    // Phase 3: Implicit QL iteration (tql2) with batched cache-blocked & parallel SIMD Givens rotations on `q_t`
+    tql2_inplace(&mut d, &mut e, &mut q_t, n, threads, simd_level);
 
     // Phase 4: Sort eigenvalues descending and gather contiguous eigenvector columns
     let mut order: Vec<usize> = (0..n).collect();
@@ -359,66 +359,271 @@ pub fn syev_desc_par(
     (evals, evecs)
 }
 
-/// Implicit QL shift tridiagonal eigensolver with contiguous SIMD Givens updates.
-/// `q_t` is column-major (`n` columns of length `n`), updated in-place.
-fn tql2_inplace(d: &mut [f64], e: &mut [f64], q_t: &mut [f64], n: usize, simd_level: i32) {
-    for l in 0..n {
-        let mut iter = 0usize;
-        loop {
-            let mut m = l;
-            while m < n - 1 {
-                let dd = d[m].abs() + d[m + 1].abs();
-                if e[m].abs() <= dd * f64::EPSILON || (e[m].abs() + dd == dd) {
-                    break;
-                }
-                m += 1;
-            }
-            if m == l {
-                break;
-            }
-            iter += 1;
-            if iter > 200 {
-                break;
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let mut r = g.hypot(1.0);
-            g = d[m] - d[l] + e[l] / (g + r.copysign(g));
-            let mut s = 1.0f64;
-            let mut c = 1.0f64;
-            let mut p = 0.0f64;
-            let mut underflow = false;
-            for i in (l..m).rev() {
-                let f = s * e[i];
-                let b = c * e[i];
-                r = f.hypot(g);
-                e[i + 1] = r;
-                if r == 0.0 {
-                    d[i + 1] -= p;
-                    e[m] = 0.0;
-                    underflow = true;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
+#[derive(Clone, Copy)]
+struct GivensRot {
+    i: u32,
+    c: f64,
+    s: f64,
+}
 
-                let (lo, hi) = q_t.split_at_mut((i + 1) * n);
-                let r0 = &mut lo[i * n..(i + 1) * n];
-                let r1 = &mut hi[..n];
-                givens_pair_f64(r0, r1, c, s, simd_level);
+/// Apply a batch of Givens rotations to rows `k0..k1` of every rotated column pair in `q_t`.
+/// Because `givens_pair_f64` operates strictly elementwise across `k` (with `k0 % 8 == 0`),
+/// partitioning and cache-blocking along `k` is 100% bit-exact with full-row application.
+#[inline]
+fn apply_givens_batch_rows(
+    q_ptr: *mut f64,
+    n: usize,
+    k0: usize,
+    k1: usize,
+    rots: &[GivensRot],
+    simd_level: i32,
+) {
+    const KB: usize = 256;
+    let mut b0 = k0;
+    while b0 < k1 {
+        let b1 = (b0 + KB).min(k1);
+        let len = b1 - b0;
+        for rot in rots {
+            let i = rot.i as usize;
+            unsafe {
+                let r0 = std::slice::from_raw_parts_mut(q_ptr.add(i * n + b0), len);
+                let r1 = std::slice::from_raw_parts_mut(q_ptr.add((i + 1) * n + b0), len);
+                givens_pair_f64(r0, r1, rot.c, rot.s, simd_level);
             }
-            if r == 0.0 && underflow {
-                continue;
-            }
-            d[l] -= p;
-            e[l] = g;
-            e[m] = 0.0;
         }
+        b0 = b1;
     }
+}
+
+/// Implicit QL shift tridiagonal eigensolver with batched cache-blocked & parallel SIMD Givens updates.
+/// `q_t` is column-major (`n` columns of length `n`), updated in-place.
+fn tql2_inplace(
+    d: &mut [f64],
+    e: &mut [f64],
+    q_t: &mut [f64],
+    n: usize,
+    n_threads: usize,
+    simd_level: i32,
+) {
+    const ROT_BATCH: usize = 65536;
+    let threads = if n >= 64 {
+        n_threads.max(1).min((n + 7) / 8)
+    } else {
+        1
+    };
+
+    if threads <= 1 {
+        let mut rots: Vec<GivensRot> = Vec::with_capacity(if n >= 64 { ROT_BATCH } else { 0 });
+        let q_ptr = q_t.as_mut_ptr();
+        for l in 0..n {
+            let mut iter = 0usize;
+            loop {
+                let mut m = l;
+                while m < n - 1 {
+                    let dd = d[m].abs() + d[m + 1].abs();
+                    if e[m].abs() <= dd * f64::EPSILON || (e[m].abs() + dd == dd) {
+                        break;
+                    }
+                    m += 1;
+                }
+                if m == l {
+                    break;
+                }
+                iter += 1;
+                if iter > 200 {
+                    break;
+                }
+                let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+                let mut r = g.hypot(1.0);
+                g = d[m] - d[l] + e[l] / (g + r.copysign(g));
+                let mut s = 1.0f64;
+                let mut c = 1.0f64;
+                let mut p = 0.0f64;
+                let mut underflow = false;
+                for i in (l..m).rev() {
+                    let f = s * e[i];
+                    let b = c * e[i];
+                    r = f.hypot(g);
+                    e[i + 1] = r;
+                    if r == 0.0 {
+                        d[i + 1] -= p;
+                        e[m] = 0.0;
+                        underflow = true;
+                        break;
+                    }
+                    s = f / r;
+                    c = g / r;
+                    g = d[i + 1] - p;
+                    r = (d[i] - g) * s + 2.0 * c * b;
+                    p = s * r;
+                    d[i + 1] = g + p;
+                    g = c * r - b;
+
+                    if n < 64 {
+                        let (lo, hi) = q_t.split_at_mut((i + 1) * n);
+                        let r0 = &mut lo[i * n..(i + 1) * n];
+                        let r1 = &mut hi[..n];
+                        givens_pair_f64(r0, r1, c, s, simd_level);
+                    } else {
+                        rots.push(GivensRot { i: i as u32, c, s });
+                        if rots.len() == ROT_BATCH {
+                            apply_givens_batch_rows(q_ptr, n, 0, n, &rots, simd_level);
+                            rots.clear();
+                        }
+                    }
+                }
+                if r == 0.0 && underflow {
+                    continue;
+                }
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
+        }
+        if !rots.is_empty() {
+            apply_givens_batch_rows(q_ptr, n, 0, n, &rots, simd_level);
+        }
+        return;
+    }
+
+    // Parallel batched Givens application: thread 0 drives scalar bulge-chasing into a
+    // bounded `ROT_BATCH` buffer; all threads apply the exact rotation sequence to disjoint
+    // 8-aligned row slices `k0..k1` of `q_t`.
+    let mut rots = vec![
+        GivensRot {
+            i: 0,
+            c: 1.0,
+            s: 0.0,
+        };
+        ROT_BATCH
+    ];
+    let rot_len = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let barrier = SpinBarrier::new(threads);
+
+    let q_ptr = q_t.as_mut_ptr() as usize;
+    let d_ptr = d.as_mut_ptr() as usize;
+    let e_ptr = e.as_mut_ptr() as usize;
+    let r_ptr = rots.as_mut_ptr() as usize;
+    let n_blocks = (n + 7) / 8;
+
+    std::thread::scope(|sc| {
+        for tid in 0..threads {
+            let b_ref = &barrier;
+            let len_ref = &rot_len;
+            let done_ref = &done;
+            sc.spawn(move || {
+                let mut local_gen = 0usize;
+                let qp = q_ptr as *mut f64;
+                let rp = r_ptr as *mut GivensRot;
+                let blk0 = tid * n_blocks / threads;
+                let blk1 = (tid + 1) * n_blocks / threads;
+                let k0 = (blk0 * 8).min(n);
+                let k1 = (blk1 * 8).min(n);
+
+                if tid == 0 {
+                    let d_s = unsafe { std::slice::from_raw_parts_mut(d_ptr as *mut f64, n) };
+                    let e_s = unsafe { std::slice::from_raw_parts_mut(e_ptr as *mut f64, n) };
+                    let r_s = unsafe { std::slice::from_raw_parts_mut(rp, ROT_BATCH) };
+                    let mut cur_len = 0usize;
+
+                    for l in 0..n {
+                        let mut iter = 0usize;
+                        loop {
+                            let mut m = l;
+                            while m < n - 1 {
+                                let dd = d_s[m].abs() + d_s[m + 1].abs();
+                                if e_s[m].abs() <= dd * f64::EPSILON || (e_s[m].abs() + dd == dd) {
+                                    break;
+                                }
+                                m += 1;
+                            }
+                            if m == l {
+                                break;
+                            }
+                            iter += 1;
+                            if iter > 200 {
+                                break;
+                            }
+                            let mut g = (d_s[l + 1] - d_s[l]) / (2.0 * e_s[l]);
+                            let mut r = g.hypot(1.0);
+                            g = d_s[m] - d_s[l] + e_s[l] / (g + r.copysign(g));
+                            let mut s = 1.0f64;
+                            let mut c = 1.0f64;
+                            let mut p = 0.0f64;
+                            let mut underflow = false;
+                            for i in (l..m).rev() {
+                                let f = s * e_s[i];
+                                let b = c * e_s[i];
+                                r = f.hypot(g);
+                                e_s[i + 1] = r;
+                                if r == 0.0 {
+                                    d_s[i + 1] -= p;
+                                    e_s[m] = 0.0;
+                                    underflow = true;
+                                    break;
+                                }
+                                s = f / r;
+                                c = g / r;
+                                g = d_s[i + 1] - p;
+                                r = (d_s[i] - g) * s + 2.0 * c * b;
+                                p = s * r;
+                                d_s[i + 1] = g + p;
+                                g = c * r - b;
+
+                                r_s[cur_len] = GivensRot { i: i as u32, c, s };
+                                cur_len += 1;
+                                if cur_len == ROT_BATCH {
+                                    len_ref.store(cur_len, Ordering::Release);
+                                    b_ref.wait(&mut local_gen);
+                                    if k0 < k1 {
+                                        apply_givens_batch_rows(
+                                            qp,
+                                            n,
+                                            k0,
+                                            k1,
+                                            &r_s[..cur_len],
+                                            simd_level,
+                                        );
+                                    }
+                                    b_ref.wait(&mut local_gen);
+                                    cur_len = 0;
+                                }
+                            }
+                            if r == 0.0 && underflow {
+                                continue;
+                            }
+                            d_s[l] -= p;
+                            e_s[l] = g;
+                            e_s[m] = 0.0;
+                        }
+                    }
+
+                    len_ref.store(cur_len, Ordering::Release);
+                    done_ref.store(true, Ordering::Release);
+                    b_ref.wait(&mut local_gen);
+                    if cur_len > 0 && k0 < k1 {
+                        apply_givens_batch_rows(qp, n, k0, k1, &r_s[..cur_len], simd_level);
+                    }
+                    b_ref.wait(&mut local_gen);
+                } else {
+                    loop {
+                        b_ref.wait(&mut local_gen);
+                        let cur_len = len_ref.load(Ordering::Acquire);
+                        let is_done = done_ref.load(Ordering::Acquire);
+                        if cur_len > 0 && k0 < k1 {
+                            let r_s = unsafe { std::slice::from_raw_parts(rp, cur_len) };
+                            apply_givens_batch_rows(qp, n, k0, k1, r_s, simd_level);
+                        }
+                        b_ref.wait(&mut local_gen);
+                        if is_done {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Row-partitioned exact matvec `y = A * x` (bit-exact across any thread count).

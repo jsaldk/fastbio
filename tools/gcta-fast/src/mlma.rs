@@ -1,6 +1,6 @@
 use crate::grm::{tri_idx, GrmData};
-use crate::linalg::{pval_chi2_1df, syev_desc_par};
-use crate::plink::{decode_a1_dosage, read_pheno, PlinkData};
+use crate::linalg::{pval_chi2_1df, syev_desc_par, SpinBarrier};
+use crate::plink::{bed_row_dosage_stats, decode_a1_dosage, read_pheno, PlinkData};
 use crate::simd::{dot_f64_8lane, gemm_nt_f64};
 use std::collections::HashMap;
 use std::fs::File;
@@ -242,148 +242,245 @@ pub fn run_mlma(
         .map_err(|e| format!("write error [{}]: {}", mlma_path, e))?;
 
     let bps = plink.bed_bytes_per_snp;
+    let common_is_identity = common_plink.len() == plink.fam.len()
+        && common_plink.iter().enumerate().all(|(i, &pi)| pi == i);
+
+    // Parallel SNP pre-screening (exact same filtering and order as sequential scan).
+    let m_total = plink.bim.len();
+    let screen_threads = n_threads.max(1).min(m_total.max(1));
+    let selected_snps: Vec<(usize, f64, f64)> = if screen_threads <= 1 || m_total < 2048 {
+        screen_mlma_snps_range(
+            plink,
+            &common_plink,
+            common_is_identity,
+            autosome_only,
+            maf_min,
+            0,
+            m_total,
+        )
+    } else {
+        let chunk = (m_total + screen_threads - 1) / screen_threads;
+        let cp_ref = &common_plink;
+        let mut parts: Vec<Vec<(usize, f64, f64)>> = Vec::with_capacity(screen_threads);
+        std::thread::scope(|sc| {
+            let mut handles = Vec::with_capacity(screen_threads);
+            for t in 0..screen_threads {
+                let m0 = t * chunk;
+                if m0 >= m_total {
+                    break;
+                }
+                let m1 = (m0 + chunk).min(m_total);
+                handles.push(sc.spawn(move || {
+                    screen_mlma_snps_range(
+                        plink,
+                        cp_ref,
+                        common_is_identity,
+                        autosome_only,
+                        maf_min,
+                        m0,
+                        m1,
+                    )
+                }));
+            }
+            for h in handles {
+                parts.push(h.join().unwrap());
+            }
+        });
+        let total_sel: usize = parts.iter().map(|v| v.len()).sum();
+        let mut out = Vec::with_capacity(total_sel);
+        for mut p in parts {
+            out.append(&mut p);
+        }
+        out
+    };
+
     const BS: usize = 256; // SNPs per block
+    const MACRO_BATCH: usize = 16384; // Bounded output stats buffer (~384 KiB)
     let mut x_block = vec![0.0f64; BS * n_pad];
     let mut xt_block = vec![0.0f64; n * BS];
-    let mut freqs = vec![0.0f64; BS];
-    let mut o_dot_x_buf = vec![0.0f64; BS];
-    let mut x_dot_x_buf = vec![0.0f64; BS];
-    let mut x_dot_ry_buf = vec![0.0f64; BS];
-    let mut snp_indices = Vec::with_capacity(BS);
+    let mut stats_batch: Vec<(f64, f64, f64)> = Vec::new();
     let mut n_snps_written = 0usize;
 
-    let mut m = 0usize;
-    while m < plink.bim.len() {
-        snp_indices.clear();
-        while m < plink.bim.len() && snp_indices.len() < BS {
-            let bim = &plink.bim[m];
-            if autosome_only && !bim.is_autosome {
-                m += 1;
-                continue;
-            }
-            let row = &plink.bed_data[m * bps..(m + 1) * bps];
-            let mut sum = 0u64;
-            let mut cnt = 0u64;
-            for &pi in &common_plink {
-                let code = (row[pi >> 2] >> ((pi & 3) * 2)) & 0x03;
-                if code != 1 {
-                    sum += decode_a1_dosage(code) as u64;
-                    cnt += 1;
-                }
-            }
-            if cnt == 0 {
-                m += 1;
-                continue;
-            }
-            let mean_2p = (sum as f64) / (cnt as f64);
-            let freq = 0.5 * mean_2p;
-            let maf = freq.min(1.0 - freq);
-            if maf < maf_min || freq <= 0.0 || freq >= 1.0 {
-                m += 1;
-                continue;
-            }
+    let threads = n_threads.max(1).min(n);
 
-            let slot = snp_indices.len();
-            let dst = &mut x_block[slot * n_pad..(slot + 1) * n_pad];
-            for (li, &pi) in common_plink.iter().enumerate() {
-                let code = (row[pi >> 2] >> ((pi & 3) * 2)) & 0x03;
-                dst[li] = if code == 1 {
-                    0.0
-                } else {
-                    decode_a1_dosage(code) as f64 - mean_2p
-                };
-            }
-            dst[n..n_pad].fill(0.0);
-            freqs[slot] = freq;
-            snp_indices.push(m);
-            m += 1;
-        }
+    let mut macro_start = 0usize;
+    while macro_start < selected_snps.len() {
+        let macro_end = (macro_start + MACRO_BATCH).min(selected_snps.len());
+        let batch_slice = &selected_snps[macro_start..macro_end];
+        let batch_len = batch_slice.len();
+        stats_batch.resize(batch_len, (0.0, 0.0, 0.0));
 
-        let b_cnt = snp_indices.len();
-        if b_cnt == 0 {
-            break;
-        }
-
-        // Compute xt_block[c * b_cnt + s] = (U * x_s)[c]
-        let threads = n_threads.max(1).min(n);
         if threads <= 1 || n < 64 {
-            gemm_nt_f64(
-                &u_rows,
-                n_pad,
-                &x_block[..b_cnt * n_pad],
-                n_pad,
-                n,
-                b_cnt,
-                n_pad,
-                &mut xt_block[..n * b_cnt],
-                b_cnt,
-                simd_level,
-            );
-        } else {
-            let chunk = (n + threads - 1) / threads;
-            let xt_ptr = xt_block.as_mut_ptr() as usize;
-            let u_ref = &u_rows;
-            let xb_ref = &x_block[..b_cnt * n_pad];
-            std::thread::scope(|sc| {
-                for t in 0..threads {
-                    let r0 = t * chunk;
-                    if r0 >= n {
-                        break;
+            let mut o_dot_x_buf = [0.0f64; BS];
+            let mut x_dot_x_buf = [0.0f64; BS];
+            let mut x_dot_ry_buf = [0.0f64; BS];
+            let mut blk = 0usize;
+            while blk < batch_len {
+                let b_cnt = (batch_len - blk).min(BS);
+                for slot in 0..b_cnt {
+                    let (m, mean_2p, _) = batch_slice[blk + slot];
+                    let row = &plink.bed_data[m * bps..(m + 1) * bps];
+                    let dst = &mut x_block[slot * n_pad..(slot + 1) * n_pad];
+                    decode_mlma_snp(row, &common_plink, common_is_identity, n, mean_2p, dst);
+                    dst[n..n_pad].fill(0.0);
+                }
+
+                gemm_nt_f64(
+                    &u_rows,
+                    n_pad,
+                    &x_block[..b_cnt * n_pad],
+                    n_pad,
+                    n,
+                    b_cnt,
+                    n_pad,
+                    &mut xt_block[..n * b_cnt],
+                    b_cnt,
+                    simd_level,
+                );
+
+                o_dot_x_buf[..b_cnt].fill(0.0);
+                x_dot_x_buf[..b_cnt].fill(0.0);
+                x_dot_ry_buf[..b_cnt].fill(0.0);
+                for c in 0..n {
+                    let row = &xt_block[c * b_cnt..(c + 1) * b_cnt];
+                    let oc = one_tilde[c];
+                    let ryc = r_y[c];
+                    for s in 0..b_cnt {
+                        let xc = row[s];
+                        o_dot_x_buf[s] += oc * xc;
+                        x_dot_x_buf[s] += xc * xc;
+                        x_dot_ry_buf[s] += xc * ryc;
                     }
-                    let r1 = (r0 + chunk).min(n);
-                    let rows = r1 - r0;
+                }
+                for s in 0..b_cnt {
+                    stats_batch[blk + s] = (o_dot_x_buf[s], x_dot_x_buf[s], x_dot_ry_buf[s]);
+                }
+                blk += b_cnt;
+            }
+        } else {
+            // Single persistent worker pool across all BS=256 blocks in this macro-batch:
+            // parallel BED decode -> barrier -> parallel GEMM -> barrier -> parallel exact-order c=0..n reduction.
+            let n_workers = threads;
+            let barrier = SpinBarrier::new(n_workers);
+            let u_ref = &u_rows;
+            let one_ref = &one_tilde;
+            let ry_ref = &r_y;
+            let bed_ref = &plink.bed_data;
+            let cp_ref = &common_plink;
+            let xb_ptr = x_block.as_mut_ptr() as usize;
+            let xt_ptr = xt_block.as_mut_ptr() as usize;
+            let st_ptr = stats_batch.as_mut_ptr() as usize;
+
+            let row_chunk = (n + n_workers - 1) / n_workers;
+
+            std::thread::scope(|sc| {
+                for tid in 0..n_workers {
+                    let b_ref = &barrier;
+                    let r0 = (tid * row_chunk).min(n);
+                    let r1 = (r0 + row_chunk).min(n);
                     sc.spawn(move || {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (xt_ptr as *mut f64).add(r0 * b_cnt),
-                                rows * b_cnt,
-                            )
-                        };
-                        gemm_nt_f64(
-                            &u_ref[r0 * n_pad..r1 * n_pad],
-                            n_pad,
-                            xb_ref,
-                            n_pad,
-                            rows,
-                            b_cnt,
-                            n_pad,
-                            dst,
-                            b_cnt,
-                            simd_level,
-                        );
+                        let mut local_gen = 0usize;
+                        let mut o_local = [0.0f64; BS];
+                        let mut x_local = [0.0f64; BS];
+                        let mut r_local = [0.0f64; BS];
+
+                        let mut blk = 0usize;
+                        while blk < batch_len {
+                            let b_cnt = (batch_len - blk).min(BS);
+                            let s0 = tid * b_cnt / n_workers;
+                            let s1 = (tid + 1) * b_cnt / n_workers;
+
+                            // 1. Parallel BED decode for SNPs s0..s1
+                            for slot in s0..s1 {
+                                let (m, mean_2p, _) = batch_slice[blk + slot];
+                                let row = &bed_ref[m * bps..(m + 1) * bps];
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (xb_ptr as *mut f64).add(slot * n_pad),
+                                        n_pad,
+                                    )
+                                };
+                                decode_mlma_snp(row, cp_ref, common_is_identity, n, mean_2p, dst);
+                                dst[n..n_pad].fill(0.0);
+                            }
+                            b_ref.wait(&mut local_gen);
+
+                            // 2. Parallel GEMM for rows r0..r1
+                            if r0 < r1 {
+                                let rows = r1 - r0;
+                                let xb_ro = unsafe {
+                                    std::slice::from_raw_parts(
+                                        xb_ptr as *const f64,
+                                        b_cnt * n_pad,
+                                    )
+                                };
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (xt_ptr as *mut f64).add(r0 * b_cnt),
+                                        rows * b_cnt,
+                                    )
+                                };
+                                gemm_nt_f64(
+                                    &u_ref[r0 * n_pad..r1 * n_pad],
+                                    n_pad,
+                                    xb_ro,
+                                    n_pad,
+                                    rows,
+                                    b_cnt,
+                                    n_pad,
+                                    dst,
+                                    b_cnt,
+                                    simd_level,
+                                );
+                            }
+                            b_ref.wait(&mut local_gen);
+
+                            // 3. Parallel exact-order (c = 0..n) reduction for SNPs s0..s1
+                            let scnt = s1 - s0;
+                            if scnt > 0 {
+                                o_local[..scnt].fill(0.0);
+                                x_local[..scnt].fill(0.0);
+                                r_local[..scnt].fill(0.0);
+                                let xt_ro = unsafe {
+                                    std::slice::from_raw_parts(xt_ptr as *const f64, n * b_cnt)
+                                };
+                                for c in 0..n {
+                                    let row = &xt_ro[c * b_cnt + s0..c * b_cnt + s1];
+                                    let oc = one_ref[c];
+                                    let ryc = ry_ref[c];
+                                    for k in 0..scnt {
+                                        let xc = row[k];
+                                        o_local[k] += oc * xc;
+                                        x_local[k] += xc * xc;
+                                        r_local[k] += xc * ryc;
+                                    }
+                                }
+                                for k in 0..scnt {
+                                    unsafe {
+                                        *((st_ptr as *mut (f64, f64, f64)).add(blk + s0 + k)) =
+                                            (o_local[k], x_local[k], r_local[k]);
+                                    }
+                                }
+                            }
+                            b_ref.wait(&mut local_gen);
+
+                            blk += b_cnt;
+                        }
                     });
                 }
             });
         }
 
-        // Accumulate GLS sufficient stats in cache-friendly row-major order over xt_block
-        o_dot_x_buf[..b_cnt].fill(0.0);
-        x_dot_x_buf[..b_cnt].fill(0.0);
-        x_dot_ry_buf[..b_cnt].fill(0.0);
-        for c in 0..n {
-            let row = &xt_block[c * b_cnt..(c + 1) * b_cnt];
-            let oc = one_tilde[c];
-            let ryc = r_y[c];
-            for s in 0..b_cnt {
-                let xc = row[s];
-                o_dot_x_buf[s] += oc * xc;
-                x_dot_x_buf[s] += xc * xc;
-                x_dot_ry_buf[s] += xc * ryc;
-            }
-        }
-
-        // Exact GLS association stats for each SNP in the block
-        for (slot, &snp_idx) in snp_indices.iter().enumerate() {
-            let o_dot_x = o_dot_x_buf[slot];
-            let x_dot_x = x_dot_x_buf[slot];
-            let x_dot_ry = x_dot_ry_buf[slot];
+        // Write exact GLS association stats for this macro-batch
+        for (idx, &(snp_idx, _, freq)) in batch_slice.iter().enumerate() {
+            let (o_dot_x, x_dot_x, x_dot_ry) = stats_batch[idx];
             let xvx = x_dot_x - (o_dot_x * o_dot_x) / o_dot_o;
             let bim = &plink.bim[snp_idx];
             if xvx <= 1e-18 || !xvx.is_finite() {
                 writeln!(
                     writer,
                     "{}\t{}\t{}\t{}\t{}\t{:.6}\tNA\tNA\tNA",
-                    bim.chr, bim.snp, bim.bp, bim.a1, bim.a2, freqs[slot]
+                    bim.chr, bim.snp, bim.bp, bim.a1, bim.a2, freq
                 )
                 .map_err(|e| format!("write error [{}]: {}", mlma_path, e))?;
             } else {
@@ -394,12 +491,14 @@ pub fn run_mlma(
                 writeln!(
                     writer,
                     "{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.7}\t{:.7}\t{:.6e}",
-                    bim.chr, bim.snp, bim.bp, bim.a1, bim.a2, freqs[slot], b, se, p
+                    bim.chr, bim.snp, bim.bp, bim.a1, bim.a2, freq, b, se, p
                 )
                 .map_err(|e| format!("write error [{}]: {}", mlma_path, e))?;
             }
             n_snps_written += 1;
         }
+
+        macro_start = macro_end;
     }
 
     Ok(MlmaResult {
@@ -410,4 +509,86 @@ pub fn run_mlma(
         h2,
         logl_reml,
     })
+}
+
+fn screen_mlma_snps_range(
+    plink: &PlinkData,
+    common_plink: &[usize],
+    common_is_identity: bool,
+    autosome_only: bool,
+    maf_min: f64,
+    m0: usize,
+    m1: usize,
+) -> Vec<(usize, f64, f64)> {
+    let bps = plink.bed_bytes_per_snp;
+    let n = common_plink.len();
+    let mut out = Vec::with_capacity(m1 - m0);
+    for m in m0..m1 {
+        let bim = &plink.bim[m];
+        if autosome_only && !bim.is_autosome {
+            continue;
+        }
+        let row = &plink.bed_data[m * bps..(m + 1) * bps];
+        let (sum, cnt) = if common_is_identity {
+            bed_row_dosage_stats(row, n)
+        } else {
+            let mut s = 0u64;
+            let mut c = 0u64;
+            for &pi in common_plink {
+                let code = (row[pi >> 2] >> ((pi & 3) * 2)) & 0x03;
+                if code != 1 {
+                    s += decode_a1_dosage(code) as u64;
+                    c += 1;
+                }
+            }
+            (s, c)
+        };
+        if cnt == 0 {
+            continue;
+        }
+        let mean_2p = (sum as f64) / (cnt as f64);
+        let freq = 0.5 * mean_2p;
+        let maf = freq.min(1.0 - freq);
+        if maf < maf_min || freq <= 0.0 || freq >= 1.0 {
+            continue;
+        }
+        out.push((m, mean_2p, freq));
+    }
+    out
+}
+
+#[inline]
+fn decode_mlma_snp(
+    row: &[u8],
+    common_plink: &[usize],
+    common_is_identity: bool,
+    n: usize,
+    mean_2p: f64,
+    dst: &mut [f64],
+) {
+    let lut = [2.0 - mean_2p, 0.0, 1.0 - mean_2p, 0.0 - mean_2p];
+    if common_is_identity {
+        let full_bytes = n >> 2;
+        for b_idx in 0..full_bytes {
+            let byte = row[b_idx];
+            let base = b_idx << 2;
+            dst[base] = lut[(byte & 3) as usize];
+            dst[base + 1] = lut[((byte >> 2) & 3) as usize];
+            dst[base + 2] = lut[((byte >> 4) & 3) as usize];
+            dst[base + 3] = lut[((byte >> 6) & 3) as usize];
+        }
+        let rem = n & 3;
+        if rem != 0 {
+            let byte = row[full_bytes];
+            let base = full_bytes << 2;
+            for k in 0..rem {
+                dst[base + k] = lut[((byte >> (k * 2)) & 3) as usize];
+            }
+        }
+    } else {
+        for (li, &pi) in common_plink.iter().enumerate() {
+            let code = (row[pi >> 2] >> ((pi & 3) * 2)) & 0x03;
+            dst[li] = lut[code as usize];
+        }
+    }
 }
