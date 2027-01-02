@@ -653,21 +653,30 @@ fn align_prof_prof_path(
             n_chg * (gap_ext - gap_open) + n_tchg * (gap_term_ext - gap_term_open);
     }
 
-    // Pre-transpose p2.scores into unit-stride SoA for SIMD dot products / direct seq-prof loads
+    // Pre-transpose p2.scores into unit-stride SoA in a single sequential pass over p2.scores.
     let use_soa = is_seq_prof || w2 >= 8;
     if is_seq_prof {
         let mut used_mask = 0u32;
         for &sym in &scratch.seq1_syms {
             used_mask |= 1u32 << sym;
         }
-        scratch.s2_soa.resize(NO_AMINOACIDS * stride, 0);
+        let mut active_syms = [0usize; NO_AMINOACIDS];
+        let mut n_active = 0usize;
         let mut m = used_mask;
         while m != 0 {
             let k = m.trailing_zeros() as usize;
             m &= m - 1;
-            let dst = &mut scratch.s2_soa[k * stride..k * stride + stride];
-            for j in 1..=w2 {
-                dst[j] = p2.scores[j][k];
+            active_syms[n_active] = k;
+            n_active += 1;
+        }
+        scratch.s2_soa.resize(NO_AMINOACIDS * stride, 0);
+        let soa = scratch.s2_soa.as_mut_ptr();
+        for j in 1..=w2 {
+            let s2j = &p2.scores[j];
+            for &k in &active_syms[..n_active] {
+                unsafe {
+                    *soa.add(k * stride + j) = s2j[k];
+                }
             }
         }
     } else if use_soa {
@@ -1176,6 +1185,73 @@ fn construct_merged_profile(
     }
 }
 
+/// Parallel-safe range slice of `construct_merged_profile_in_place` for a single ungapped sequence
+/// `p1` merged into `p2` with zero `DIR_V` steps (`path.len() == p2.width`).
+/// `j_lo..=j_hi` are 1-based column indices; `i_before` is the count of `DIR_D` entries in `path[0..j_lo-1]`.
+/// SAFETY: Callers must ensure disjoint `j_lo..=j_hi` ranges when invoked concurrently on `p2`.
+pub(crate) unsafe fn merge_seqprof_inplace_range(
+    p1: &Profile,
+    p2_counters_ptr: *mut [i32; NO_SYMBOLS],
+    p2_scores_ptr: *mut [i64; NO_SYMBOLS],
+    path: &[u8],
+    j_lo: usize,
+    j_hi: usize,
+    i_before: usize,
+    params: &Params,
+) {
+    let gap_open = params.gap_open;
+    let gap_ext = params.gap_ext;
+    let gap_term_open = params.gap_term_open;
+    let gap_term_ext = params.gap_term_ext;
+    let c_base = p2_counters_ptr as *mut i32;
+    let s_base = p2_scores_ptr as *mut i64;
+    let mut i = i_before;
+    let mut idx = j_lo - 1;
+    let end_idx = j_hi;
+    while idx < end_idx {
+        if path[idx] == DIR_D {
+            i += 1;
+            let j = idx + 1;
+            crate::lcs::famsa_cpu_merge_col_d(
+                (*p2_counters_ptr.add(j)).as_mut_ptr(),
+                p1.counters[i].as_ptr(),
+                (*p2_scores_ptr.add(j)).as_mut_ptr(),
+                p1.scores[i].as_ptr(),
+            );
+            idx += 1;
+        } else {
+            let run_start = idx;
+            while idx < end_idx && path[idx] == DIR_H {
+                idx += 1;
+            }
+            let run_end = idx;
+            let is_term = i == 0 || i == p1.width;
+            let continued_from_left = run_start > 0 && path[run_start - 1] == DIR_H;
+            let first_j = (run_start + 1) as u32;
+            let last_j = run_end as u32;
+            let (open_slot, open_gc, ext_slot, ext_gc) = if is_term {
+                (GAP_TERM_OPEN as u32, gap_term_open, GAP_TERM_EXT as u32, gap_term_ext)
+            } else {
+                (GAP_OPEN as u32, gap_open, GAP_EXT as u32, gap_ext)
+            };
+            if continued_from_left {
+                crate::lcs::famsa_cpu_merge_seqprof_h_run(
+                    c_base, s_base, first_j, last_j, ext_slot, ext_gc,
+                );
+            } else {
+                crate::lcs::famsa_cpu_merge_seqprof_h_run(
+                    c_base, s_base, first_j, first_j, open_slot, open_gc,
+                );
+                if first_j < last_j {
+                    crate::lcs::famsa_cpu_merge_seqprof_h_run(
+                        c_base, s_base, first_j + 1, last_j, ext_slot, ext_gc,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Fast zero-allocation merge when `path` inserts no new columns into `p2` (`path.len() == p2.width`,
 /// i.e., zero `DIR_V` steps); mutates owned `p2` in place with bit-identical counters and scores.
 fn construct_merged_profile_in_place(
@@ -1204,6 +1280,62 @@ fn construct_merged_profile_in_place(
     p2.scores[0][GAP_TERM_OPEN] = gap_term_open * n_seqs as i64;
     p2.scores[0][GAP_TERM_EXT] = gap_term_ext * n_seqs as i64;
 
+    // Fast path: p1 is a single ungapped sequence (the dominant >90% case in large single-linkage trees).
+    // Because p1 has zero gap counters, t_gap1 == t_term1 == 0 everywhere and contiguous DIR_H runs
+    // update counters/scores with AVX2 run-length batching.
+    if p1.n_seqs == 1
+        && p1.counters[1..=p1.width]
+            .iter()
+            .all(|c| c[GAP_SYM as usize] == 0)
+    {
+        let c_ptr = p2.counters.as_mut_ptr() as *mut i32;
+        let s_ptr = p2.scores.as_mut_ptr() as *mut i64;
+        let mut i = 0usize;
+        let mut idx = 0usize;
+        let w2 = path.len();
+        while idx < w2 {
+            if path[idx] == DIR_D {
+                i += 1;
+                let j = idx + 1;
+                unsafe {
+                    crate::lcs::famsa_cpu_merge_col_d(
+                        p2.counters[j].as_mut_ptr(),
+                        p1.counters[i].as_ptr(),
+                        p2.scores[j].as_mut_ptr(),
+                        p1.scores[i].as_ptr(),
+                    );
+                }
+                idx += 1;
+            } else {
+                // Contiguous DIR_H run [idx..run_end) -> columns [idx+1..=run_end]
+                let run_start = idx;
+                while idx < w2 && path[idx] == DIR_H {
+                    idx += 1;
+                }
+                let run_end = idx;
+                let is_term = i == 0 || i == p1.width;
+                let first_j = (run_start + 1) as u32;
+                let last_j = run_end as u32;
+                let (open_slot, open_gc, ext_slot, ext_gc) = if is_term {
+                    (GAP_TERM_OPEN as u32, gap_term_open, GAP_TERM_EXT as u32, gap_term_ext)
+                } else {
+                    (GAP_OPEN as u32, gap_open, GAP_EXT as u32, gap_ext)
+                };
+                unsafe {
+                    crate::lcs::famsa_cpu_merge_seqprof_h_run(
+                        c_ptr, s_ptr, first_j, first_j, open_slot, open_gc,
+                    );
+                    if first_j < last_j {
+                        crate::lcs::famsa_cpu_merge_seqprof_h_run(
+                            c_ptr, s_ptr, first_j + 1, last_j, ext_slot, ext_gc,
+                        );
+                    }
+                }
+            }
+        }
+        return p2;
+    }
+
     let mut i = 0usize;
     let mut j = 0usize;
     let mut prev_dir = DIR_D;
@@ -1216,22 +1348,23 @@ fn construct_merged_profile_in_place(
             DIR_D => {
                 i += 1;
                 j += 1;
-                let p1c = &p1.counters[i];
-                let p1s = &p1.scores[i];
-                let c = &mut p2.counters[j];
-                let s = &mut p2.scores[j];
-                for k in 0..NO_SYMBOLS {
-                    c[k] += p1c[k];
-                    s[k] += p1s[k];
+                unsafe {
+                    crate::lcs::famsa_cpu_merge_col_d(
+                        p2.counters[j].as_mut_ptr(),
+                        p1.counters[i].as_ptr(),
+                        p2.scores[j].as_mut_ptr(),
+                        p1.scores[i].as_ptr(),
+                    );
                 }
                 if (t_gap1 | t_term1) != 0 {
+                    let c = &mut p2.counters[j];
                     c[GAP_EXT] += t_gap1;
                     c[GAP_OPEN] -= t_gap1;
                     c[GAP_TERM_EXT] += t_term1;
                     c[GAP_TERM_OPEN] -= t_term1;
                     let gc = t_gap1 as i64 * d_gap + t_term1 as i64 * d_term;
-                    for v in s.iter_mut().take(NO_AMINOACIDS) {
-                        *v += gc;
+                    unsafe {
+                        crate::lcs::famsa_cpu_add_gc_24(p2.scores[j].as_mut_ptr(), gc);
                     }
                 }
                 t_gap1 = 0;
@@ -1259,7 +1392,6 @@ fn construct_merged_profile_in_place(
                 left1 = (no, ne, nto, nte);
                 j += 1;
                 let c = &mut p2.counters[j];
-                let s = &mut p2.scores[j];
                 c[GAP_OPEN] += no;
                 c[GAP_EXT] += ne;
                 c[GAP_TERM_OPEN] += nto;
@@ -1270,8 +1402,8 @@ fn construct_merged_profile_in_place(
                     + nto as i64 * gap_term_open
                     + nte as i64 * gap_term_ext;
                 if gc != 0 {
-                    for v in s.iter_mut().take(NO_AMINOACIDS) {
-                        *v += gc;
+                    unsafe {
+                        crate::lcs::famsa_cpu_add_gc_24(p2.scores[j].as_mut_ptr(), gc);
                     }
                 }
             }

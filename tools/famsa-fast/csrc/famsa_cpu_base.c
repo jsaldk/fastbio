@@ -1,4 +1,5 @@
 #include "famsa_kernels.h"
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -40,6 +41,16 @@ int famsa_cpu_detect_isa(void) {
             }
         }
     }
+    const char* force_isa = getenv("FAMSA_CPU_ISA");
+    if (force_isa != NULL && force_isa[0] != '\0') {
+        if (strcmp(force_isa, "scalar") == 0 || strcmp(force_isa, "0") == 0) {
+            isa = FAMSA_ISA_SCALAR;
+        } else if (strcmp(force_isa, "avx2") == 0 || strcmp(force_isa, "1") == 0) {
+            if (isa > FAMSA_ISA_AVX2) isa = FAMSA_ISA_AVX2;
+        } else if (strcmp(force_isa, "avx512") == 0 || strcmp(force_isa, "2") == 0) {
+            // Never exceed hardware capability
+        }
+    }
     g_cached_isa = isa;
     return isa;
 #else
@@ -68,7 +79,7 @@ void famsa_cpu_build_pair_masks_u128(
     uint32_t W,
     uint64_t* out_pair_u)
 {
-    if (W <= 4 && famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+    if (W <= 10 && famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
         famsa_cpu_build_pair_masks_u128_avx2(U, W, out_pair_u);
         return;
     }
@@ -83,6 +94,100 @@ void famsa_cpu_build_pair_masks_u128(
             }
         }
     }
+}
+
+uint32_t famsa_cpu_filter_prim_u8_scalar(
+    const uint8_t* q_hist32,
+    uint32_t q_len,
+    const uint8_t* part_hists32,
+    const uint32_t* part_lens,
+    const uint8_t* const* part_ptrs,
+    const double* part_d,
+    uint32_t n_part,
+    const double* pow075_lut,
+    uint32_t* out_idx,
+    const uint8_t** out_ptrs,
+    uint32_t* out_lens,
+    uint64_t* out_pass_len)
+{
+    union { uint64_t u; double d; } max_m1;
+    max_m1.u = 0x7feffffffffffffeULL;
+    const double kMaxMinus1 = max_m1.d;
+
+    uint32_t prev_l = UINT32_MAX;
+    double lb = 0.0;
+    uint32_t kept = 0;
+    uint64_t pass_len = 0;
+
+    for (uint32_t pos = 0; pos < n_part; ++pos) {
+        uint32_t l_u = part_lens[pos];
+        if (l_u == UINT32_MAX) continue;
+        if (l_u != prev_l) {
+            prev_l = l_u;
+            uint32_t min_l = q_len < l_u ? q_len : l_u;
+            uint32_t max_l = q_len > l_u ? q_len : l_u;
+            if (min_l == 0) {
+                lb = kMaxMinus1;
+            } else {
+                uint32_t diff = max_l - min_l;
+                lb = pow075_lut ? (pow075_lut[diff] / (double)min_l)
+                                : ((double)diff / (double)min_l);
+            }
+        }
+        double cur_d = part_d[pos];
+        if (lb > cur_d) continue;
+        pass_len++;
+
+        if (cur_d < 1e300) {
+            const uint8_t* th = part_hists32 + (size_t)pos * 32u;
+            uint32_t u_lcs = 0;
+            for (int c = 0; c < 20; ++c) {
+                uint8_t a = q_hist32[c];
+                uint8_t b = th[c];
+                u_lcs += (a < b) ? a : b;
+            }
+            if (u_lcs == 0) {
+                if (kMaxMinus1 > cur_d) continue;
+            } else {
+                uint32_t indel = q_len + l_u - 2u * u_lcs;
+                double lb_comp = pow075_lut ? (pow075_lut[indel] / (double)u_lcs)
+                                            : ((double)indel / (double)u_lcs);
+                if (lb_comp > cur_d) continue;
+            }
+        }
+
+        out_idx[kept] = pos;
+        out_ptrs[kept] = part_ptrs[pos];
+        out_lens[kept] = l_u;
+        kept++;
+    }
+    if (out_pass_len) *out_pass_len = pass_len;
+    return kept;
+}
+
+uint32_t famsa_cpu_filter_prim_u8(
+    const uint8_t* q_hist32,
+    uint32_t q_len,
+    const uint8_t* part_hists32,
+    const uint32_t* part_lens,
+    const uint8_t* const* part_ptrs,
+    const double* part_d,
+    uint32_t n_part,
+    const double* pow075_lut,
+    uint32_t* out_idx,
+    const uint8_t** out_ptrs,
+    uint32_t* out_lens,
+    uint64_t* out_pass_len)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa >= FAMSA_ISA_AVX2) {
+        return famsa_cpu_filter_prim_u8_avx2(
+            q_hist32, q_len, part_hists32, part_lens, part_ptrs, part_d,
+            n_part, pow075_lut, out_idx, out_ptrs, out_lens, out_pass_len);
+    }
+    return famsa_cpu_filter_prim_u8_scalar(
+        q_hist32, q_len, part_hists32, part_lens, part_ptrs, part_d,
+        n_part, pow075_lut, out_idx, out_ptrs, out_lens, out_pass_len);
 }
 
 void famsa_cpu_lcs_scalar(
@@ -168,6 +273,78 @@ void famsa_cpu_lcs_one_vs_many_pm(
         }
     } else {
         famsa_cpu_lcs_scalar(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    }
+}
+
+void famsa_cpu_merge_seqprof_h_run_scalar(
+    int32_t* counters32,
+    int64_t* scores32,
+    uint32_t j_lo,
+    uint32_t j_hi,
+    uint32_t gap_slot,
+    int64_t gc)
+{
+    for (uint32_t j = j_lo; j <= j_hi; ++j) {
+        int32_t* c = counters32 + (size_t)j * 32u;
+        c[gap_slot] += 1;
+        c[30] += 1;
+        if (gc != 0) {
+            int64_t* s = scores32 + (size_t)j * 32u;
+            for (int k = 0; k < 24; ++k) s[k] += gc;
+        }
+    }
+}
+
+void famsa_cpu_merge_seqprof_h_run(
+    int32_t* counters32,
+    int64_t* scores32,
+    uint32_t j_lo,
+    uint32_t j_hi,
+    uint32_t gap_slot,
+    int64_t gc)
+{
+    if (j_lo > j_hi) return;
+    if (famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+        famsa_cpu_merge_seqprof_h_run_avx2(counters32, scores32, j_lo, j_hi, gap_slot, gc);
+    } else {
+        famsa_cpu_merge_seqprof_h_run_scalar(counters32, scores32, j_lo, j_hi, gap_slot, gc);
+    }
+}
+
+void famsa_cpu_merge_col_d_scalar(
+    int32_t* dst_c32,
+    const int32_t* src_c32,
+    int64_t* dst_s32,
+    const int64_t* src_s32)
+{
+    for (int k = 0; k < 32; ++k) {
+        dst_c32[k] += src_c32[k];
+        dst_s32[k] += src_s32[k];
+    }
+}
+
+void famsa_cpu_merge_col_d(
+    int32_t* dst_c32,
+    const int32_t* src_c32,
+    int64_t* dst_s32,
+    const int64_t* src_s32)
+{
+    if (famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+        famsa_cpu_merge_col_d_avx2(dst_c32, src_c32, dst_s32, src_s32);
+    } else {
+        famsa_cpu_merge_col_d_scalar(dst_c32, src_c32, dst_s32, src_s32);
+    }
+}
+
+void famsa_cpu_add_gc_24_scalar(int64_t* dst_s32, int64_t gc) {
+    for (int k = 0; k < 24; ++k) dst_s32[k] += gc;
+}
+
+void famsa_cpu_add_gc_24(int64_t* dst_s32, int64_t gc) {
+    if (famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+        famsa_cpu_add_gc_24_avx2(dst_s32, gc);
+    } else {
+        famsa_cpu_add_gc_24_scalar(dst_s32, gc);
     }
 }
 

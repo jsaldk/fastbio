@@ -3,6 +3,20 @@ use crate::sequence::Sequence;
 
 extern "C" {
     pub fn famsa_cpu_detect_isa() -> i32;
+    pub fn famsa_cpu_filter_prim_u8(
+        q_hist32: *const u8,
+        q_len: u32,
+        part_hists32: *const u8,
+        part_lens: *const u32,
+        part_ptrs: *const *const u8,
+        part_d: *const f64,
+        n_part: u32,
+        pow075_lut: *const f64,
+        out_idx: *mut u32,
+        out_ptrs: *mut *const u8,
+        out_lens: *mut u32,
+        out_pass_len: *mut u64,
+    ) -> u32;
     pub fn famsa_cpu_build_bitmasks_u64(
         query_seq: *const u8,
         query_len: u32,
@@ -49,6 +63,21 @@ extern "C" {
         j_end: u32,
         out_t: *mut i64,
     );
+    pub fn famsa_cpu_merge_seqprof_h_run(
+        counters32: *mut i32,
+        scores32: *mut i64,
+        j_lo: u32,
+        j_hi: u32,
+        gap_slot: u32,
+        gc: i64,
+    );
+    pub fn famsa_cpu_merge_col_d(
+        dst_c32: *mut i32,
+        src_c32: *const i32,
+        dst_s32: *mut i64,
+        src_s32: *const i64,
+    );
+    pub fn famsa_cpu_add_gc_24(dst_s32: *mut i64, gc: i64);
     pub fn famsa_cpu_dp_row_seqseq(
         prev_d: *const i64,
         prev_h: *const i64,

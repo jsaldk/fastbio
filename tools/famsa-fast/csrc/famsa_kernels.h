@@ -15,6 +15,50 @@ extern "C" {
 
 int famsa_cpu_detect_isa(void);
 
+// Exact Prim candidate filter combining length lower bound and 20-AA composition L1 upper bound.
+// Returns the number of candidates written to out_idx/out_ptrs/out_lens.
+uint32_t famsa_cpu_filter_prim_u8(
+    const uint8_t* q_hist32,
+    uint32_t q_len,
+    const uint8_t* part_hists32,
+    const uint32_t* part_lens,
+    const uint8_t* const* part_ptrs,
+    const double* part_d,
+    uint32_t n_part,
+    const double* pow075_lut,
+    uint32_t* out_idx,
+    const uint8_t** out_ptrs,
+    uint32_t* out_lens,
+    uint64_t* out_pass_len);
+
+uint32_t famsa_cpu_filter_prim_u8_scalar(
+    const uint8_t* q_hist32,
+    uint32_t q_len,
+    const uint8_t* part_hists32,
+    const uint32_t* part_lens,
+    const uint8_t* const* part_ptrs,
+    const double* part_d,
+    uint32_t n_part,
+    const double* pow075_lut,
+    uint32_t* out_idx,
+    const uint8_t** out_ptrs,
+    uint32_t* out_lens,
+    uint64_t* out_pass_len);
+
+uint32_t famsa_cpu_filter_prim_u8_avx2(
+    const uint8_t* q_hist32,
+    uint32_t q_len,
+    const uint8_t* part_hists32,
+    const uint32_t* part_lens,
+    const uint8_t* const* part_ptrs,
+    const double* part_d,
+    uint32_t n_part,
+    const double* pow075_lut,
+    uint32_t* out_idx,
+    const uint8_t** out_ptrs,
+    uint32_t* out_lens,
+    uint64_t* out_pass_len);
+
 // Build 64-bit bitmasks U[25 * W] for a query sequence (symbols in 0..24; only 0..19 match)
 void famsa_cpu_build_bitmasks_u64(
     const uint8_t* query_seq,
@@ -117,6 +161,53 @@ void famsa_cpu_dp_dot_row_avx512(
     const int64_t* s2_soa, uint32_t stride_j,
     const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
     uint32_t j_start, uint32_t j_end, int64_t* out_t);
+
+// In-place profile merge SIMD helpers (stride = 32 elements per column; 24 amino acids).
+void famsa_cpu_merge_seqprof_h_run(
+    int32_t* counters32,
+    int64_t* scores32,
+    uint32_t j_lo,
+    uint32_t j_hi,
+    uint32_t gap_slot,
+    int64_t gc);
+
+void famsa_cpu_merge_seqprof_h_run_scalar(
+    int32_t* counters32,
+    int64_t* scores32,
+    uint32_t j_lo,
+    uint32_t j_hi,
+    uint32_t gap_slot,
+    int64_t gc);
+
+void famsa_cpu_merge_seqprof_h_run_avx2(
+    int32_t* counters32,
+    int64_t* scores32,
+    uint32_t j_lo,
+    uint32_t j_hi,
+    uint32_t gap_slot,
+    int64_t gc);
+
+void famsa_cpu_merge_col_d(
+    int32_t* dst_c32,
+    const int32_t* src_c32,
+    int64_t* dst_s32,
+    const int64_t* src_s32);
+
+void famsa_cpu_merge_col_d_scalar(
+    int32_t* dst_c32,
+    const int32_t* src_c32,
+    int64_t* dst_s32,
+    const int64_t* src_s32);
+
+void famsa_cpu_merge_col_d_avx2(
+    int32_t* dst_c32,
+    const int32_t* src_c32,
+    int64_t* dst_s32,
+    const int64_t* src_s32);
+
+void famsa_cpu_add_gc_24(int64_t* dst_s32, int64_t gc);
+void famsa_cpu_add_gc_24_scalar(int64_t* dst_s32, int64_t gc);
+void famsa_cpu_add_gc_24_avx2(int64_t* dst_s32, int64_t gc);
 
 // Fused branchless Seq-vs-Seq DP row kernel (exact FAMSA 2.5.2 AlignSeqSeq: t_H >= t_V, 2-way H/V)
 void famsa_cpu_dp_row_seqseq(
