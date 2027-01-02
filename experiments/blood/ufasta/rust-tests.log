@@ -1,0 +1,8 @@
+   Compiling ufasta-fast v0.2.0 (tools/ufasta-fast)
+    Finished `release` profile [optimized] target(s) in 7.80s
+     Running unittests src/main.rs (tools/ufasta-fast/target/release/build/ufasta-fast/860e3ffb6fa39256/out/ufasta_fast-860e3ffb6fa39256)
+
+running 1 test
+test fasta::push_u64_preserves_prefix_and_matches_display ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

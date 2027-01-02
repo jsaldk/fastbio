@@ -1,0 +1,42 @@
+namespace decbench
+
+@inline
+priv fn digit_at_a_time(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    if v == 0 {
+        out.push_byte('0')
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let i = 20u64
+    while v > 0 {
+        i -= 1
+        tmp[i] = '0' + (v % 10).to_u8()
+        v /= 10
+    }
+    out.push_bytes(tmp[i..])
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let out = std.bytes.Bytes.with_capacity((src.len() / 8) * 21)
+    let t0 = std.perf.now_ns()
+    let i = 0u64
+    while i < src.len() {
+        let v = std.bytes.load_u64_le(src, i)
+        digit_at_a_time(mut out, v)
+        out.push_byte('\n')
+        i += 8
+    }
+    let elapsed = std.perf.now_ns() - t0
+    std.sys.Stdio.eprintln("$elapsed")
+    std.sys.Stdio.write_out(out)?
+}
+
+test "extremes" {
+    let out = std.bytes.Bytes.new()
+    digit_at_a_time(mut out, 0)
+    out.push_byte(' ')
+    digit_at_a_time(mut out, std.u64.MAX)
+    assert out.to_str()? == "0 18446744073709551615"
+}

@@ -1,0 +1,91 @@
+diff --git a/tools/fastgz/Cargo.toml b/tools/fastgz/Cargo.toml
+--- a/tools/fastgz/Cargo.toml
++++ b/tools/fastgz/Cargo.toml
+@@ -8,6 +8,9 @@
+ [[bin]]
+ name = "fastgz"
+ path = "src/main.rs"
++
++[features]
++reuse-input = []
+
+ [dependencies]
+ crossbeam-channel = "0.5.15"
+diff --git a/tools/fastgz/src/gzip.rs b/tools/fastgz/src/gzip.rs
+--- a/tools/fastgz/src/gzip.rs
++++ b/tools/fastgz/src/gzip.rs
+@@ -220,6 +220,28 @@
+     }
+ }
+
++// Reuse initialized bytes from the previous full block. Short reads only
++// advance the cursor. Never return stale bytes from the unused suffix.
++#[cfg(feature = "reuse-input")]
++fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
++    buf.resize(target, 0);
++    let mut filled = 0;
++    while filled < target {
++        match reader.read(&mut buf[filled..]) {
++            Ok(0) => break,
++            Ok(n) => filled += n,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(e) => {
++                buf.truncate(filled);
++                return Err(e);
++            }
++        }
++    }
++    buf.truncate(filled);
++    Ok(filled)
++}
++
++#[cfg(not(feature = "reuse-input"))]
+ fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
+     buf.clear();
+     if buf.capacity() < target {
+@@ -1067,6 +1089,45 @@
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn chunk_handles_short_reads_interrupt_and_stale_tail() {
++        struct Fragments {
++            rest: &'static [u8],
++            calls: usize,
++        }
++        impl Read for Fragments {
++            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
++                self.calls += 1;
++                if self.calls == 2 {
++                    return Err(io::ErrorKind::Interrupted.into());
++                }
++                let n = dst.len().min(3);
++                self.rest.read(&mut dst[..n])
++            }
++        }
++        let mut reader = Fragments { rest: b"abcdefghij", calls: 0 };
++        let mut buf = vec![0xff; 8];
++        for expected in [b"abcdefgh".as_slice(), b"ij", b""] {
++            assert_eq!(read_chunk(&mut reader, &mut buf, 8).unwrap(), expected.len());
++            assert_eq!(buf, expected);
++        }
++    }
++
++    #[test]
++    fn chunk_retains_only_read_prefix_after_error() {
++        struct Fails;
++        impl Read for Fails {
++            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
++                Err(io::ErrorKind::BrokenPipe.into())
++            }
++        }
++        let mut reader = b"abc".as_slice().chain(Fails);
++        let mut buf = vec![0xff; 16];
++        let error = read_chunk(&mut reader, &mut buf, 16).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++        assert_eq!(buf, b"abc");
++    }
++
+     fn sample_fastq(n_records: usize) -> Vec<u8> {
+         let mut out = Vec::with_capacity(n_records * 220);
+         let bases = b"ACGTACGTACGTNNACGTACGT";

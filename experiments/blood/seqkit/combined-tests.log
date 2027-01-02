@@ -1,0 +1,19 @@
+
+running 2 tests
+test cmd::sort::natural_order_tests::decimal_ties_and_runs ... ok
+test cmd::sort::natural_order_tests::truncated_ranks_never_reverse_numeric_order ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/integration.rs (target/release/build/seqkit-fast/587995776f9afff3/out/integration-587995776f9afff3)
+
+running 5 tests
+test bt_bugs_12a_through_12e_regressions ... ok
+test corrupt_fq_gz_fails_fast_without_deadlock ... ok
+test determinism_threads_and_simd_dispatch ... ok
+test varlen_l_minus_2_and_q10_plus_fastq ... ok
+test malformed_fastq_fails_fast_without_deadlock ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+268 full CLI cases per variant with byte parity, including 80 also checked against a separate Python ordering oracle. Variants: ['combo'].

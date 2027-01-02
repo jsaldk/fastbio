@@ -1,0 +1,184 @@
+{
+  "results": {
+    "prefix-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.9527,"lower":0.8482,"upper":1.3969,"wins":5,"n":11},
+      "blood_vs_orig": {"speedup":5.6574,"lower":5.0997,"upper":8.5303,"wins":11,"n":11},
+      "prefix_vs_orig": {"speedup":2.2385,"lower":2.0255,"upper":3.6853,"wins":11,"n":11},
+      "direct_vs_orig": {"speedup":2.7195,"lower":2.4918,"upper":3.8934,"wins":10,"n":11},
+      "back_vs_orig": {"speedup":5.6199,"lower":5.0894,"upper":8.6261,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":2.2067,"lower":1.8959,"upper":2.4271,"wins":11,"n":11}
+    },
+    "plain-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.5313,"lower":0.4283,"upper":0.7114,"wins":0,"n":11},
+      "blood_vs_orig": {"speedup":2.1154,"lower":1.9005,"upper":2.4436,"wins":11,"n":11},
+      "prefix_vs_orig": {"speedup":0.8355,"lower":0.6398,"upper":1.014,"wins":3,"n":11},
+      "direct_vs_orig": {"speedup":1.1186,"lower":0.9678,"upper":1.4508,"wins":8,"n":11},
+      "back_vs_orig": {"speedup":2.3255,"lower":1.7093,"upper":2.4698,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":2.0401,"lower":1.5281,"upper":2.2604,"wins":11,"n":11}
+    },
+    "multi-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.7057,"lower":0.5901,"upper":0.7941,"wins":0,"n":11},
+      "blood_vs_orig": {"speedup":1.1823,"lower":1.0453,"upper":1.3278,"wins":10,"n":11},
+      "prefix_vs_orig": {"speedup":0.9509,"lower":0.7571,"upper":1.2173,"wins":5,"n":11},
+      "direct_vs_orig": {"speedup":1.3844,"lower":1.2533,"upper":1.6394,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":1.1595,"lower":1.0989,"upper":1.2765,"wins":10,"n":11},
+      "back_vs_direct": {"speedup":0.8768,"lower":0.6873,"upper":0.9465,"wins":1,"n":11}
+    },
+    "random-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.7485,"lower":0.7139,"upper":0.7974,"wins":2,"n":11},
+      "blood_vs_orig": {"speedup":2.3004,"lower":2.1889,"upper":3.0018,"wins":10,"n":11},
+      "prefix_vs_orig": {"speedup":1.0096,"lower":0.9859,"upper":1.2752,"wins":6,"n":11},
+      "direct_vs_orig": {"speedup":0.9945,"lower":0.9476,"upper":1.1964,"wins":5,"n":11},
+      "back_vs_orig": {"speedup":2.5178,"lower":2.2567,"upper":2.7265,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":2.3231,"lower":2.1544,"upper":2.6735,"wins":11,"n":11}
+    },
+    "fixtures-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.7606,"lower":0.7331,"upper":0.7765,"wins":1,"n":11},
+      "blood_vs_orig": {"speedup":1.3542,"lower":1.295,"upper":1.3862,"wins":10,"n":11},
+      "prefix_vs_orig": {"speedup":0.9324,"lower":0.8912,"upper":0.9728,"wins":1,"n":11},
+      "direct_vs_orig": {"speedup":1.1816,"lower":0.9611,"upper":1.2689,"wins":8,"n":11},
+      "back_vs_orig": {"speedup":1.3997,"lower":1.3525,"upper":1.4704,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":1.1801,"lower":1.1271,"upper":1.2215,"wins":11,"n":11}
+    },
+    "collision-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.8095,"lower":0.7556,"upper":0.8636,"wins":0,"n":11},
+      "blood_vs_orig": {"speedup":1.1423,"lower":1.0692,"upper":1.2304,"wins":10,"n":11},
+      "prefix_vs_orig": {"speedup":0.9858,"lower":0.585,"upper":1.0877,"wins":4,"n":11},
+      "direct_vs_orig": {"speedup":1.8297,"lower":1.6973,"upper":1.9608,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":1.1043,"lower":1.058,"upper":1.2279,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":0.6234,"lower":0.5685,"upper":0.7517,"wins":0,"n":11}
+    },
+    "sorted-1t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.8719,"lower":0.8311,"upper":0.9004,"wins":0,"n":11},
+      "blood_vs_orig": {"speedup":0.8549,"lower":0.8084,"upper":0.8644,"wins":0,"n":11},
+      "prefix_vs_orig": {"speedup":0.905,"lower":0.8908,"upper":0.966,"wins":2,"n":11},
+      "direct_vs_orig": {"speedup":1.0593,"lower":1.0465,"upper":1.0977,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":0.9744,"lower":0.927,"upper":0.9805,"wins":2,"n":11},
+      "back_vs_direct": {"speedup":0.9094,"lower":0.8588,"upper":0.931,"wins":0,"n":11}
+    },
+    "prefix-4t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.9726,"lower":0.7628,"upper":1.0526,"wins":5,"n":11},
+      "blood_vs_orig": {"speedup":2.7646,"lower":1.9971,"upper":3.7526,"wins":11,"n":11},
+      "prefix_vs_orig": {"speedup":1.6168,"lower":1.2688,"upper":1.8386,"wins":10,"n":11},
+      "direct_vs_orig": {"speedup":1.8359,"lower":1.5093,"upper":2.1399,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":2.6434,"lower":2.2385,"upper":3.2915,"wins":11,"n":11},
+      "back_vs_direct": {"speedup":1.4831,"lower":1.3442,"upper":1.7929,"wins":11,"n":11}
+    },
+    "multi-4t-96B": {
+      "bloodcmp_vs_orig": {"speedup":0.874,"lower":0.7393,"upper":1.1926,"wins":4,"n":11},
+      "blood_vs_orig": {"speedup":0.9883,"lower":0.8555,"upper":1.1313,"wins":4,"n":11},
+      "prefix_vs_orig": {"speedup":0.9696,"lower":0.8629,"upper":1.0883,"wins":4,"n":11},
+      "direct_vs_orig": {"speedup":1.2341,"lower":0.8113,"upper":1.6662,"wins":7,"n":11},
+      "back_vs_orig": {"speedup":1.0035,"lower":0.8892,"upper":1.1658,"wins":6,"n":11},
+      "back_vs_direct": {"speedup":0.8338,"lower":0.7205,"upper":0.9973,"wins":2,"n":11}
+    },
+    "multi-1t-2048B": {
+      "bloodcmp_vs_orig": {"speedup":0.9034,"lower":0.8806,"upper":0.9895,"wins":2,"n":11},
+      "blood_vs_orig": {"speedup":1.2641,"lower":1.1654,"upper":1.3578,"wins":10,"n":11},
+      "prefix_vs_orig": {"speedup":0.9787,"lower":0.9108,"upper":1.1627,"wins":5,"n":11},
+      "direct_vs_orig": {"speedup":1.2386,"lower":1.1371,"upper":1.4175,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":1.2547,"lower":1.2046,"upper":1.4276,"wins":10,"n":11},
+      "back_vs_direct": {"speedup":1.065,"lower":0.9301,"upper":1.174,"wins":7,"n":11}
+    }
+  },
+  "repeat": {
+    "prefix-1t-96B": {
+      "direct_vs_orig": {"speedup":2.4791,"lower":2.4244,"upper":2.8957,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":6.315,"lower":5.9019,"upper":7.1754,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":6.0415,"lower":5.6681,"upper":7.2363,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":2.4576,"lower":2.3106,"upper":2.5883,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":1.0071,"lower":0.8767,"upper":1.104,"wins":6,"n":11}
+    },
+    "plain-1t-96B": {
+      "direct_vs_orig": {"speedup":1.279,"lower":1.2144,"upper":1.69,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":2.7187,"lower":2.611,"upper":3.3709,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":2.791,"lower":2.6017,"upper":3.6312,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":2.2142,"lower":2.1007,"upper":2.3353,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":1.0146,"lower":0.9809,"upper":1.0772,"wins":7,"n":11}
+    },
+    "multi-1t-96B": {
+      "direct_vs_orig": {"speedup":1.2492,"lower":1.1343,"upper":1.3883,"wins":10,"n":11},
+      "back_vs_orig": {"speedup":1.3178,"lower":1.2356,"upper":1.3788,"wins":10,"n":11},
+      "combo_vs_orig": {"speedup":1.8101,"lower":1.5585,"upper":1.9564,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":1.3741,"lower":1.2827,"upper":1.749,"wins":10,"n":11},
+      "combo_vs_back": {"speedup":1.3958,"lower":1.2773,"upper":1.4926,"wins":10,"n":11}
+    },
+    "random-1t-96B": {
+      "direct_vs_orig": {"speedup":1.0264,"lower":0.9443,"upper":1.1266,"wins":7,"n":11},
+      "back_vs_orig": {"speedup":2.809,"lower":2.3221,"upper":3.2538,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":2.7762,"lower":2.5011,"upper":2.8764,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":2.6568,"lower":2.3807,"upper":2.9263,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":0.997,"lower":0.899,"upper":1.1881,"wins":5,"n":11}
+    },
+    "fixtures-1t-96B": {
+      "direct_vs_orig": {"speedup":1.164,"lower":1.0738,"upper":1.2587,"wins":9,"n":11},
+      "back_vs_orig": {"speedup":1.4091,"lower":1.23,"upper":1.4788,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":1.8153,"lower":1.6492,"upper":1.8374,"wins":10,"n":11},
+      "combo_vs_direct": {"speedup":1.4535,"lower":1.4151,"upper":1.616,"wins":10,"n":11},
+      "combo_vs_back": {"speedup":1.2598,"lower":1.1782,"upper":1.3222,"wins":10,"n":11}
+    },
+    "collision-1t-96B": {
+      "direct_vs_orig": {"speedup":1.6279,"lower":1.5997,"upper":1.8538,"wins":10,"n":11},
+      "back_vs_orig": {"speedup":1.1005,"lower":0.3613,"upper":1.2267,"wins":8,"n":11},
+      "combo_vs_orig": {"speedup":2.3408,"lower":1.8382,"upper":2.5294,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":1.3404,"lower":1.1404,"upper":1.5538,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":2.0619,"lower":1.7512,"upper":4.7492,"wins":11,"n":11}
+    },
+    "sorted-1t-96B": {
+      "direct_vs_orig": {"speedup":1.0273,"lower":0.9713,"upper":1.0554,"wins":6,"n":11},
+      "back_vs_orig": {"speedup":0.974,"lower":0.9134,"upper":1.0024,"wins":3,"n":11},
+      "combo_vs_orig": {"speedup":1.0271,"lower":1.0098,"upper":1.0748,"wins":9,"n":11},
+      "combo_vs_direct": {"speedup":1.0131,"lower":0.9864,"upper":1.0396,"wins":7,"n":11},
+      "combo_vs_back": {"speedup":1.0879,"lower":0.9743,"upper":1.1376,"wins":8,"n":11}
+    },
+    "prefix-4t-96B": {
+      "direct_vs_orig": {"speedup":1.742,"lower":1.5292,"upper":2.0108,"wins":10,"n":11},
+      "back_vs_orig": {"speedup":3.09,"lower":2.6744,"upper":3.5452,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":3.0734,"lower":2.7487,"upper":3.7764,"wins":10,"n":11},
+      "combo_vs_direct": {"speedup":1.8512,"lower":1.3756,"upper":2.0578,"wins":10,"n":11},
+      "combo_vs_back": {"speedup":1.0055,"lower":0.9515,"upper":1.1116,"wins":6,"n":11}
+    },
+    "multi-4t-96B": {
+      "direct_vs_orig": {"speedup":1.1817,"lower":0.9379,"upper":1.3707,"wins":8,"n":11},
+      "back_vs_orig": {"speedup":1.1273,"lower":1.0184,"upper":1.1936,"wins":9,"n":11},
+      "combo_vs_orig": {"speedup":1.1731,"lower":1.0701,"upper":1.3156,"wins":10,"n":11},
+      "combo_vs_direct": {"speedup":1.0078,"lower":0.8927,"upper":1.4027,"wins":6,"n":11},
+      "combo_vs_back": {"speedup":1.1088,"lower":0.9992,"upper":1.1974,"wins":8,"n":11}
+    },
+    "multi-1t-2048B": {
+      "direct_vs_orig": {"speedup":1.112,"lower":0.935,"upper":1.2298,"wins":6,"n":11},
+      "back_vs_orig": {"speedup":1.2918,"lower":1.0552,"upper":1.5725,"wins":10,"n":11},
+      "combo_vs_orig": {"speedup":1.4956,"lower":1.2102,"upper":1.6627,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":1.3161,"lower":1.2701,"upper":1.3592,"wins":10,"n":11},
+      "combo_vs_back": {"speedup":1.1884,"lower":1.1092,"upper":1.2177,"wins":9,"n":11}
+    },
+    "fixtures-1t-256B": {
+      "direct_vs_orig": {"speedup":1.1006,"lower":0.8959,"upper":1.5128,"wins":7,"n":11},
+      "back_vs_orig": {"speedup":1.1166,"lower":0.7049,"upper":1.3606,"wins":8,"n":11},
+      "combo_vs_orig": {"speedup":1.1963,"lower":1.005,"upper":1.3314,"wins":9,"n":11},
+      "combo_vs_direct": {"speedup":1.038,"lower":0.7697,"upper":1.4175,"wins":6,"n":11},
+      "combo_vs_back": {"speedup":1.0458,"lower":0.8286,"upper":1.3014,"wins":7,"n":11}
+    },
+    "collision-4t-96B": {
+      "direct_vs_orig": {"speedup":1.4926,"lower":1.3781,"upper":1.6375,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":1.1046,"lower":0.9411,"upper":1.2592,"wins":8,"n":11},
+      "combo_vs_orig": {"speedup":1.4719,"lower":1.2507,"upper":1.6077,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":0.9698,"lower":0.8962,"upper":1.0492,"wins":4,"n":11},
+      "combo_vs_back": {"speedup":1.3011,"lower":1.1786,"upper":1.4554,"wins":10,"n":11}
+    },
+    "prefix-1t-320B": {
+      "direct_vs_orig": {"speedup":2.3444,"lower":2.2353,"upper":2.7098,"wins":11,"n":11},
+      "back_vs_orig": {"speedup":5.1752,"lower":4.5381,"upper":5.8024,"wins":11,"n":11},
+      "combo_vs_orig": {"speedup":4.9559,"lower":4.2543,"upper":5.9891,"wins":11,"n":11},
+      "combo_vs_direct": {"speedup":2.0983,"lower":1.7507,"upper":2.2866,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":0.9333,"lower":0.8331,"upper":1.1036,"wins":4,"n":11}
+    },
+    "multi-1t-320B": {
+      "direct_vs_orig": {"speedup":1.2839,"lower":0.8842,"upper":1.4023,"wins":8,"n":11},
+      "back_vs_orig": {"speedup":1.36,"lower":1.1328,"upper":1.4777,"wins":9,"n":11},
+      "combo_vs_orig": {"speedup":1.7466,"lower":1.6054,"upper":1.8417,"wins":10,"n":11},
+      "combo_vs_direct": {"speedup":1.3837,"lower":1.1303,"upper":1.6659,"wins":11,"n":11},
+      "combo_vs_back": {"speedup":1.29,"lower":1.1519,"upper":1.4319,"wins":11,"n":11}
+    }
+  }
+}

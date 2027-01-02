@@ -1,0 +1,29 @@
+namespace chunkbench
+
+// Reader-only harness for Unix pipes. The build script flips REUSE.
+priv const REUSE: bool = false
+priv const BLOCK: u64 = 1048576
+
+priv fn read_block(mut bytes: std.bytes.Bytes) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let count = 0u64
+    if REUSE { bytes.resize(BLOCK, 0) } else { bytes.clear() }
+    while count < BLOCK {
+        if !REUSE { bytes.resize(BLOCK, 0) }
+        let dst = bytes.slice_mut(count, BLOCK)
+        let n = std.os.Libc.read(0, mut dst)?.to_u64()
+        count += n
+        if !REUSE { bytes.truncate(count) }
+        if n == 0 { break }
+    }
+    bytes.truncate(count)
+    count
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(BLOCK)
+    while read_block(mut bytes)? > 0 {
+        std.sys.Stdio.write_out(bytes)?
+    }
+}
