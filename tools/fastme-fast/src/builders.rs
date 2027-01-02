@@ -14,37 +14,40 @@ use crate::tree::{AdjEntry, Tree};
 /// Build a BioNJ tree (Gascuel 1997) using flat row-major contiguous active matrices
 /// and runtime-dispatched AVX-512 / AVX2 row-min scan.
 pub fn build_bionj(dm: &DistanceMatrix) -> Tree {
-    build_nj_family(dm, NjKind::BioNj)
+    build_nj_family(dm.clone(), NjKind::BioNj)
 }
 
 /// Build a Saitou-Nei NJ tree (1987).
 pub fn build_nj(dm: &DistanceMatrix) -> Tree {
-    build_nj_family(dm, NjKind::Nj)
+    build_nj_family(dm.clone(), NjKind::Nj)
 }
 
 /// Build a Gascuel (1997) Unweighted NJ (UNJ) tree.
 pub fn build_unj(dm: &DistanceMatrix) -> Tree {
-    build_nj_family(dm, NjKind::Unj)
+    build_nj_family(dm.clone(), NjKind::Unj)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NjKind {
+pub(crate) enum NjKind {
     BioNj,
     Nj,
     Unj,
 }
 
-fn build_nj_family(dm: &DistanceMatrix, kind: NjKind) -> Tree {
+/// Consume the input as the mutable distance workspace. Callers retaining
+/// distances for output, search or length re-fitting use the borrowed wrappers.
+pub(crate) fn build_nj_family(dm: DistanceMatrix, kind: NjKind) -> Tree {
     let n = dm.n();
     if n == 2 {
-        return Tree::two_leaf(dm.names.clone(), dm.get(0, 1));
+        let distance = dm.get(0, 1);
+        return Tree::two_leaf(dm.names, distance);
     }
 
-    let mut tree = Tree::with_leaves(dm.names.clone());
+    let mut tree = Tree::with_leaves(dm.names);
     // Contiguous active matrix of stride `n`, active indices in `0..m`
-    let mut d = dm.data.clone();
+    let mut d = dm.data;
     let mut v = if kind == NjKind::BioNj {
-        dm.data.clone()
+        d.clone()
     } else {
         Vec::new()
     };

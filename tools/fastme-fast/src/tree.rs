@@ -915,6 +915,38 @@ impl Tree {
     }
 
     pub fn to_newick(&self, precision: usize, abs_bl_for_boot: bool) -> String {
+        self.newick_at_leaf(0, precision, abs_bl_for_boot)
+    }
+
+    /// Stock BioNJ orders each join by decreasing surviving input slot and
+    /// keeps the larger slot. The final three slots are printed in ascending
+    /// order, then rerooted along the left spine of the last subtree.
+    /// Only call on a native, unmodified BioNJ builder result. Internal node
+    /// IDs are chronological and each node's first two edges are its children.
+    pub fn into_bionj_newick(mut self, precision: usize) -> String {
+        if self.n_leaves < 3 {
+            return self.to_newick(precision, false);
+        }
+        let last = self.n_leaves - 1;
+        let center = self.adj.len() - 1;
+        let mut slot: Vec<_> = (0..self.adj.len()).collect();
+        for node in self.n_leaves..center {
+            let edges = &mut self.adj[node];
+            debug_assert!(edges[0].to < node && edges[1].to < node && edges[2].to > node);
+            if slot[edges[0].to] < slot[edges[1].to] {
+                edges.swap(0, 1);
+            }
+            slot[node] = slot[edges[0].to];
+            if slot[node] == last {
+                // On rerooting, the old parent replaces the left child.
+                edges.swap(0, 2);
+            }
+        }
+        self.adj[center].sort_unstable_by_key(|edge| slot[edge.to]);
+        self.newick_at_leaf(last, precision, false)
+    }
+
+    fn newick_at_leaf(&self, leaf: usize, precision: usize, abs_bl_for_boot: bool) -> String {
         let mut out = String::with_capacity(self.n_leaves * 24);
         if self.n_leaves == 2 {
             out.push('(');
@@ -927,8 +959,8 @@ impl Tree {
             return out;
         }
 
-        let e0 = self.adj[0][0].edge;
-        let r = self.adj[0][0].to;
+        let e0 = self.adj[leaf][0].edge;
+        let r = self.adj[leaf][0].to;
         let (c1, c2) = self.other_two(r, e0);
 
         out.push('(');
@@ -936,7 +968,7 @@ impl Tree {
         out.push(',');
         self.write_subtree(c2.to, c2.edge, precision, abs_bl_for_boot, &mut out);
         out.push(',');
-        out.push_str(&self.names[0]);
+        out.push_str(&self.names[leaf]);
         out.push(':');
         write_fmt_bl(&mut out, self.edges[e0].length, precision, abs_bl_for_boot);
         out.push_str(");");
