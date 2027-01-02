@@ -18,11 +18,12 @@ int blastmask_simd_detect(void);
 /*
  * Encode ASCII protein sequence to [0..19] (standard 20 AAs, case-insensitive)
  * and 20 for any non-standard/ambiguous character.
+ * Returns 1 if any byte mapped to 20 (bogus/ambiguous), else 0.
  */
-void blastmask_encode_aa(const uint8_t *src, uint8_t *dst, size_t len, int level);
-void blastmask_encode_aa_scalar(const uint8_t *src, uint8_t *dst, size_t len);
-void blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len);
-void blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len);
+int blastmask_encode_aa(const uint8_t *src, uint8_t *dst, size_t len, int level);
+int blastmask_encode_aa_scalar(const uint8_t *src, uint8_t *dst, size_t len);
+int blastmask_encode_aa_avx2(const uint8_t *src, uint8_t *dst, size_t len);
+int blastmask_encode_aa_avx512(const uint8_t *src, uint8_t *dst, size_t len);
 
 /*
  * Encode ASCII DNA sequence to:

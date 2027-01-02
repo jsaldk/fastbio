@@ -1,15 +1,17 @@
-use blastmask_fast::cli::{self, Config, DeviceMode, Program};
+use blastmask_fast::cli::{self, Config, DeviceMode, OutFmt, Program};
 use blastmask_fast::dust::{self, DustParams, DustScratch};
-use blastmask_fast::fasta::{self, FastaArena};
-use blastmask_fast::format;
+use blastmask_fast::fasta::{self, FastaArena, FastaChunkReader};
+use blastmask_fast::format::{self, FormatScratch};
 use blastmask_fast::gpu::CudaBackend;
 use blastmask_fast::seg::{self, SegParams, SegScratch};
 use blastmask_fast::simd::SimdLevel;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs::File;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 fn run_seg_cpu(
     arena: &FastaArena,
@@ -30,7 +32,6 @@ fn run_seg_cpu(
         return results;
     }
 
-    // Dynamic work-stealing chunks so varying protein lengths balance cleanly across threads.
     let next_idx = AtomicUsize::new(0);
     let chunk = 256usize;
     let n_workers = threads.min(n.div_ceil(chunk));
@@ -89,7 +90,6 @@ fn run_dust_cpu(
         results[0] = dust::mask_dna_sequence(arena.seq(0), params, simd_level, threads);
         return results;
     }
-    // If many contigs, distribute contigs dynamically; if few huge contigs, parallelize inside each.
     if n >= threads * 2 {
         let next_idx = AtomicUsize::new(0);
         let results_ptr = results.as_mut_ptr() as usize;
@@ -145,12 +145,8 @@ fn run_seg_gpu(
     if n == 0 {
         return Ok(Vec::new());
     }
-    // Send normal proteins (<= 2048 aa, >99% of SwissProt) to GPU while overlapping any
-    // rare giant proteins (e.g., 34k-aa Titin) concurrently on CPU threads to eliminate GPU
-    // single-thread tail stragglers.
     let gpu_max_len: u32 = 2_048;
-    let can_gpu_all = params.window <= 64
-        && arena.seq_lens.iter().all(|&l| l <= gpu_max_len);
+    let can_gpu_all = params.window <= 64 && arena.seq_lens.iter().all(|&l| l <= gpu_max_len);
 
     if !can_gpu_all {
         if params.window > 64 {
@@ -266,7 +262,6 @@ fn run_dust_gpu(
         return Ok(run_dust_cpu(arena, params, simd_level, threads));
     }
 
-    // Check which sequences contain 'N'/'-' (handled cleanly on CPU so hard-gap semantics match 100%).
     let mut results = vec![Vec::new(); n];
     let mut gpu_ids = Vec::with_capacity(n);
     let mut gpu_offsets = Vec::with_capacity(n);
@@ -311,6 +306,414 @@ fn run_dust_gpu(
     Ok(results)
 }
 
+enum MaskParams {
+    Seg(SegParams),
+    Dust(DustParams),
+}
+
+struct WorkerScratch {
+    arena: FastaArena,
+    seg: SegScratch,
+    dust: DustScratch,
+    ivs: Vec<(u32, u32)>,
+    fmt: FormatScratch,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            arena: FastaArena::with_capacity(1 << 20),
+            seg: SegScratch::new(),
+            dust: DustScratch::new(),
+            ivs: Vec::with_capacity(32),
+            fmt: FormatScratch::new(),
+        }
+    }
+}
+
+/// Parse, mask, and format one complete-record raw FASTA chunk into `out_buf`.
+#[allow(clippy::too_many_arguments)]
+fn process_chunk(
+    raw: &[u8],
+    base_record_idx: usize,
+    cfg: &Config,
+    params: &MaskParams,
+    simd_level: SimdLevel,
+    intra_dust_threads: usize,
+    scratch: &mut WorkerScratch,
+    out_buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    fasta::parse_fasta_into(raw, &mut scratch.arena, simd_level)?;
+    out_buf.clear();
+    let n = scratch.arena.len();
+    let mut emitted_in_buf = false;
+
+    match params {
+        MaskParams::Seg(seg_p) => {
+            for i in 0..n {
+                seg::mask_protein_into(
+                    scratch.arena.seq(i),
+                    seg_p,
+                    simd_level,
+                    &mut scratch.seg,
+                    &mut scratch.ivs,
+                );
+                format::format_one_record(
+                    out_buf,
+                    scratch.arena.header(i),
+                    scratch.arena.seq(i),
+                    &scratch.ivs,
+                    base_record_idx + i,
+                    cfg,
+                    simd_level,
+                    &mut scratch.fmt,
+                    &mut emitted_in_buf,
+                );
+            }
+        }
+        MaskParams::Dust(dust_p) => {
+            let dust_threads = if n == 1 { intra_dust_threads } else { 1 };
+            for i in 0..n {
+                dust::mask_dna_sequence_into(
+                    scratch.arena.seq(i),
+                    *dust_p,
+                    simd_level,
+                    dust_threads,
+                    &mut scratch.dust,
+                    &mut scratch.ivs,
+                );
+                format::format_one_record(
+                    out_buf,
+                    scratch.arena.header(i),
+                    scratch.arena.seq(i),
+                    &scratch.ivs,
+                    base_record_idx + i,
+                    cfg,
+                    simd_level,
+                    &mut scratch.fmt,
+                    &mut emitted_in_buf,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bounded-memory single-threaded streaming execution.
+fn run_cpu_streaming_1t<W: Write>(
+    cfg: &Config,
+    params: &MaskParams,
+    simd_level: SimdLevel,
+    out: &mut W,
+) -> Result<(), String> {
+    let reader = fasta::open_input_reader(&cfg.input)
+        .map_err(|e| format!("failed to read input `{}`: {e}", cfg.input))?;
+    let mut chunker = FastaChunkReader::new(reader);
+    let mut raw = Vec::with_capacity(1 << 20);
+    let mut out_buf = Vec::with_capacity(1 << 20);
+    let mut scratch = WorkerScratch::new();
+    let mut base_idx = 0usize;
+    let mut emitted_any = false;
+
+    format::write_stream_header(out, cfg)
+        .map_err(|e| format!("failed to write output header: {e}"))?;
+
+    while chunker
+        .next_chunk(&mut raw, 1 << 20)
+        .map_err(|e| format!("failed to read input `{}`: {e}", cfg.input))?
+    {
+        process_chunk(
+            &raw,
+            base_idx,
+            cfg,
+            params,
+            simd_level,
+            1,
+            &mut scratch,
+            &mut out_buf,
+        )?;
+        base_idx += scratch.arena.len();
+        format::write_formatted_chunk(out, &out_buf, cfg, &mut emitted_any)
+            .map_err(|e| format!("failed to write output: {e}"))?;
+    }
+
+    format::write_stream_footer(out, cfg, emitted_any)
+        .map_err(|e| format!("failed to write output footer: {e}"))?;
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
+struct WorkItem {
+    batch_id: usize,
+    base_record_idx: usize,
+    raw: Vec<u8>,
+}
+
+struct ReadyItem {
+    batch_id: usize,
+    out: Vec<u8>,
+}
+
+struct WorkQueueState {
+    queue: VecDeque<WorkItem>,
+    closed: bool,
+}
+
+struct OutQueueState {
+    ready: BTreeMap<usize, Vec<u8>>,
+    next_write: usize,
+    workers_left: usize,
+}
+
+/// Bounded-memory pipelined multi-threaded streaming execution:
+/// reader -> bounded work queue -> parallel parse+mask+format workers -> ordered writer.
+/// Zero busy-spin barriers (condvar-driven), safe under `taskset -c 0` oversubscription.
+fn run_cpu_streaming_mt<W: Write>(
+    cfg: &Config,
+    params: &MaskParams,
+    simd_level: SimdLevel,
+    out: &mut W,
+) -> Result<(), String> {
+    let reader = fasta::open_input_reader(&cfg.input)
+        .map_err(|e| format!("failed to read input `{}`: {e}", cfg.input))?;
+
+    format::write_stream_header(out, cfg)
+        .map_err(|e| format!("failed to write output header: {e}"))?;
+
+    let n_workers = cfg.threads.max(1);
+    let max_in_flight = (n_workers * 2).clamp(4, 32);
+    let target_chunk = if cfg.program == Program::Dustmasker {
+        1 << 20
+    } else {
+        2 << 20
+    };
+    let needs_global_idx = matches!(
+        cfg.outfmt,
+        OutFmt::MaskInfoAsn1Text | OutFmt::SeqLocAsn1Text
+    );
+
+    let work_q = (
+        Mutex::new(WorkQueueState {
+            queue: VecDeque::with_capacity(max_in_flight),
+            closed: false,
+        }),
+        Condvar::new(), // workers wait for work
+        Condvar::new(), // producer waits for queue space
+    );
+    let out_q = (
+        Mutex::new(OutQueueState {
+            ready: BTreeMap::new(),
+            next_write: 0,
+            workers_left: n_workers,
+        }),
+        Condvar::new(), // writer waits for next_write
+        Condvar::new(), // workers wait for bounded ready buffer
+    );
+    let raw_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::with_capacity(max_in_flight));
+    let out_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::with_capacity(max_in_flight));
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let record_err = |msg: String| {
+        let mut g = first_err.lock().unwrap();
+        if g.is_none() {
+            *g = Some(msg);
+        }
+        abort.store(true, Ordering::Release);
+        work_q.1.notify_all();
+        work_q.2.notify_all();
+        out_q.1.notify_all();
+        out_q.2.notify_all();
+    };
+
+    let mut emitted_any = false;
+
+    std::thread::scope(|s| {
+        // Producer thread: reads raw FASTA chunks split at `\n>` boundaries.
+        let producer = s.spawn(|| {
+            let mut chunker = FastaChunkReader::new(reader);
+            let mut batch_id = 0usize;
+            let mut base_idx = 0usize;
+
+            loop {
+                if abort.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut raw = {
+                    let mut p = raw_pool.lock().unwrap();
+                    p.pop().unwrap_or_else(|| Vec::with_capacity(target_chunk + 65536))
+                };
+                match chunker.next_chunk(&mut raw, target_chunk) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        record_err(format!("failed to read input `{}`: {e}", cfg.input));
+                        break;
+                    }
+                }
+                let rec_count = if needs_global_idx {
+                    fasta::count_records_in_chunk(&raw, simd_level)
+                } else {
+                    0
+                };
+                let item = WorkItem {
+                    batch_id,
+                    base_record_idx: base_idx,
+                    raw,
+                };
+                batch_id += 1;
+                base_idx += rec_count;
+
+                let mut st = work_q.0.lock().unwrap();
+                while st.queue.len() >= max_in_flight && !abort.load(Ordering::Acquire) {
+                    st = work_q.2.wait(st).unwrap();
+                }
+                if abort.load(Ordering::Acquire) {
+                    break;
+                }
+                st.queue.push_back(item);
+                work_q.1.notify_one();
+            }
+
+            let mut st = work_q.0.lock().unwrap();
+            st.closed = true;
+            work_q.1.notify_all();
+        });
+
+        // Worker threads: parse, mask, and format chunks in parallel.
+        let mut workers = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            workers.push(s.spawn(|| {
+                let mut scratch = WorkerScratch::new();
+                loop {
+                    let item = {
+                        let mut st = work_q.0.lock().unwrap();
+                        loop {
+                            if abort.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            if let Some(it) = st.queue.pop_front() {
+                                work_q.2.notify_one();
+                                break Some(it);
+                            }
+                            if st.closed {
+                                break None;
+                            }
+                            st = work_q.1.wait(st).unwrap();
+                        }
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+
+                    let mut out_buf = {
+                        let mut p = out_pool.lock().unwrap();
+                        p.pop().unwrap_or_else(|| Vec::with_capacity(1 << 20))
+                    };
+                    let res = process_chunk(
+                        &item.raw,
+                        item.base_record_idx,
+                        cfg,
+                        params,
+                        simd_level,
+                        n_workers,
+                        &mut scratch,
+                        &mut out_buf,
+                    );
+                    // Recycle `item.raw` unless it was a giant single-record buffer (> 16 MiB).
+                    if item.raw.capacity() <= 16 << 20 {
+                        let mut p = raw_pool.lock().unwrap();
+                        if p.len() < max_in_flight {
+                            p.push(item.raw);
+                        }
+                    }
+
+                    if let Err(e) = res {
+                        record_err(e);
+                        break;
+                    }
+
+                    let mut ost = out_q.0.lock().unwrap();
+                    while ost.ready.len() >= max_in_flight
+                        && item.batch_id != ost.next_write
+                        && !abort.load(Ordering::Acquire)
+                    {
+                        ost = out_q.2.wait(ost).unwrap();
+                    }
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let ready_item = ReadyItem {
+                        batch_id: item.batch_id,
+                        out: out_buf,
+                    };
+                    ost.ready.insert(ready_item.batch_id, ready_item.out);
+                    if ready_item.batch_id == ost.next_write {
+                        out_q.1.notify_one();
+                    }
+                }
+
+                let mut ost = out_q.0.lock().unwrap();
+                ost.workers_left -= 1;
+                if ost.workers_left == 0 {
+                    out_q.1.notify_one();
+                }
+            }));
+        }
+
+        // Main thread acts as ordered writer (zero extra thread, direct access to `out`).
+        loop {
+            let chunk = {
+                let mut ost = out_q.0.lock().unwrap();
+                loop {
+                    if abort.load(Ordering::Acquire) {
+                        break None;
+                    }
+                    let next_id = ost.next_write;
+                    if let Some(buf) = ost.ready.remove(&next_id) {
+                        ost.next_write += 1;
+                        out_q.2.notify_all();
+                        break Some(buf);
+                    }
+                    if ost.workers_left == 0 {
+                        break None;
+                    }
+                    ost = out_q.1.wait(ost).unwrap();
+                }
+            };
+            let Some(buf) = chunk else {
+                break;
+            };
+            if let Err(e) = format::write_formatted_chunk(out, &buf, cfg, &mut emitted_any) {
+                record_err(format!("failed to write output: {e}"));
+                break;
+            }
+            if buf.capacity() <= 16 << 20 {
+                let mut p = out_pool.lock().unwrap();
+                if p.len() < max_in_flight {
+                    p.push(buf);
+                }
+            }
+        }
+
+        let _ = producer.join();
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+
+    format::write_stream_footer(out, cfg, emitted_any)
+        .map_err(|e| format!("failed to write output footer: {e}"))?;
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
 fn run(cfg: &Config) -> Result<(), String> {
     let simd_level = SimdLevel::from_override(cfg.simd_override);
 
@@ -322,44 +725,70 @@ fn run(cfg: &Config) -> Result<(), String> {
         DeviceMode::Auto => CudaBackend::try_load().ok(),
     };
 
-    let raw = fasta::read_input_bytes(&cfg.input)
-        .map_err(|e| format!("failed to read input `{}`: {e}", cfg.input))?;
-    let arena = fasta::parse_fasta(&raw);
-    drop(raw);
+    if let Some(ref backend) = gpu_backend {
+        let raw = fasta::read_input_bytes(&cfg.input)
+            .map_err(|e| format!("failed to read input `{}`: {e}", cfg.input))?;
+        let mut arena = FastaArena::with_capacity(raw.len());
+        fasta::parse_fasta_into(&raw, &mut arena, simd_level)?;
+        drop(raw);
 
-    let masks = match cfg.program {
-        Program::Segmasker => {
-            let params = SegParams::new(cfg.seg_window, cfg.seg_locut, cfg.seg_hicut);
-            if let Some(ref backend) = gpu_backend {
+        let masks = match cfg.program {
+            Program::Segmasker => {
+                let params = SegParams::new(cfg.seg_window, cfg.seg_locut, cfg.seg_hicut);
                 run_seg_gpu(backend, &arena, &params, simd_level, cfg.threads)?
-            } else {
-                run_seg_cpu(&arena, &params, simd_level, cfg.threads)
             }
-        }
-        Program::Dustmasker => {
-            let params = DustParams::new(cfg.dust_window, cfg.dust_level, cfg.dust_linker);
-            if let Some(ref backend) = gpu_backend {
+            Program::Dustmasker => {
+                let params = DustParams::new(cfg.dust_window, cfg.dust_level, cfg.dust_linker);
                 run_dust_gpu(backend, &arena, params, simd_level, cfg.threads)?
-            } else {
-                run_dust_cpu(&arena, params, simd_level, cfg.threads)
             }
+        };
+
+        if cfg.output == "-" {
+            let stdout = io::stdout();
+            let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+            format::write_results(&mut out, &arena, &masks, cfg, simd_level)
+                .map_err(|e| format!("failed to write stdout: {e}"))?;
+        } else {
+            let f = File::create(&cfg.output)
+                .map_err(|e| format!("failed to create output `{}`: {e}", cfg.output))?;
+            let mut out = BufWriter::with_capacity(1 << 20, f);
+            format::write_results(&mut out, &arena, &masks, cfg, simd_level)
+                .map_err(|e| format!("failed to write `{}`: {e}", cfg.output))?;
         }
+        return Ok(());
+    }
+
+    let params = match cfg.program {
+        Program::Segmasker => MaskParams::Seg(SegParams::new(
+            cfg.seg_window,
+            cfg.seg_locut,
+            cfg.seg_hicut,
+        )),
+        Program::Dustmasker => MaskParams::Dust(DustParams::new(
+            cfg.dust_window,
+            cfg.dust_level,
+            cfg.dust_linker,
+        )),
     };
 
     if cfg.output == "-" {
         let stdout = io::stdout();
         let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
-        format::write_results(&mut out, &arena, &masks, cfg, simd_level)
-            .map_err(|e| format!("failed to write stdout: {e}"))?;
+        if cfg.threads <= 1 {
+            run_cpu_streaming_1t(cfg, &params, simd_level, &mut out)
+        } else {
+            run_cpu_streaming_mt(cfg, &params, simd_level, &mut out)
+        }
     } else {
         let f = File::create(&cfg.output)
             .map_err(|e| format!("failed to create output `{}`: {e}", cfg.output))?;
         let mut out = BufWriter::with_capacity(1 << 20, f);
-        format::write_results(&mut out, &arena, &masks, cfg, simd_level)
-            .map_err(|e| format!("failed to write `{}`: {e}", cfg.output))?;
+        if cfg.threads <= 1 {
+            run_cpu_streaming_1t(cfg, &params, simd_level, &mut out)
+        } else {
+            run_cpu_streaming_mt(cfg, &params, simd_level, &mut out)
+        }
     }
-
-    Ok(())
 }
 
 fn main() {
