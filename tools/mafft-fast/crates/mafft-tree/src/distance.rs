@@ -50,6 +50,11 @@ impl DistanceMatrix {
         }
     }
 
+    /// Transfer the row allocations to the destructive guide-tree builder.
+    pub(crate) fn into_working_rows(self) -> Vec<Option<Vec<f64>>> {
+        self.data.into_iter().map(Some).collect()
+    }
+
     /// Build from the upper triangle given row by row: `rows[i][j - i - 1]`
     /// is the distance between `i` and `j > i` (the internal layout).
     pub fn from_upper_rows(rows: Vec<Vec<f64>>) -> Self {
@@ -727,6 +732,17 @@ fn compute_lenfac(len1: f64, len2: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_tree_takes_the_original_row_allocations() {
+        let dm = DistanceMatrix::new(8);
+        let pointers: Vec<_> = dm.data.iter().map(|r| r.as_ptr()).collect();
+        let working = dm.into_working_rows();
+        assert_eq!(working.len(), pointers.len());
+        for (row, ptr) in working.iter().zip(pointers) {
+            assert_eq!(row.as_ref().unwrap().as_ptr(), ptr);
+        }
+    }
 
     #[test]
     fn identity_distance_identical() {

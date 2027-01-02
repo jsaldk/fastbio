@@ -499,6 +499,16 @@ impl MafftEngine {
     /// probabilities are [`Err`]s. They used to call `std::process::exit(1)`,
     /// which also killed an in-process caller.
     pub fn try_align(&self, input: &SequenceSet) -> Result<MultipleAlignment, EngineError> {
+        self.try_align_with_distance_output(input, true)
+    }
+
+    /// Set `keep_distances` to false if the caller only consumes the
+    /// alignment and tree. This lets FFT-NS-2 reuse the distance rows.
+    pub fn try_align_with_distance_output(
+        &self,
+        input: &SequenceSet,
+        keep_distances: bool,
+    ) -> Result<MultipleAlignment, EngineError> {
         let seq_type = input.seq_type;
         let scoring_model = if seq_type.is_nucleotide() {
             ScoringModel::Dna
@@ -806,8 +816,16 @@ impl MafftEngine {
             None
         };
 
-        let mut dm = if use_parttree {
-            // Skip full distance matrix — PartTree builds tree directly
+        // Compact trees, PartTree and supplied trees do not read the dense
+        // matrix in FFT-NS-2. An output request still gets the original
+        // distances, including the existing PartTree placeholder behavior.
+        let fft_ns2 = matches!(self.mode, AlignmentMode::FftNs2);
+        let skip_distances = fft_ns2 && !keep_distances
+            && (use_parttree || self.memsavetree || self.youngestlinkage
+                || self.pileup || self.treein_path.is_some());
+        let mut dm = if skip_distances {
+            DistanceMatrix::new(0)
+        } else if use_parttree {
             DistanceMatrix::new(nseq)
         } else if let Some((_, ref pre_dm)) = pairwise_for_constraints {
             pre_dm.clone()
@@ -1050,6 +1068,11 @@ impl MafftEngine {
                     parttree_perm = run.order.iter().map(|&k| parttree_perm[k]).collect();
                 }
                 topo
+            } else if fft_ns2 && (!keep_distances || pass + 1 < retree) {
+                // Earlier passes have no consumers after clustering. Free
+                // their rows before computing the next matrix, too.
+                let owned = std::mem::replace(&mut dm, DistanceMatrix::new(0));
+                mafft_tree::musclesupg_owned(owned, self.cluster_method)
             } else {
                 musclesupg(&dm, self.cluster_method)
             };
@@ -1176,7 +1199,7 @@ impl MafftEngine {
             // of `iguidetree`). The refinement-tree distance matrix is built
             // separately further down with a different (offset-shifted) matrix
             // mirroring dndpre's invocation.
-            if pass + 1 < retree {
+            if pass + 1 < retree && !skip_distances {
                 dm = compute_distance_matrix_scoring(
                     &msa.sequences, &scoring.substitution_matrix,
                     &scoring.amino_map, penalty_dist,
@@ -1584,13 +1607,10 @@ impl MafftEngine {
         // and `--parttree --reorder` both need C MAFFT's `pre_1` to
         // reproduce CALL 2's tree / order generation.
         msa.first_pass_sequences = first_pass_msa;
-        // Expose the (post-musclesupg) distance matrix used by the
-        // progressive merge. `--distout` writes this to `<input>.hat2`,
-        // and `--scoreout` derives the unweighted SP score from it.
-        // Empty / None for paths that didn't compute a full dm
-        // (PartTree, `--treein` with a user tree, etc.).
-        if dm.nseq == nseq && dm.nseq > 0 {
-            msa.distance_matrix = Some(dm.clone());
+        // The API and --distout / --nodeout need the unmodified final
+        // distances. This is their last use, so transfer ownership.
+        if keep_distances && dm.nseq == nseq && dm.nseq > 0 {
+            msa.distance_matrix = Some(dm);
         }
 
         Ok(msa)
@@ -2188,6 +2208,33 @@ mod tests {
         assert_eq!(msa.nseq(), 3);
         let w = msa.width();
         for seq in &msa.sequences { assert_eq!(seq.len(), w); }
+    }
+
+    #[test]
+    fn fft_ns2_distance_output_preserves_alignment_and_tree_bits() {
+        let input = make_test_input();
+        for passes in 1..=3 {
+            for compact in [false, true] {
+                let mut engine = MafftEngine::new(AlignmentMode::FftNs2).with_retree(passes);
+                engine.memsavetree = compact;
+                let full = engine.try_align(&input).unwrap();
+                let lean = engine.try_align_with_distance_output(&input, false).unwrap();
+                assert_eq!(full.distance_matrix.as_ref().unwrap().nseq, input.nseq());
+                assert!(lean.distance_matrix.is_none());
+                assert_eq!(full.names, lean.names);
+                assert_eq!(full.sequences, lean.sequences);
+                assert_eq!(full.first_pass_sequences, lean.first_pass_sequences);
+                let a = full.guide_tree.unwrap();
+                let b = lean.guide_tree.unwrap();
+                assert_eq!(a.steps.len(), b.steps.len());
+                for (x, y) in a.steps.iter().zip(&b.steps) {
+                    assert_eq!(x.left, y.left);
+                    assert_eq!(x.right, y.right);
+                    assert_eq!(x.left_length.to_bits(), y.left_length.to_bits());
+                    assert_eq!(x.right_length.to_bits(), y.right_length.to_bits());
+                }
+            }
+        }
     }
 
     #[test]

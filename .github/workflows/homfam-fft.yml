@@ -1,0 +1,64 @@
+name: MAFFT HomFam FFT-NS-2
+on:
+  pull_request:
+    paths:
+      - "tools/mafft-fast/**"
+      - "experiments/homfam/**"
+      - ".github/workflows/homfam-fft.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run ownership and parity tests
+        run: |
+          cd tools/mafft-fast
+          cargo test --locked -p mafft-tree -p mafft-core -p mafft-rs --lib fft_ns2_
+          cargo test --locked -p mafft-tree --lib guide_tree_takes_the_original_row_allocations
+      - name: Pin the public SDR 3k input
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+      - name: Build stock MAFFT 7.526 and fast-mafft v10
+        run: |
+          set -euo pipefail
+          git init -q ref
+          git -C ref fetch --quiet --depth=1 https://github.com/yih0nk/fast-mafft.git 3d962cfc472dea20911c4125571985431954e4e4
+          git -C ref checkout --quiet --detach FETCH_HEAD
+          cp -r ref/fast-mafft-src stock-src
+          (cd stock-src && patch --batch -s -R -p1 < ../ref/fast-mafft-v10.patch)
+          echo '564c5519e44b43d888f14b8badb23032  stock-src/core/disttbfast.c' | md5sum -c -
+          echo 'c4c2055eb66c16905ef3c6090d74e580  stock-src/core/mltaln9.c' | md5sum -c -
+          for name in stock v10; do
+            src=stock-src
+            if [[ "$name" == v10 ]]; then src=ref/fast-mafft-src; fi
+            args=(-C "$src/core" CC=gcc CFLAGS="-O3 -march=native -ffp-contract=off -std=c99" PREFIX="$PWD/$name")
+            make -s -j4 "${args[@]}" >build.log 2>&1 || { tail -60 build.log; exit 1; }
+            make -s "${args[@]}" install >>build.log 2>&1 || { tail -60 build.log; exit 1; }
+          done
+      - name: Build both Rust revisions
+        run: |
+          set -eu
+          git fetch --depth=1 --no-tags https://github.com/jsaldk/fastbio.git 262b2dca8e17850554d390925573c661264e8fc5
+          mkdir base
+          git archive 262b2dca8e17850554d390925573c661264e8fc5 tools/mafft-fast | tar -xf - -C base
+          for src in base/tools/mafft-fast tools/mafft-fast; do
+            cargo build --manifest-path "$src/Cargo.toml" --locked --release --bin mafft-fast
+          done
+      - name: Measure time and RSS and compare every output
+        run: |
+          lscpu | head -25
+          python3 experiments/homfam/compare.py mafft sdr.fa --threads 2 \
+            stock=stock/bin/mafft v10=v10/bin/mafft \
+            current=base/tools/mafft-fast/target/release/mafft-fast \
+            candidate=tools/mafft-fast/target/release/mafft-fast

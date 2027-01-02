@@ -26,7 +26,7 @@ pub use distance::{
 };
 pub use nj::neighbor_joining;
 pub use upgma::{upgma, upgma_int};
-pub use musclesupg::{musclesupg, ClusterMethod};
+pub use musclesupg::{musclesupg, musclesupg_owned, ClusterMethod};
 pub use addonetip::{addonetip, addonetip_fragment, compute_distfromtip, generate_subalignments_table, AddResult};
 pub use topology::{Topology, JoinStep};
 pub use weighting::{sequence_weights, BranchWeights};
