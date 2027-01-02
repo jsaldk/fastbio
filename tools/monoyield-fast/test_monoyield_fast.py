@@ -57,6 +57,17 @@ class MonoyieldFastTest(unittest.TestCase):
         self.assertEqual(pad_id, 1)
         self.assertIn(0, special)
 
+    def test_lazy_cli_imports(self):
+        import subprocess
+        code = (
+            "import importlib.util, sys; "
+            f"spec = importlib.util.spec_from_file_location('my_lazy', {str(HERE / 'monoyield_fast.py')!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "assert 'torch' not in sys.modules and 'numpy' not in sys.modules"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
