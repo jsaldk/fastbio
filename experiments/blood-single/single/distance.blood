@@ -1,0 +1,151 @@
+// MIT, based on snap-fast's scalar scorer and SAM traceback. See ../LICENSE.
+namespace single
+
+priv fn hamming(data: [u8], read: [u8]) -> u64 {
+    let misses = 0u64
+    for i in 0u64..read.len() {
+        if read[i] >= 4 || data[i] != read[i] { misses += 1 }
+    }
+    misses
+}
+
+// The default maximum distance is 14. A single word represents all 29 columns.
+priv fn band(refs: [u8], read: [u8], k: u64) -> u64 {
+    let w = 2*k+1
+    let mask = (1u64 << w)-1
+    let hi = 1u64 << (w-1)
+    let eq = [0u64; 5]
+    for i in 0u64..w {
+        if refs[i] < 4 { eq[refs[i].to_u64()] |= 1u64 << i }
+    }
+    let p = 0u64
+    let n = 0u64
+    let score = 0u64
+    for i in 0u64..read.len() {
+        let v = (p >> 1) | hi
+        let z = n >> 1
+        let x = eq[read[i].to_u64()] | z
+        let d = ((((x & v)+v) ^ v) | x) & mask
+        let h = z | ((d | v) ^ mask)
+        let l = d & v
+        score += 1-(d & 1)
+        p = ((l << 1) | ((d | (h << 1)) ^ mask)) & mask
+        n = d & (h << 1)
+        if i+1 < read.len() {
+            for j in 0u64..4u64 { eq[j] >>= 1 }
+            let b = refs[i+w]
+            if b < 4 { eq[b.to_u64()] |= hi }
+        }
+    }
+    let best = score
+    for i in 1u64..w {
+        score += (p >> i) & 1
+        score -= (n >> i) & 1
+        if score < best { best = score }
+    }
+    if best > k { k+1 } else { best }
+}
+
+priv fn gap(a: u64, b: u64) -> u64 { if a > b { a-b } else { b-a } }
+
+@derive(Copy)
+struct Trace { start: u64, edits: u64 }
+
+// Backtrack only the winning alignment. The narrower score-only case also
+// handles a clipped window at either edge of a reference.
+priv fn matrix(refs: [u8], read: [u8], k: u64, trace: bool, mut out: std.bytes.Bytes) -> Trace {
+    let w = refs.len()
+    let inf = k+2
+    let cols = w+1
+    let cost = Vec.filled(2*cols,inf)
+    let dirs = Vec.filled(if trace { (read.len()+1)*cols } else { 0u64 },0u8)
+    for j in 0u64..cols { if j <= 2*k { cost[j] = 0 } }
+    for i in 1u64..(read.len()+1) {
+        let row = (i%2)*cols
+        let prev = cols-row
+        let a = if !trace && i > 1 { i-1 } else { i }
+        let b = if i+2*k < w { i+2*k } else { w }
+        if b < a { return Trace { start: 0, edits: inf } }
+        cost[row+a-1] = if a == 1 { i } else { inf }
+        if i != 1 || b > 2*k { cost[prev+b] = inf }
+        for j in a..(b+1) {
+            let mismatch = read[i-1] >= 4 || read[i-1] != refs[j-1]
+            let v = cost[prev+j-1] + (if mismatch { 1u64 } else { 0u64 })
+            let op: u8 = 'M'
+            if cost[prev+j]+1 < v { v = cost[prev+j]+1; op = 'I' }
+            if cost[row+j-1]+1 < v { v = cost[row+j-1]+1; op = 'D' }
+            cost[row+j] = if v < inf { v } else { inf }
+            if trace { dirs[i*cols+j] = op }
+        }
+    }
+    let last = (read.len()%2)*cols
+    let end = if w < read.len() { w } else { read.len() }
+    let center = read.len()+k
+    let top = if center+k < w { center+k } else { w }
+    for j in end..(top+1) {
+        if cost[last+j] < cost[last+end] || (cost[last+j] == cost[last+end] && gap(j,center) < gap(end,center)) { end = j }
+    }
+    let edits = cost[last+end]
+    if trace {
+        let ops = std.bytes.Bytes.new()
+        let i = read.len()
+        while i > 0 {
+            let op = dirs[i*cols+end]
+            assert op != 0
+            if op != 'D' { i -= 1 }
+            if op != 'I' { end -= 1 }
+            ops.push_byte(op)
+        }
+        let t = ops.len()
+        while t > 0 {
+            let a = t
+            let op = ops.byte(t-1)
+            while t > 0 && ops.byte(t-1) == op { t -= 1 }
+            out.push_u64(a-t)
+            out.push_byte(op)
+        }
+    }
+    Trace { start: end, edits }
+}
+
+pub fn distance(refs: [u8], read: [u8], k: u64) -> u64 {
+    let eff = k
+    if refs.len() >= read.len()+k {
+        let hd = hamming(refs[k..],read)
+        if hd <= 1 { return hd }
+        if hd < eff { eff = hd }
+    }
+    let off = k-eff
+    let part = refs[off..]
+    if part.len() >= read.len()+2*eff {
+        let d = band(part,read,eff)
+        if off != 0 && d > eff { return eff }
+        return d
+    }
+    let scratch = std.bytes.Bytes.new()
+    let score = matrix(part,read,eff,false,mut scratch)
+    if off != 0 && score.edits > eff { return eff }
+    score.edits
+}
+
+pub fn cigar(refs: [u8], read: [u8], d: u64, mut out: std.bytes.Bytes) -> Trace {
+    if refs.len() >= read.len()+14 {
+        let hd = hamming(refs[14..],read)
+        if hd > d { hd = d+1 }
+        if hd <= 1 || hd == d {
+            out.push_u64(read.len())
+            out.push_byte('M')
+            return Trace { start: 14, edits: hd }
+        }
+    }
+    let off = if refs.len() >= read.len()+14 { 14-d } else { 0u64 }
+    let end = off+read.len()+2*d
+    if off == 0 || end > refs.len() { end = refs.len() }
+    let t = matrix(refs[off..end],read,d,true,mut out)
+    Trace { start: off+t.start, edits: t.edits }
+}
+
+test "centered distance" {
+    let txt = b"\x00\x01\x02\x03\x01\x02"
+    assert distance(txt,txt[1..5],1) == 0
+}
