@@ -24,9 +24,15 @@ import types
 from collections import defaultdict
 from pathlib import Path
 
-import numpy as np
-
 STANDARD = set("ACDEFGHIKLMNPQRSTVWY")
+
+
+def __getattr__(name: str):
+    if name == "np":
+        import numpy as np
+        globals()[name] = np
+        return np
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 ESM_MODEL_NAME = "esm2_t33_650M_UR50D"
 ESM_MAX_LENGTH = 2048
 MAX_RESIDUE_TOKENS = ESM_MAX_LENGTH - 1  # 2047, matching catpred/data/esm_utils.py:183
@@ -42,13 +48,16 @@ def read_fasta(path: Path) -> list[tuple[str, str]]:
     records: list[tuple[str, str]] = []
     key: str | None = None
     chunks: list[str] = []
-    for line in path.read_text().splitlines():
-        if line.startswith(">"):
-            if key is not None:
-                records.append((key, "".join(chunks)))
-            key, chunks = line[1:].split()[0], []
-        elif line.strip():
-            chunks.append(line.strip().upper())
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if key is not None:
+                    records.append((key, "".join(chunks)))
+                key, chunks = line[1:].split()[0], []
+            else:
+                s = line.strip()
+                if s:
+                    chunks.append(s.upper())
     if key is not None:
         records.append((key, "".join(chunks)))
     return records
@@ -259,6 +268,7 @@ def run_parameter_ensemble(
 
     Returns (log10_pred, sd_total) arrays of shape (len(unique_seqs),).
     """
+    import numpy as np
     import torch
     from catpred.args import PredictArgs
     from catpred.data import MoleculeDataset, MoleculeDatapoint

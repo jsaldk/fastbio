@@ -50,6 +50,17 @@ class CatpredFastTest(unittest.TestCase):
         self.assertIn("--threads", src)
         self.assertEqual(self.mod.make_batches_desc([100, 90, 50], 256, 32), [(0, 2), (2, 3)])
 
+    def test_lazy_cli_imports(self):
+        import subprocess
+        code = (
+            "import importlib.util, sys; "
+            f"spec = importlib.util.spec_from_file_location('cp_lazy', {str(HERE / 'catpred_fast.py')!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "assert 'torch' not in sys.modules and 'numpy' not in sys.modules"
+        )
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
