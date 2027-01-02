@@ -1,8 +1,9 @@
 use std::fmt::Write;
+use std::sync::OnceLock;
 
 use crate::group::{Conformation, Determinant, Group};
 use crate::params::Parameters;
-use crate::profile::{get_charge_profile, get_folding_profile, get_pi};
+use crate::profile::{get_charge_profile_and_pi, get_folding_profile};
 
 pub const PROPKA_COMPAT_VERSION: &str = "3.5.1";
 
@@ -60,10 +61,14 @@ fn today_yyyy_mm_dd() -> String {
     format!("{yr:04}-{m:02}-{d:02}")
 }
 
-pub fn propka_header() -> String {
-    let today = today_yyyy_mm_dd();
-    format!(
-        "propka{ver:<53} {today:>43}\n\
+const THE_LINE: &str = "--------------------------------------------------------------------------------------------------------";
+
+pub fn propka_header() -> &'static str {
+    static HDR: OnceLock<String> = OnceLock::new();
+    HDR.get_or_init(|| {
+        let today = today_yyyy_mm_dd();
+        format!(
+            "propka{ver:<53} {today:>43}\n\
 \n\
 -------------------------------------------------------------------------------\n\
 --                                                                           --\n\
@@ -85,9 +90,10 @@ pub fn propka_header() -> String {
 --  SEE ABOVE FOR AUTHORS                                                    --\n\
 --                                                                           --\n\
 -------------------------------------------------------------------------------\n",
-        ver = PROPKA_COMPAT_VERSION,
-        today = today
-    )
+            ver = PROPKA_COMPAT_VERSION,
+            today = today
+        )
+    })
 }
 
 pub fn references_header() -> &'static str {
@@ -125,16 +131,65 @@ fn determinants_header() -> &'static str {
     )
 }
 
-fn the_line() -> String {
-    "-".repeat(104)
+/// Fast exact `{:width.2}` formatter falling back to stdlib near `.xx5` ties,
+/// non-finite, negative zero, or huge magnitudes.
+#[inline]
+fn push_f64_2(out: &mut String, v: f64, width: usize) {
+    if v.is_finite() && !(v == 0.0 && v.is_sign_negative()) {
+        let x = v.abs() * 100.0;
+        if x < 1e9 {
+            let fl = x.floor();
+            let frac = x - fl;
+            if (frac - 0.5).abs() > 1e-6 {
+                let mut n = (fl as u64) + u64::from(frac > 0.5);
+                let neg = v < 0.0 && !(n == 0 && !v.is_sign_negative());
+                // Note: Rust `format!("{:.2}", -0.001)` prints "-0.00" (preserves sign bit!).
+                let mut buf = [0u8; 24];
+                let mut i = buf.len();
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i -= 1;
+                buf[i] = b'.';
+                loop {
+                    i -= 1;
+                    buf[i] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if neg {
+                    i -= 1;
+                    buf[i] = b'-';
+                }
+                let len = buf.len() - i;
+                if len < width {
+                    for _ in len..width {
+                        out.push(' ');
+                    }
+                }
+                // SAFETY: buf[i..] contains only ASCII digits, '.', '-'.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+                return;
+            }
+        }
+    }
+    let _ = write!(out, "{v:>width$.2}");
 }
 
+#[inline]
 fn format_det(list: &[Determinant], idx: usize, out: &mut String) {
     if idx >= list.len() {
         out.push_str("    0.00 XXX   0 X");
     } else {
         let d = &list[idx];
-        let _ = write!(out, "{:8.2} {}", d.value, d.label);
+        push_f64_2(out, d.value, 8);
+        out.push(' ');
+        out.push_str(d.label.as_str());
     }
 }
 
@@ -229,8 +284,8 @@ pub fn format_pka_file(
     }
 
     // Summary section
-    let line = the_line();
-    let _ = writeln!(out, "{line}");
+    out.push_str(THE_LINE);
+    out.push('\n');
     out.push_str("SUMMARY OF THIS PREDICTION\n");
     out.push_str("       Group      pKa  model-pKa   ligand atom-type\n");
     for res_type in &params.write_out_order {
@@ -240,10 +295,12 @@ pub fn format_pka_file(
             }
         }
     }
-    let _ = writeln!(out, "{line}");
+    out.push_str(THE_LINE);
+    out.push('\n');
 
     // Folding profile section
-    let _ = writeln!(out, "{line}");
+    out.push_str(THE_LINE);
+    out.push('\n');
     let _ = writeln!(
         out,
         "Free energy of {:>9} (kcal/mol) as a function of pH (using {} reference)",
@@ -258,7 +315,9 @@ pub fn format_pka_file(
         if ph_milli >= w_min_milli && ph_milli <= w_max_milli && delta_milli > 0 {
             let rem = ph_milli.rem_euclid(delta_milli);
             if !(50..=950).contains(&rem) {
-                let _ = writeln!(out, "{:6.2}{:10.2}", ph_milli as f64 / 1000.0, dg);
+                push_f64_2(&mut out, ph_milli as f64 / 1000.0, 6);
+                push_f64_2(&mut out, dg, 10);
+                out.push('\n');
             }
         }
     }
@@ -304,11 +363,13 @@ pub fn format_pka_file(
     // Charge profile section
     out.push_str("Protein charge of folded and unfolded state as a function of pH\n");
     out.push_str("    pH  unfolded  folded\n");
-    let cp = get_charge_profile(avr, grid);
+    let (cp, (pi_pro, pi_mod)) = get_charge_profile_and_pi(avr, grid);
     for (ph, q_mod, q_pro) in cp {
-        let _ = writeln!(out, "{ph:6.2}{q_mod:10.2}{q_pro:8.2}");
+        push_f64_2(&mut out, ph, 6);
+        push_f64_2(&mut out, q_mod, 10);
+        push_f64_2(&mut out, q_pro, 8);
+        out.push('\n');
     }
-    let (pi_pro, pi_mod) = get_pi(avr);
     let _ = writeln!(
         out,
         "The pI is {pi_pro:>5.2} (folded) and {pi_mod:>5.2} (unfolded)"

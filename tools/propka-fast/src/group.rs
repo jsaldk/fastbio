@@ -358,6 +358,35 @@ pub struct Group {
 }
 
 fn format_group_label(atom: &Atom, initial_res_type: &str) -> TinyStr<16> {
+    if !atom.is_hetatm
+        && initial_res_type.is_ascii()
+        && initial_res_type.len() <= 3
+        && atom.chain_id.is_ascii()
+        && atom.res_num > -1000
+        && atom.res_num < 10000
+    {
+        let mut buf = [b' '; 9];
+        let rb = initial_res_type.as_bytes();
+        buf[..rb.len()].copy_from_slice(rb);
+        // Right-align res_num in buf[3..7]
+        let neg = atom.res_num < 0;
+        let mut n = atom.res_num.unsigned_abs();
+        let mut pos = 7usize;
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        buf[8] = atom.chain_id;
+        return TinyStr::from_str_trunc(unsafe { std::str::from_utf8_unchecked(&buf) });
+    }
     let ch = atom.chain_char();
     let s = if !atom.is_hetatm {
         format!("{initial_res_type:<3}{:>4}{:>2}", atom.res_num, ch)
@@ -614,7 +643,7 @@ impl Conformation {
 
     #[inline]
     pub fn add_atom(&mut self, atom: Atom) {
-        if !self.chains.contains(&atom.chain_id) {
+        if self.chains.last() != Some(&atom.chain_id) && !self.chains.contains(&atom.chain_id) {
             self.chains.push(atom.chain_id);
         }
         self.atoms.push(atom);
@@ -696,6 +725,7 @@ impl Conformation {
             bonded_groups.clear();
             self.find_bonded_titratable_groups(
                 orig_atom,
+                usize::MAX,
                 1,
                 orig_atom,
                 params.coupling_max_bonds,
@@ -736,13 +766,14 @@ impl Conformation {
     fn find_bonded_titratable_groups(
         &self,
         atom_idx: usize,
+        prev_atom: usize,
         num_bonds: usize,
         orig_atom: usize,
         max_bonds: usize,
         out: &mut Vec<usize>,
     ) {
         for &nb in self.atoms[atom_idx].bonded.as_slice() {
-            if nb == orig_atom {
+            if nb == prev_atom || nb == orig_atom {
                 continue;
             }
             if let Some(gid) = self.atoms[nb].group_id {
@@ -751,7 +782,7 @@ impl Conformation {
                 }
             }
             if num_bonds < max_bonds {
-                self.find_bonded_titratable_groups(nb, num_bonds + 1, orig_atom, max_bonds, out);
+                self.find_bonded_titratable_groups(nb, atom_idx, num_bonds + 1, orig_atom, max_bonds, out);
             }
         }
     }
@@ -1007,6 +1038,17 @@ fn setup_group(
     params: &Parameters,
     titrate_only: Option<&[(String, i32, char)]>,
 ) {
+    if params.bb_fast_setup && (group.group_type == "BBN" || group.group_type == "BBC") {
+        group.type_id = if group.group_type == "BBN" {
+            params.bbn_type_id
+        } else {
+            params.bbc_type_id
+        };
+        setup_group_atoms(conf, group);
+        group.titratable = false;
+        group.exclude_cys_from_results = false;
+        return;
+    }
     group.type_id = params.type_id(group.group_type.as_str());
     if let Some(&q) = params.charge.get(group.group_type.as_str()) {
         group.charge = q;

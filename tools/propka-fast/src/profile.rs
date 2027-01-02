@@ -160,12 +160,21 @@ pub fn get_folding_profile(
     let phs = make_grid(grid[0], grid[1], grid[2]);
     let mut profile = Vec::with_capacity(phs.len());
     let inv_ln10 = std::f64::consts::LOG10_E;
+    let n_k = k_pro.len();
     for ph in phs {
         let p10 = 10.0_f64.powf(ph);
         let mut ddg_low = 0.0;
-        for i in 0..k_pro.len() {
+        let mut prod = 1.0_f64;
+        for i in 0..n_k {
             let ratio = (1.0 + p10 * k_pro[i]) / (1.0 + p10 * k_mod[i]);
-            ddg_low += ratio.ln();
+            prod *= ratio;
+            if prod > 1e100 || prod < 1e-100 {
+                ddg_low += prod.ln();
+                prod = 1.0;
+            }
+        }
+        if prod != 1.0 {
+            ddg_low += prod.ln();
         }
         let ddg = ddg_neutral_sum + UNK_PKA_SCALING * inv_ln10 * ddg_low;
         profile.push((ph, ddg));
@@ -213,16 +222,24 @@ pub fn get_folding_profile(
     }
 }
 
-/// Precomputed `10^(q * pKa)` charge profile: eliminates 99.5% of `powf` calls.
-pub fn get_charge_profile(conf: &Conformation, grid: [f64; 3]) -> Vec<(f64, f64, f64)> {
+/// Compute both charge profile and pI from one shared `10^(q * pKa)` precomputation.
+pub fn get_charge_profile_and_pi(
+    conf: &Conformation,
+    grid: [f64; 3],
+) -> (Vec<(f64, f64, f64)>, (f64, f64)) {
+    const PRECISION: f64 = 1e-4;
     let mut q_vals: Vec<f64> = Vec::with_capacity(conf.groups.len());
     let mut k_mod: Vec<f64> = Vec::with_capacity(conf.groups.len());
     let mut k_pro: Vec<f64> = Vec::with_capacity(conf.groups.len());
     let mut is_pos: Vec<bool> = Vec::with_capacity(conf.groups.len());
+    let mut all_unit_q = true;
 
     for g in &conf.groups {
         if !g.titratable {
             continue;
+        }
+        if g.charge.abs() != 1.0 {
+            all_unit_q = false;
         }
         q_vals.push(g.charge);
         k_mod.push(10.0_f64.powf(g.charge * g.model_pka));
@@ -237,19 +254,73 @@ pub fn get_charge_profile(conf: &Conformation, grid: [f64; 3]) -> Vec<(f64, f64,
         let p_neg = 10.0_f64.powf(ph);
         let mut unfolded = 0.0;
         let mut folded = 0.0;
-        for i in 0..q_vals.len() {
-            let q = q_vals[i];
-            let f = if is_pos[i] { p_pos } else { p_neg };
-            // For |q| == 1 (all titratable groups), 10^(-q * ph) is p_pos or p_neg.
-            let f_eff = if q.abs() == 1.0 { f } else { 10.0_f64.powf(-q * ph) };
-            let rm = k_mod[i] * f_eff;
-            let rp = k_pro[i] * f_eff;
-            unfolded += q * (rm / (1.0 + rm));
-            folded += q * (rp / (1.0 + rp));
+        if all_unit_q {
+            for i in 0..q_vals.len() {
+                let q = q_vals[i];
+                let f = if is_pos[i] { p_pos } else { p_neg };
+                let rm = k_mod[i] * f;
+                let rp = k_pro[i] * f;
+                unfolded += q * (rm / (1.0 + rm));
+                folded += q * (rp / (1.0 + rp));
+            }
+        } else {
+            for i in 0..q_vals.len() {
+                let q = q_vals[i];
+                let f = if is_pos[i] { p_pos } else { p_neg };
+                let f_eff = if q.abs() == 1.0 { f } else { 10.0_f64.powf(-q * ph) };
+                let rm = k_mod[i] * f_eff;
+                let rp = k_pro[i] * f_eff;
+                unfolded += q * (rm / (1.0 + rm));
+                folded += q * (rp / (1.0 + rp));
+            }
         }
         out.push((ph, unfolded, folded));
     }
-    out
+
+    let bisect = |ks: &[f64]| -> f64 {
+        let mut min_v = 0.0_f64;
+        let mut max_v = 14.0_f64;
+        let mut ph = 7.0_f64;
+        while max_v - min_v > PRECISION {
+            let p_pos = 10.0_f64.powf(-ph);
+            let p_neg = 10.0_f64.powf(ph);
+            let mut q_sum = 0.0;
+            if all_unit_q {
+                for i in 0..q_vals.len() {
+                    let q = q_vals[i];
+                    let f = if is_pos[i] { p_pos } else { p_neg };
+                    let r = ks[i] * f;
+                    q_sum += q * (r / (1.0 + r));
+                }
+            } else {
+                for i in 0..q_vals.len() {
+                    let q = q_vals[i];
+                    let f = if is_pos[i] { p_pos } else { p_neg };
+                    let f_eff = if q.abs() == 1.0 {
+                        f
+                    } else {
+                        10.0_f64.powf(-q * ph)
+                    };
+                    let r = ks[i] * f_eff;
+                    q_sum += q * (r / (1.0 + r));
+                }
+            }
+            if q_sum > 0.0 {
+                min_v = ph;
+            } else {
+                max_v = ph;
+            }
+            ph = (min_v + max_v) * 0.5;
+        }
+        ph
+    };
+    let pi = (bisect(&k_pro), bisect(&k_mod));
+    (out, pi)
+}
+
+/// Precomputed `10^(q * pKa)` charge profile: eliminates 99.5% of `powf` calls.
+pub fn get_charge_profile(conf: &Conformation, grid: [f64; 3]) -> Vec<(f64, f64, f64)> {
+    get_charge_profile_and_pi(conf, grid).0
 }
 
 pub fn get_pi(conf: &Conformation) -> (f64, f64) {

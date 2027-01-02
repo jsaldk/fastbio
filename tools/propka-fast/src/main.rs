@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use propka_fast::energy::CpuSimd;
 use propka_fast::output::PROPKA_COMPAT_VERSION;
 use propka_fast::params::Parameters;
 use propka_fast::{parse_titrate_only, run_pdb_file, Options};
@@ -50,13 +51,15 @@ fn print_info() {
     println!(
         "propka-fast {} (PROPKA {} algorithm compatible)\n\
 Runtime:   zero-Python native Rust (zero external crate dependencies)\n\
+CPU SIMD:  {}\n\
 Algorithm: Olsson et al. JCTC 2011; Sondergaard et al. JCTC 2011 (VersionA)\n\
-Features:  spatial cell-list neighbor search, SoA radial-volume desolvation,\n\
-           VSEPR protonation, ligand SYBYL typing, iterative & coupled pKa solver,\n\
-           multi-threaded batch processing (--threads / -F)\n\
+Features:  flat counting-sort spatial grid, runtime-dispatched AVX-512/AVX2\n\
+           radial-volume desolvation, VSEPR protonation, ligand SYBYL typing,\n\
+           iterative & coupled pKa solver, multi-threaded batch processing (--threads / -F)\n\
 License:   LGPL-2.1",
         env!("CARGO_PKG_VERSION"),
-        PROPKA_COMPAT_VERSION
+        PROPKA_COMPAT_VERSION,
+        CpuSimd::active().name()
     );
 }
 
@@ -227,6 +230,15 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 }
 
 fn main() -> ExitCode {
+    if let Ok(v) = std::env::var("PROPKA_FAST_SIMD") {
+        let req = match v.as_str() {
+            "scalar" => Some(CpuSimd::Scalar),
+            "avx2" => Some(CpuSimd::Avx2),
+            "avx512" => Some(CpuSimd::Avx512),
+            _ => None,
+        };
+        CpuSimd::set_forced(req);
+    }
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().map(|s| s.as_str()).unwrap_or("propka-fast");
 
@@ -296,9 +308,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Largest-first scheduling eliminates multi-thread tail stragglers in batches.
+    let mut order: Vec<usize> = (0..n_files).collect();
+    let sizes: Vec<u64> = cli
+        .files
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then(a.cmp(&b)));
+
     let next_idx = AtomicUsize::new(0);
     let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let files_ref = &cli.files;
+    let order_ref = &order;
     let params_ref = &params;
     let opts_ref = &cli.options;
     let out_dir_ref = cli.out_dir.as_deref();
@@ -306,11 +328,11 @@ fn main() -> ExitCode {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                if i >= files_ref.len() {
+                let k = next_idx.fetch_add(1, Ordering::Relaxed);
+                if k >= order_ref.len() {
                     break;
                 }
-                let path = &files_ref[i];
+                let path = &files_ref[order_ref[k]];
                 match run_pdb_file(path, params_ref, opts_ref, out_dir_ref) {
                     Ok((out_path, _)) => {
                         if !opts_ref.quiet {

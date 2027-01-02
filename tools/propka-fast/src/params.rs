@@ -46,6 +46,9 @@ pub struct Parameters {
     pub backbone_nh_dense: Vec<Option<[f64; 3]>>,
     pub backbone_co_dense: Vec<Option<[f64; 3]>>,
     pub angular_dense: Vec<bool>,
+    pub bbn_type_id: u16,
+    pub bbc_type_id: u16,
+    pub bb_fast_setup: bool,
 
     // Scalar parameters
     pub sidechain_interaction: f64,
@@ -476,6 +479,9 @@ impl Parameters {
             backbone_nh_dense: Vec::new(),
             backbone_co_dense: Vec::new(),
             angular_dense: Vec::new(),
+            bbn_type_id: u16::MAX,
+            bbc_type_id: u16::MAX,
+            bb_fast_setup: false,
             sidechain_interaction: 0.85,
             coo_his_exception: 1.60,
             oco_his_exception: 1.60,
@@ -731,6 +737,20 @@ impl Parameters {
                 self.angular_dense[id as usize] = true;
             }
         }
+        self.bbn_type_id = self.type_ids.get("BBN").copied().unwrap_or(u16::MAX);
+        self.bbc_type_id = self.type_ids.get("BBC").copied().unwrap_or(u16::MAX);
+        self.bb_fast_setup = !self.charge.contains_key("BBN")
+            && !self.charge.contains_key("BBC")
+            && !self.ions.contains_key("BBN")
+            && !self.ions.contains_key("BBC")
+            && !self.model_pkas.contains_key("BBN")
+            && !self.model_pkas.contains_key("BBC");
+    }
+
+    #[inline(always)]
+    pub fn is_ignored_res3(&self, raw3: &[u8]) -> bool {
+        let s = std::str::from_utf8(raw3).unwrap_or("");
+        self.ignore_residues.contains(s)
     }
 
     #[inline]
