@@ -1058,6 +1058,10 @@ Every single-tool tarball includes the zero-dependency binary, dual CUDA 13/12 `
 
 ---
 
+## File transfers
+
+[**cpfast, mvfast and scpfast**](tools/cpfast/README.md) provide parallel transfers on Linux. Use `cpfast` and `mvfast` on local paths, including mounted network storage. Use `scpfast` for direct SSH transfers. Run `./scripts/build_all.sh cpfast` to build all three. System commands stay unchanged.
+
 ## Build the Full Suite
 
 ```bash

@@ -1,0 +1,234 @@
+/// Linux x86-64 regular-file experiment. All paths passed to libc end in NUL.
+namespace transfer
+
+priv shareable extern service Linux {
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn stat(fd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "statx"
+    fn rename(dir: i32, @ptr src: [u8], parent: i32, @ptr dst: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+    fn link(fd: i32, @ptr empty: [u8], dir: i32, @ptr dst: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn remove(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn sync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn chmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn times(fd: i32, @ptr values: [u64]) -> i32 fails { std.os.Errno } = "futimens"
+    fn attrs(fd: i32, @ptr mut out: [u8], size: u64) -> i64 fails { std.os.Errno } = "flistxattr"
+    fn read(fd: i32, mut data: [u8], offset: u64) -> i64 fails { std.os.Errno } = "pread"
+    fn write(fd: i32, data: [u8], offset: u64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn kernel(src: i32, @ptr mut r: [u64], dst: i32, @ptr mut w: [u64], n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range"
+    fn sha(data: [u8], @ptr mut digest: [u8]) -> u64 = "SHA256"
+    fn compare(@ptr a: [u8], @ptr b: [u8], n: u64) -> i32 = "memcmp"
+}
+
+@derive(Show)
+priv struct Refused { reason: str }
+
+priv fn z(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    v
+}
+
+@derive(Eq, Copy)
+priv struct Snapshot {
+    device: u64, inode: u64, size: u64, links: u32, mode: u32,
+    modified: u64, modified_ns: u64, changed: u64, changed_ns: u64,
+}
+
+// Linux statx is 256 bytes. Use aligned, little-endian 64-bit words.
+// 0x3c7 requests type, mode, nlink, inode, size, mtime and ctime.
+priv fn snapshot(fd: i32, path: [u8]) -> Snapshot needs { Linux } fails { std.os.Errno, Refused } {
+    let words = Vec.filled<u64>(32, 0)
+    let flags: i32 = if fd == -100 { 0x100 } else { 0x1000 }
+    let _ = Linux.stat(fd, path, flags, 0x3c7, mut words)?
+    let mode = ((words[3] >> 32) & 0xffff).to_u32()
+    if (words[0] & 0x3c7) != 0x3c7 || (mode & 0xf000) != 0x8000 {
+        fail Refused { reason: "need complete regular-file metadata" }
+    }
+    Snapshot {
+        device: words[17], inode: words[4], size: words[5], links: (words[2] & 0xffffffff).to_u32(), mode,
+        modified: words[14], modified_ns: words[15] & 0xffffffff,
+        changed: words[12], changed_ns: words[13] & 0xffffffff,
+    }
+}
+
+priv fn check_source(src: [u8], expected: Snapshot) needs { Linux } fails { std.os.Errno, Refused } {
+    if snapshot(-100, src)? != expected { fail Refused { reason: "source changed" } }
+}
+
+priv fn read_block(fd: i32, mut data: [u8], offset: u64) needs { Linux } fails { std.os.Errno, Refused } {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = Linux.read(fd, mut data[pos..], offset + pos) catch {
+            std.os.Errno { code: 4 } => -1,
+            e => fail e,
+        }
+        if n == 0 { fail Refused { reason: "unexpected EOF" } }
+        if n > 0 { pos += n.to_u64() }
+    }
+}
+
+priv fn transfer_bytes(src: i32, dst: i32, start: u64, size: u64, verify: bool) needs { Linux } fails { std.os.Errno, Refused } {
+    let off = start
+    let r = Vec.filled<u64>(1, start)
+    let w = Vec.filled<u64>(1, start)
+    while !verify && off < size {
+        let n = Linux.kernel(src, mut r, dst, mut w, size - off, 0) catch {
+            std.os.Errno { code: 4 } => -1,
+            std.os.Errno { code } if code == 18 || code == 95 || code == 38 || code == 22 || code == 1 => 0,
+            e => fail e,
+        }
+        if n == 0 { break }
+        if n > 0 { off += n.to_u64() }
+    }
+    if off == size { return }
+    let limit: u64 = 1048576
+    let buf = Vec.filled<u8>(if size < limit { size } else { limit }, 0)
+    let expected = Vec.filled<u8>(32, 0)
+    let actual = Vec.filled<u8>(32, 0)
+    while off < size {
+        let n = if size - off < limit { size - off } else { limit }
+        read_block(src, mut buf[0..n], off)?
+        let pos: u64 = 0
+        while pos < n {
+            let k = Linux.write(dst, buf[pos..n], off + pos) catch {
+                std.os.Errno { code: 4 } => -1,
+                e => fail e,
+            }
+            if k == 0 { fail Refused { reason: "zero write" } }
+            if k > 0 { pos += k.to_u64() }
+        }
+        if verify {
+            if Linux.sha(buf[0..n], mut expected) == 0 { fail Refused { reason: "SHA-256 unavailable" } }
+            read_block(dst, mut buf[0..n], off)?
+            if Linux.sha(buf[0..n], mut actual) == 0 || Linux.compare(expected, actual, 32) != 0 {
+                fail Refused { reason: "SHA-256 mismatch" }
+            }
+        }
+        off += n
+    }
+}
+
+priv fn quiet_close(fd: i32) needs { Linux } {
+    let _ = Linux.close(fd) ?? -1
+}
+
+priv fn stage(input: i32, output: i32, parent: i32, name: [u8], src: [u8], s: Snapshot, moving: bool, parallel: bool)
+    -> Snapshot needs { Linux, std.tasks.Tasks } fails { std.os.Errno, Refused } {
+    if parallel && s.size >= 4194304 {
+        let q = s.size / 4
+        // Every range has independent offsets and buffers. Join before any publication.
+        let _ = all {
+            transfer_bytes(input, output, 0, q, moving)?,
+            transfer_bytes(input, output, q, q * 2, moving)?,
+            transfer_bytes(input, output, q * 2, q * 3, moving)?,
+            transfer_bytes(input, output, q * 3, s.size, moving)?,
+        }
+    } else {
+        transfer_bytes(input, output, 0, s.size, moving)?
+    }
+    // UTIME_OMIT for atime. Retain the source's ordinary permissions and mtime.
+    let times: Vec<u64> = [0, 1073741822, s.modified, s.modified_ns]
+    let _ = Linux.times(output, times)?
+    let _ = Linux.chmod(output, s.mode & 0x1ff)?
+    if moving { let _ = Linux.sync(output)? }
+    let file = snapshot(output, z(""))?
+    if file.size != s.size || (file.mode & 0x1ff) != (s.mode & 0x1ff) {
+        fail Refused { reason: "incomplete stage" }
+    }
+    check_source(src, s)?
+    // AT_EMPTY_PATH publishes the open anonymous inode without replacement.
+    // Older unprivileged kernels report ENOENT on AT_EMPTY_PATH.
+    // Follow only the kernel-owned descriptor link. Both calls refuse collisions.
+    let _ = Linux.link(output, z(""), parent, name, 0x1000) catch {
+        std.os.Errno { code: 2 } =>
+            Linux.link(-100, z("/proc/self/fd/$output"), parent, name, 0x400)?,
+        e => fail e,
+    }
+    if moving { let _ = Linux.sync(parent)? }
+    file
+}
+
+priv fn run(from: str, to: str, moving: bool, parallel: bool) needs { Linux, std.tasks.Tasks } fails { std.os.Errno, Refused } {
+    if from.is_empty() || to.is_empty() || to.ends_with("/") || from.contains(":") || to.contains(":") {
+        fail Refused { reason: "use explicit local file paths" }
+    }
+    let src = z(from)
+    let dst = z(to)
+    let s = snapshot(-100, src)?
+    if moving {
+        // AT_FDCWD, RENAME_NOREPLACE. Only EXDEV selects the copied move.
+        let rc = Linux.rename(-100, src, -100, dst, 1) catch {
+            std.os.Errno { code: 18 } => -1,
+            e => fail e,
+        }
+        if rc == 0 { return }
+    }
+    let split: u64 = 0
+    for i in 0..to.len() {
+        if to.byte(i) == 47 { split = i + 1 }
+    }
+    let directory = if split == 0 { z(".") } else { z(to[0..split]) }
+    let leaf = z(to[split..])
+    // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Inspect the opened source again.
+    let input = Linux.open(src, 0xa0800, 0)?
+    defer quiet_close(input)
+    if snapshot(input, z(""))? != s { fail Refused { reason: "input changed" } }
+    if moving {
+        let scratch = Vec.filled<u8>(1, 0)
+        if s.links != 1 || (s.mode & 0xe00) != 0 || Linux.attrs(input, mut scratch, 0)? != 0 {
+            fail Refused { reason: "copied move would lose metadata" }
+        }
+    }
+    let parent = Linux.open(directory, 0x90000, 0)?
+    defer quiet_close(parent)
+    // O_TMPFILE | O_RDWR | O_CLOEXEC, 0600. No named partial file on failure.
+    let output = Linux.open(directory, 0x490002, 0x180)?
+    let file = stage(input, output, parent, leaf, src, s, moving, parallel) catch {
+        e => {
+            quiet_close(output)
+            fail e
+        },
+    }
+    let _ = Linux.close(output)?
+    if moving {
+        let published = snapshot(-100, dst)?
+        if published.inode != file.inode || published.device != file.device || published.size != s.size {
+            fail Refused { reason: "destination changed" }
+        }
+        check_source(src, s)?
+        let _ = Linux.remove(src)?
+    }
+}
+
+pub fn cli(moving: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, Linux, std.tasks.Tasks } {
+    let args = std.os.args()
+    let parallel = args.len() == 3 && args[0] == "-j4"
+    let i: u64 = if parallel { 1 } else { 0 }
+    if args.len() != i + 2 || args[i].starts_with("-") || args[i + 1].starts_with("-") {
+        std.sys.Stdio.eprintln("expected [-j4] SOURCE NEW_FILE (regular files only)")
+        return 2
+    }
+    try {
+        run(args[i], args[i + 1], moving, parallel)?
+        0
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("transfer failed (errno $code), inspect both paths")
+            1
+        },
+        Refused { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            1
+        },
+    }
+}
+
+namespace transfer.cp
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { transfer.Linux, std.tasks.PoolTasks } { transfer.cli(false) }
+}
+
+namespace transfer.mv
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { transfer.Linux, std.tasks.PoolTasks } { transfer.cli(true) }
+}

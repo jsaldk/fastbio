@@ -1,0 +1,646 @@
+{
+  "source": "https://github.com/jsaldk/fastbio/actions/runs/52135486530/job/161211956435",
+  "revision": "4b756891708c6a80339861d459d263a879de0a88",
+  "date": "2026-12-27",
+  "cpu": "Intel Xeon Platinum 8573C",
+  "rustc": "1.100.1",
+  "blood": "0.0.24",
+  "host": "Ubuntu GitHub Actions runner",
+  "source_mount": "/dev/root",
+  "destination_mount": "tmpfs",
+  "suite": "14/14 per arm, 0 skipped",
+  "results": [
+    {
+      "operation": "cp",
+      "mib": 64,
+      "threads": 1,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 23803384,
+          "rust": 23664190,
+          "backport": 24222002
+        },
+        {
+          "rust": 24145595,
+          "blood": 23953619,
+          "backport": 24539701
+        },
+        {
+          "backport": 24491670,
+          "rust": 23935020,
+          "blood": 24191941
+        },
+        {
+          "backport": 24300400,
+          "blood": 24416050,
+          "rust": 22805501
+        },
+        {
+          "rust": 22847310,
+          "blood": 22846376,
+          "backport": 23708575
+        },
+        {
+          "backport": 25613903,
+          "blood": 24050374,
+          "rust": 22310434
+        },
+        {
+          "backport": 23412400,
+          "rust": 23090365,
+          "blood": 23648605
+        },
+        {
+          "rust": 22408109,
+          "backport": 23524582,
+          "blood": 23718691
+        },
+        {
+          "blood": 22978053,
+          "backport": 23718844,
+          "rust": 22277337
+        },
+        {
+          "rust": 23489392,
+          "backport": 24441919,
+          "blood": 23477881
+        },
+        {
+          "blood": 23393274,
+          "rust": 23157972,
+          "backport": 24757659
+        },
+        {
+          "blood": 24277974,
+          "backport": 25685181,
+          "rust": 23174005
+        }
+      ],
+      "median_ms": {
+        "rust": 23.1241685,
+        "blood": 23.7610375,
+        "backport": 24.3711595
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9828871361844174,
+        "backport": 0.9567845578894223
+      },
+      "sha256": "8192ff54d21f0cf458c11a8a5687685f0deb53133512080b7ec8405a40842c73"
+    },
+    {
+      "operation": "cp",
+      "mib": 64,
+      "threads": 4,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 27304953,
+          "rust": 24588701,
+          "backport": 26991180
+        },
+        {
+          "rust": 24396448,
+          "blood": 27926155,
+          "backport": 26808742
+        },
+        {
+          "backport": 25231053,
+          "rust": 24439592,
+          "blood": 27678289
+        },
+        {
+          "backport": 26417669,
+          "blood": 25834432,
+          "rust": 24847562
+        },
+        {
+          "rust": 24911461,
+          "blood": 27527689,
+          "backport": 26407141
+        },
+        {
+          "backport": 24617025,
+          "blood": 26264106,
+          "rust": 23221283
+        },
+        {
+          "backport": 27055560,
+          "rust": 24806881,
+          "blood": 27445298
+        },
+        {
+          "rust": 23315289,
+          "backport": 26854010,
+          "blood": 26589232
+        },
+        {
+          "blood": 27335752,
+          "backport": 26946669,
+          "rust": 24255971
+        },
+        {
+          "rust": 24041556,
+          "backport": 26682493,
+          "blood": 26859926
+        },
+        {
+          "blood": 26280051,
+          "rust": 23525405,
+          "backport": 26950175
+        },
+        {
+          "blood": 26706322,
+          "backport": 25025304,
+          "rust": 24422732
+        }
+      ],
+      "median_ms": {
+        "rust": 24.40959,
+        "blood": 27.0824395,
+        "backport": 26.7456175
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.8951263332072428,
+        "backport": 0.9139384206120418
+      },
+      "sha256": "8192ff54d21f0cf458c11a8a5687685f0deb53133512080b7ec8405a40842c73"
+    },
+    {
+      "operation": "mv",
+      "mib": 64,
+      "threads": 1,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 110565015,
+          "rust": 106303590,
+          "backport": 112826304
+        },
+        {
+          "rust": 106952767,
+          "blood": 108729405,
+          "backport": 110080802
+        },
+        {
+          "backport": 108961635,
+          "rust": 106727607,
+          "blood": 109804349
+        },
+        {
+          "backport": 109519477,
+          "blood": 121094357,
+          "rust": 120650099
+        },
+        {
+          "rust": 120750631,
+          "blood": 123747278,
+          "backport": 118046410
+        },
+        {
+          "backport": 110434480,
+          "blood": 110338915,
+          "rust": 111932348
+        },
+        {
+          "backport": 111863639,
+          "rust": 105542065,
+          "blood": 108841410
+        },
+        {
+          "rust": 105821601,
+          "backport": 109223042,
+          "blood": 108364377
+        },
+        {
+          "blood": 107896354,
+          "backport": 110209463,
+          "rust": 105747949
+        },
+        {
+          "rust": 105952405,
+          "backport": 108919608,
+          "blood": 108306876
+        },
+        {
+          "blood": 107791675,
+          "rust": 107394378,
+          "backport": 108724604
+        },
+        {
+          "blood": 109011986,
+          "backport": 111224215,
+          "rust": 106453523
+        }
+      ],
+      "median_ms": {
+        "rust": 106.590565,
+        "blood": 108.926698,
+        "backport": 110.1451325
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9773980290230713,
+        "backport": 0.9721710266642243
+      },
+      "sha256": "8192ff54d21f0cf458c11a8a5687685f0deb53133512080b7ec8405a40842c73"
+    },
+    {
+      "operation": "mv",
+      "mib": 64,
+      "threads": 4,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 44577650,
+          "rust": 42280232,
+          "backport": 44061238
+        },
+        {
+          "rust": 42856640,
+          "blood": 45683629,
+          "backport": 42822602
+        },
+        {
+          "backport": 43337195,
+          "rust": 42993090,
+          "blood": 43345871
+        },
+        {
+          "backport": 42695181,
+          "blood": 44128470,
+          "rust": 42291085
+        },
+        {
+          "rust": 41123475,
+          "blood": 44139253,
+          "backport": 42594447
+        },
+        {
+          "backport": 42397954,
+          "blood": 42902253,
+          "rust": 41736658
+        },
+        {
+          "backport": 43174343,
+          "rust": 42158037,
+          "blood": 44593872
+        },
+        {
+          "rust": 41644717,
+          "backport": 42477602,
+          "blood": 44021705
+        },
+        {
+          "blood": 42651175,
+          "backport": 42294060,
+          "rust": 41794123
+        },
+        {
+          "rust": 42159630,
+          "backport": 43672939,
+          "blood": 43893743
+        },
+        {
+          "blood": 45320825,
+          "rust": 41372025,
+          "backport": 42519858
+        },
+        {
+          "blood": 43332269,
+          "backport": 42644515,
+          "rust": 42385363
+        }
+      ],
+      "median_ms": {
+        "rust": 42.1588335,
+        "blood": 44.0750875,
+        "backport": 42.669848
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9534126901258975,
+        "backport": 0.9823975080061711
+      },
+      "sha256": "8192ff54d21f0cf458c11a8a5687685f0deb53133512080b7ec8405a40842c73"
+    },
+    {
+      "operation": "cp",
+      "mib": 256,
+      "threads": 1,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 95219653,
+          "rust": 93895165,
+          "backport": 99324072
+        },
+        {
+          "rust": 94473079,
+          "blood": 97223255,
+          "backport": 98318338
+        },
+        {
+          "backport": 97557121,
+          "rust": 94591873,
+          "blood": 98592548
+        },
+        {
+          "backport": 96547811,
+          "blood": 96437464,
+          "rust": 94445915
+        },
+        {
+          "rust": 93563423,
+          "blood": 95737540,
+          "backport": 98542975
+        },
+        {
+          "backport": 99633090,
+          "blood": 97335753,
+          "rust": 95549528
+        },
+        {
+          "backport": 98252369,
+          "rust": 95304577,
+          "blood": 97224658
+        },
+        {
+          "rust": 94691494,
+          "backport": 99808648,
+          "blood": 97074506
+        },
+        {
+          "blood": 97080995,
+          "backport": 98911744,
+          "rust": 102339113
+        },
+        {
+          "rust": 96501708,
+          "backport": 97693594,
+          "blood": 98065857
+        },
+        {
+          "blood": 97193686,
+          "rust": 94663438,
+          "backport": 96317417
+        },
+        {
+          "blood": 97605343,
+          "backport": 98902133,
+          "rust": 95465448
+        }
+      ],
+      "median_ms": {
+        "rust": 94.677466,
+        "blood": 97.2084705,
+        "backport": 98.4306565
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9787124251052177,
+        "backport": 0.9674283332686642
+      },
+      "sha256": "b7adbe8b589456c4eaaa20a3ec73211fc6fb57b3bc40b83c933304b3989ead2c"
+    },
+    {
+      "operation": "cp",
+      "mib": 256,
+      "threads": 4,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 98369888,
+          "rust": 92962565,
+          "backport": 98756721
+        },
+        {
+          "rust": 93459918,
+          "blood": 97778780,
+          "backport": 94688812
+        },
+        {
+          "backport": 97758656,
+          "rust": 90478517,
+          "blood": 95880792
+        },
+        {
+          "backport": 98222395,
+          "blood": 99426145,
+          "rust": 93636681
+        },
+        {
+          "rust": 94876025,
+          "blood": 100301992,
+          "backport": 99410848
+        },
+        {
+          "backport": 102035903,
+          "blood": 98426979,
+          "rust": 93987529
+        },
+        {
+          "backport": 101519336,
+          "rust": 94252367,
+          "blood": 101273420
+        },
+        {
+          "rust": 93314364,
+          "backport": 104163382,
+          "blood": 101391900
+        },
+        {
+          "blood": 101878089,
+          "backport": 97119250,
+          "rust": 93502946
+        },
+        {
+          "rust": 94687126,
+          "backport": 98445662,
+          "blood": 104250911
+        },
+        {
+          "blood": 99173010,
+          "rust": 91379147,
+          "backport": 103331631
+        },
+        {
+          "blood": 98606614,
+          "backport": 99609812,
+          "rust": 95242463
+        }
+      ],
+      "median_ms": {
+        "rust": 93.5698135,
+        "blood": 99.2995775,
+        "backport": 99.0837845
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9427137742620826,
+        "backport": 0.9473209721827205
+      },
+      "sha256": "b7adbe8b589456c4eaaa20a3ec73211fc6fb57b3bc40b83c933304b3989ead2c"
+    },
+    {
+      "operation": "mv",
+      "mib": 256,
+      "threads": 1,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 438266621,
+          "rust": 426396934,
+          "backport": 433560392
+        },
+        {
+          "rust": 423296491,
+          "blood": 434239847,
+          "backport": 442524128
+        },
+        {
+          "backport": 438573915,
+          "rust": 426256403,
+          "blood": 434023000
+        },
+        {
+          "backport": 438639948,
+          "blood": 432194884,
+          "rust": 421207290
+        },
+        {
+          "rust": 421567998,
+          "blood": 431377367,
+          "backport": 436093131
+        },
+        {
+          "backport": 439572637,
+          "blood": 437086850,
+          "rust": 424718926
+        },
+        {
+          "backport": 440314458,
+          "rust": 424816581,
+          "blood": 459867512
+        },
+        {
+          "rust": 427234252,
+          "backport": 447501347,
+          "blood": 434011683
+        },
+        {
+          "blood": 434522468,
+          "backport": 434507247,
+          "rust": 427631737
+        },
+        {
+          "rust": 424177952,
+          "backport": 435253015,
+          "blood": 434054256
+        },
+        {
+          "blood": 433037717,
+          "rust": 422946684,
+          "backport": 436901973
+        },
+        {
+          "blood": 444953459,
+          "backport": 437886782,
+          "rust": 430172291
+        }
+      ],
+      "median_ms": {
+        "rust": 424.7677535,
+        "blood": 434.1470515,
+        "backport": 438.2303485
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9757479624956062,
+        "backport": 0.967375562260676
+      },
+      "sha256": "b7adbe8b589456c4eaaa20a3ec73211fc6fb57b3bc40b83c933304b3989ead2c"
+    },
+    {
+      "operation": "mv",
+      "mib": 256,
+      "threads": 4,
+      "checked": true,
+      "samples_ns": [
+        {
+          "blood": 164468809,
+          "rust": 179116296,
+          "backport": 165223647
+        },
+        {
+          "rust": 158029924,
+          "blood": 163897052,
+          "backport": 167615673
+        },
+        {
+          "backport": 161150902,
+          "rust": 158547064,
+          "blood": 159879371
+        },
+        {
+          "backport": 160848685,
+          "blood": 165547731,
+          "rust": 157751607
+        },
+        {
+          "rust": 159674217,
+          "blood": 161422266,
+          "backport": 164316724
+        },
+        {
+          "backport": 164470478,
+          "blood": 160227058,
+          "rust": 157867293
+        },
+        {
+          "backport": 162315615,
+          "rust": 160742951,
+          "blood": 167782812
+        },
+        {
+          "rust": 158007314,
+          "backport": 161962151,
+          "blood": 167672686
+        },
+        {
+          "blood": 395580933,
+          "backport": 162765735,
+          "rust": 158968598
+        },
+        {
+          "rust": 157436771,
+          "backport": 165121997,
+          "blood": 167494407
+        },
+        {
+          "blood": 161612849,
+          "rust": 156856740,
+          "backport": 160088432
+        },
+        {
+          "blood": 160783919,
+          "backport": 160592195,
+          "rust": 156542081
+        }
+      ],
+      "median_ms": {
+        "rust": 158.018619,
+        "blood": 164.1829305,
+        "backport": 162.540675
+      },
+      "speedup_vs_rust": {
+        "rust": 1,
+        "blood": 0.9673866651572856,
+        "backport": 0.9761264367516947
+      },
+      "sha256": "b7adbe8b589456c4eaaa20a3ec73211fc6fb57b3bc40b83c933304b3989ead2c"
+    }
+  ]
+}

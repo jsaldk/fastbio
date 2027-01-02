@@ -12,6 +12,7 @@ VERSION="latest"
 FROM_SOURCE=0
 CPU_ONLY=0
 NO_WRAPPER=0
+TRANSFER_TOOLS=0
 TOOLS=()
 
 ALL_TOOLS=(
@@ -128,7 +129,11 @@ Tools (short alias or full name, ordered by popularity):
   gcta | gcta64 | gcta-fast    GCTA v1.93.2 beta GRM, PCA & MLMA (SIMD + CUDA 13/12)
   phmmer | nhmmscan | hmmfetch | hmmstat | makehmmerdb | phmmer-fast  HMMER 3.4 search & profile utils (SIMD + CUDA 13/12)
   ufasta | ufasta-fast         ufasta 0.0.3 FASTA utilities (SIMD + mmap/writev, pure CPU)
-  all                          Install every tool, including additional tools
+  all                          Install every scientific tool, including additional tools
+
+Optional Linux file transfers (source only, excluded from all and tool listings):
+  cpfast | mvfast | scpfast    Any name installs all three commands. Requires git, make,
+                     g++ 9+, OpenSSL headers and the static libcrypto.a archive.
 
 Options:
   --prefix <DIR>     Install root (binaries go to <DIR>/bin, libs to <DIR>/lib) [default: ~/.local]
@@ -137,7 +142,7 @@ Options:
   --version <TAG>    GitHub Release tag to download [default: latest]
   --no-wrapper       Do not install short upstream alias wrappers (e.g. famsa, mafft, muscle)
   --list             Print the default tool list and exit
-  --list-all         Print every installable tool name and exit
+  --list-all         Print every scientific tool name and exit
   -h, --help         Show this help
 EOF
 }
@@ -293,13 +298,14 @@ while [[ $# -gt 0 ]]; do
     --list)       list_tools; exit 0 ;;
     --list-all)   printf '%s\n' "${ALL_TOOLS[@]}"; exit 0 ;;
     -h|--help)    usage; exit 0 ;;
+    cpfast|mvfast|scpfast) TRANSFER_TOOLS=1; shift ;;
     all)          TOOLS+=("${ALL_TOOLS[@]}"); shift ;;
     -*)           echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     *)            TOOLS+=("$1"); shift ;;
   esac
 done
 
-if [[ ${#TOOLS[@]} -eq 0 ]]; then
+if [[ ${#TOOLS[@]} -eq 0 && "$TRANSFER_TOOLS" -eq 0 ]]; then
   usage >&2
   exit 2
 fi
@@ -382,7 +388,13 @@ install_from_source() {
   local tool="$1"
   local alias_name="$2"
   command -v git >/dev/null || { echo "Error: git is required for --source builds" >&2; exit 1; }
-  command -v cargo >/dev/null || { echo "Error: cargo (Rust >= 1.75) is required for --source builds" >&2; exit 1; }
+  local clone_args=(--depth=1 --filter=blob:none --sparse --quiet)
+  if [[ "$tool" == cpfast ]]; then
+    [[ "$OS" == linux ]] || { echo "cpfast, mvfast and scpfast require Linux" >&2; exit 1; }
+    if [[ "$VERSION" != latest ]]; then clone_args+=(--branch "$VERSION"); fi
+  else
+    command -v cargo >/dev/null || { echo "Error: cargo (Rust >= 1.75) is required for --source builds" >&2; exit 1; }
+  fi
 
   local src="$TMPDIR/src-$tool"
   local repo_url="https://github.com/$REPO.git"
@@ -391,7 +403,12 @@ install_from_source() {
   fi
 
   echo "  -> sparse-checkout tools/$tool from $REPO (skipping all other tools)..."
-  git clone --depth=1 --filter=blob:none --sparse --quiet "$repo_url" "$src"
+  git clone "${clone_args[@]}" "$repo_url" "$src"
+  if [[ "$tool" == cpfast ]]; then
+    git -C "$src" sparse-checkout set tools/cpfast
+    make -C "$src/tools/cpfast" install BINDIR="$(cd "$BIN_DIR" && pwd)"
+    return
+  fi
   git -C "$src" sparse-checkout set "tools/$tool" wrappers
 
   local tdir="$src/tools/$tool"
@@ -420,6 +437,10 @@ install_from_source() {
   fi
   echo "  -> built & installed $tool into $BIN_DIR"
 }
+
+if [[ "$TRANSFER_TOOLS" -eq 1 ]]; then
+  install_from_source cpfast ""
+fi
 
 for req in "${TOOLS[@]}"; do
   resolved="$(resolve_tool "$req")"
