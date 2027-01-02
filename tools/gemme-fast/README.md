@@ -63,6 +63,34 @@ stress   236.5k     8         0.269 s -> 0.135 s (1.99x)   0.186 s -> 0.100 s (1
 stress   236.5k     16        0.262 s -> 0.124 s (2.11x)   0.187 s -> 0.098 s (1.91x)   0.060 s -> 0.014 s (4.29x)   62.0 -> 62.0 MiB
 ```
 
+### v0.2.0 → 10WH Streaming & Batched SIMD CPU Optimization
+
+Replaces whole-alignment materialization on the CPU path with a zero-materialization single-open
+streaming FASTA parser (`pread` record-boundary parallel chunks on regular files, single-open
+sequential streaming on pipes/FIFOs, `EINTR` retry, fail-closed on truncation or inconsistent
+widths), adds register-only `vpshufb` AVX2/AVX-512 AA decoding (32B+16B and 64B runs), replaces
+branchy per-row `tzcnt` distance loops with branchless 8-way SIMD `seq_diff` in exact ascending
+column order + column-major L1-tiled accumulation across 16-sequence batches, adds
+`GEMME_FAST_SIMD=scalar|avx2|avx512` dispatch override, and parallelizes multi-table output writes.
+
+Measured on a 32-core AMD EPYC 7371 (AVX2, `--device cpu`, median of 3 interleaved repeats on
+local NVMe; 100% SHA-256 byte-exact across all 9 output tables):
+
+```text
+Input                 Threads   Wall (before -> after)      Speedup   Peak RSS (before -> after)   RSS Cut
+aliBLAT    14.8k×263  1         0.0278 s -> 0.0205 s        1.35x     6.99 -> 3.16 MiB             2.21x
+aliBLAT    14.8k×263  8         0.0219 s -> 0.0113 s        1.94x     7.00 -> 3.60 MiB             1.94x
+stress_x16 236.5k×263 1         0.3061 s -> 0.1493 s        2.05x     62.57 -> 3.18 MiB            19.7x
+stress_x16 236.5k×263 8         0.1285 s -> 0.0368 s        3.49x     62.57 -> 3.18 MiB            19.7x
+stress_x16 236.5k×263 16        0.1243 s -> 0.0288 s        4.31x     62.65 -> 5.23 MiB            12.0x
+stress_x64 946.0k×263 1         1.2027 s -> 0.5435 s        2.21x     240.59 -> 3.14 MiB           76.7x
+stress_x64 946.0k×263 8         0.4873 s -> 0.0829 s        5.88x     240.59 -> 3.57 MiB           67.3x
+stress_x64 946.0k×263 16        0.4501 s -> 0.0688 s        6.55x     240.62 -> 5.20 MiB           46.3x
+wide_50k   50.0k×1052 1         0.2895 s -> 0.1393 s        2.08x     55.00 -> 5.18 MiB            10.6x
+wide_50k   50.0k×1052 8         0.1479 s -> 0.0392 s        3.78x     59.45 -> 8.37 MiB            7.10x
+wide_50k   50.0k×1052 16        0.1375 s -> 0.0378 s        3.63x     63.54 -> 12.67 MiB           5.02x
+```
+
 ## Parity
 
 * **GPU == CPU, byte for byte.** All 9 output tables are identical (`cmp`) between the CPU path,
