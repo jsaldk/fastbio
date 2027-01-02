@@ -14,8 +14,9 @@ use crate::util::{k_pi, m};
 pub const RADII: [f64; 5] = [1.65, 1.87, 1.76, 1.4, 1.8];
 pub const K_WATER: f64 = 1.4;
 pub const NDOTS: usize = 401;
-/// dots are stored in blocks of 8 spatially adjacent dots
-pub const NBLK: usize = NDOTS.div_ceil(8);
+/// dots are stored in 56 compact spherical blocks of <= 8 dots (7 AVX2 chunks,
+/// max angular radius beta ~ 16.9 deg vs 63.3 deg from greedy packing).
+pub const NBLK: usize = 56;
 pub const NDOTS_PAD: usize = NBLK * 8;
 const GRID_CELL: f64 = 1.87 * 2.0 + 2.0 * K_WATER + 0.01;
 
@@ -43,29 +44,72 @@ pub struct Dots {
     pub sinb: f64,
 }
 
-/// Group the dots into blocks of 8 near neighbours (greedy, deterministic),
-/// each block seeded next to the previous one. Returns slot -> dot index
-/// (None for padding).
+/// Partition the 401 unit sphere dots into `NBLK` compact spherical patches of
+/// at most 8 dots via deterministic Fibonacci-seeded spherical k-means.
+/// Shrinking worst-case patch angular radius from 63.3 deg to 16.9 deg lets
+/// angular culling reject far more blocks and close inner blocks immediately.
 fn block_order(unit: &[[f64; 3]]) -> Vec<Option<usize>> {
     let n = unit.len();
-    let d2 = |a: usize, b: usize| {
-        let (p, q) = (unit[a], unit[b]);
-        (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)
-    };
-    let mut used = vec![false; n];
-    let mut slots = Vec::with_capacity(NDOTS_PAD);
-    let mut prev = n - 1; // north pole region
-    for _ in 0..NBLK {
-        let seed = (0..n).filter(|&i| !used[i]).min_by(|&a, &b| d2(a, prev).partial_cmp(&d2(b, prev)).unwrap().then(a.cmp(&b)));
-        let Some(seed) = seed else { break };
-        let mut rest: Vec<usize> = (0..n).filter(|&i| !used[i] && i != seed).collect();
-        rest.sort_by(|&a, &b| d2(a, seed).partial_cmp(&d2(b, seed)).unwrap().then(a.cmp(&b)));
-        let mut blk = vec![seed];
-        blk.extend(rest.into_iter().take(7));
-        for &i in &blk {
-            used[i] = true;
+    let golden = (1.0 + 5.0f64.sqrt()) / 2.0;
+    let kpi = k_pi();
+    let mut cents: Vec<[f64; 3]> = (0..NBLK)
+        .map(|k| {
+            let z = 1.0 - 2.0 * (k as f64 + 0.5) / NBLK as f64;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = k as f64 * 2.0 * kpi / golden;
+            [phi.cos() * r, phi.sin() * r, z]
+        })
+        .collect();
+    let mut blks: Vec<Vec<usize>> = vec![Vec::new(); NBLK];
+    let mut order: Vec<usize> = (0..n).collect();
+    for _ in 0..15 {
+        for b in &mut blks {
+            b.clear();
         }
-        prev = *blk.last().unwrap();
+        // Assign dots whose best centroid is farthest first so no dot is forced into a distant leftover patch.
+        order.sort_by(|&a, &b| {
+            let ba = cents
+                .iter()
+                .map(|c| c[0] * unit[a][0] + c[1] * unit[a][1] + c[2] * unit[a][2])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let bb = cents
+                .iter()
+                .map(|c| c[0] * unit[b][0] + c[1] * unit[b][1] + c[2] * unit[b][2])
+                .fold(f64::NEG_INFINITY, f64::max);
+            ba.total_cmp(&bb).then(a.cmp(&b))
+        });
+        for &i in &order {
+            let u = unit[i];
+            let mut best_c = 0usize;
+            let mut best_dp = f64::NEG_INFINITY;
+            for c in 0..NBLK {
+                if blks[c].len() < 8 {
+                    let dp = cents[c][0] * u[0] + cents[c][1] * u[1] + cents[c][2] * u[2];
+                    if dp > best_dp {
+                        best_dp = dp;
+                        best_c = c;
+                    }
+                }
+            }
+            blks[best_c].push(i);
+        }
+        for c in 0..NBLK {
+            if !blks[c].is_empty() {
+                let mut sum = [0.0f64; 3];
+                for &i in &blks[c] {
+                    sum[0] += unit[i][0];
+                    sum[1] += unit[i][1];
+                    sum[2] += unit[i][2];
+                }
+                let ln = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+                if ln > 0.0 {
+                    cents[c] = [sum[0] / ln, sum[1] / ln, sum[2] / ln];
+                }
+            }
+        }
+    }
+    let mut slots = Vec::with_capacity(NDOTS_PAD);
+    for blk in &blks {
         for k in 0..8 {
             slots.push(blk.get(k).copied());
         }
@@ -224,6 +268,12 @@ pub struct Prepared {
     pub xs: Vec<f64>,
     pub ys: Vec<f64>,
     pub zs: Vec<f64>,
+    /// local-origin-shifted f32 coordinates & radii for SIMD range filtering
+    pub xs_f: Vec<f32>,
+    pub ys_f: Vec<f32>,
+    pub zs_f: Vec<f32>,
+    pub r1_f: Vec<f32>,
+    pub rr_f: Vec<f32>,
     /// r + 1.4
     pub r1: Vec<f64>,
     /// (r + 1.4)^2
@@ -242,6 +292,11 @@ pub fn prepare(atoms: &AtomSet) -> Prepared {
         xs: Vec::with_capacity(n),
         ys: Vec::with_capacity(n),
         zs: Vec::with_capacity(n),
+        xs_f: Vec::new(),
+        ys_f: Vec::new(),
+        zs_f: Vec::new(),
+        r1_f: Vec::new(),
+        rr_f: Vec::new(),
         r1: Vec::with_capacity(n),
         rr: Vec::with_capacity(n),
         class: Vec::with_capacity(n),
@@ -269,6 +324,12 @@ pub struct Scratch {
     pub cz: Vec<f64>,
     pub crr: Vec<f64>,
     pub cd: Vec<f64>,
+    pub cxf: Vec<f32>,
+    pub cyf: Vec<f32>,
+    pub czf: Vec<f32>,
+    pub crrf: Vec<f32>,
+    pub cdf: Vec<f32>,
+    pub cidx: Vec<u32>,
     /// neighbourhood of the current cell (contiguous SoA copy)
     pub nb: Prepared,
 }
@@ -279,6 +340,14 @@ impl Scratch {
             if v.len() < n {
                 v.resize(n, 0.0);
             }
+        }
+        for v in [&mut self.cxf, &mut self.cyf, &mut self.czf, &mut self.crrf, &mut self.cdf] {
+            if v.len() < n {
+                v.resize(n, 0.0);
+            }
+        }
+        if self.cidx.len() < n {
+            self.cidx.resize(n, 0);
         }
     }
 }
@@ -302,8 +371,14 @@ pub fn cell_free_dots<F: FnMut(usize, u32)>(p: &Prepared, c: usize, sc: &mut Scr
     nb.xs.clear();
     nb.ys.clear();
     nb.zs.clear();
+    nb.xs_f.clear();
+    nb.ys_f.clear();
+    nb.zs_f.clear();
+    nb.r1_f.clear();
+    nb.rr_f.clear();
     nb.r1.clear();
     nb.rr.clear();
+    let (ox, oy, oz) = (p.xs[s0], p.ys[s0], p.zs[s0]);
     for z in (cz - 1).max(0)..=(cz + 1).min(g.dims[2] - 1) {
         for y in (cy - 1).max(0)..=(cy + 1).min(g.dims[1] - 1) {
             let row = (z * g.dims[1] + y) * g.dims[0];
@@ -319,15 +394,30 @@ pub fn cell_free_dots<F: FnMut(usize, u32)>(p: &Prepared, c: usize, sc: &mut Scr
         }
     }
     let total = nb.xs.len();
+    if kern != crate::simd::Kernel::Scalar {
+        nb.xs_f.reserve(total);
+        nb.ys_f.reserve(total);
+        nb.zs_f.reserve(total);
+        nb.r1_f.reserve(total);
+        nb.rr_f.reserve(total);
+        for i in 0..total {
+            nb.xs_f.push((nb.xs[i] - ox) as f32);
+            nb.ys_f.push((nb.ys[i] - oy) as f32);
+            nb.zs_f.push((nb.zs[i] - oz) as f32);
+            nb.r1_f.push(nb.r1[i] as f32);
+            nb.rr_f.push(nb.rr[i] as f32);
+        }
+    }
     sc.reserve(total + 8);
     for s in s0..e0 {
         let a = [p.xs[s], p.ys[s], p.zs[s]];
+        let af = [(a[0] - ox) as f32, (a[1] - oy) as f32, (a[2] - oz) as f32];
         let ca = p.class[s] as usize;
-        let n = crate::simd::gather(kern, a, d.radius[ca], &nbv, 0, total, sc, 0);
+        let n = crate::simd::gather(kern, a, d.radius[ca], af, &nbv, 0, total, sc, 0);
         if kern == crate::simd::Kernel::Scalar {
             nearest_first(sc, n, 4);
         }
-        let v = crate::simd::count_free3(kern, d, ca, sc, n);
+        let v = crate::simd::count_free3(kern, d, ca, a, &nbv, sc, n);
         put(p.orig[s] as usize, v);
     }
     sc.nb = nbv;
@@ -355,6 +445,17 @@ pub fn residue_acc(atoms: &AtomSet, free: &[u32], r: usize) -> f64 {
 
 /// CPU accessibility for all residues, optionally split over threads.
 pub fn accessibility_cpu(p: &Protein, threads: usize, kern: crate::simd::Kernel) -> Vec<f64> {
+    let mut sc = Scratch::default();
+    accessibility_cpu_with_scratch(p, threads, kern, &mut sc)
+}
+
+/// CPU accessibility reusing a caller-owned `Scratch` in single-threaded batch loops.
+pub fn accessibility_cpu_with_scratch(
+    p: &Protein,
+    threads: usize,
+    kern: crate::simd::Kernel,
+    sc: &mut Scratch,
+) -> Vec<f64> {
     let atoms = atom_set(p);
     let prep = prepare(&atoms);
     let na = atoms.pos.len();
@@ -362,9 +463,8 @@ pub fn accessibility_cpu(p: &Protein, threads: usize, kern: crate::simd::Kernel)
     let threads = threads.max(1).min(na / 2048 + 1);
     let ncell = prep.grid.start.len() - 1;
     if threads <= 1 {
-        let mut sc = Scratch::default();
         for c in 0..ncell {
-            cell_free_dots(&prep, c, &mut sc, kern, |i, v| free[i] = v);
+            cell_free_dots(&prep, c, sc, kern, |i, v| free[i] = v);
         }
     } else {
         // chunks of cells; each atom belongs to exactly one cell
@@ -375,14 +475,14 @@ pub fn accessibility_cpu(p: &Protein, threads: usize, kern: crate::simd::Kernel)
             for _ in 0..threads {
                 sco.spawn(|| {
                     let out = &out;
-                    let mut sc = Scratch::default();
+                    let mut lsc = Scratch::default();
                     loop {
                         let b = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
                         if b >= ncell {
                             break;
                         }
                         for c in b..(b + chunk).min(ncell) {
-                            cell_free_dots(&prep, c, &mut sc, kern, |i, v| unsafe { *out.0.add(i) = v });
+                            cell_free_dots(&prep, c, &mut lsc, kern, |i, v| unsafe { *out.0.add(i) = v });
                         }
                     }
                 });

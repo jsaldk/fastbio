@@ -146,8 +146,10 @@ fn hb_str(o: &mut Vec<u8>, p: &Protein, r: usize, hb: &HBond) {
     fmt_f(o, hb.energy, 3, 1);
     let len = o.len() - start;
     if len < 11 {
-        // right-align the whole field to 11 columns
-        o.splice(start..start, std::iter::repeat_n(b' ', 11 - len));
+        let pad = 11 - len;
+        o.resize(start + 11, b' ');
+        o.copy_within(start..start + len, start + pad);
+        o[start..start + pad].fill(b' ');
     }
 }
 

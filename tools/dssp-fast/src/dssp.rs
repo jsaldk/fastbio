@@ -115,11 +115,20 @@ pub fn ca_neighbors(p: &Protein) -> CaNeighbors {
     let mut idx = Vec::with_capacity(n * 24);
     off.push(0u32);
     let mut tmp: Vec<u32> = Vec::with_capacity(64);
+    let lim2 = K_MIN_CA * K_MIN_CA;
     for i in 0..n {
         tmp.clear();
-        grid.for_each_near(&pts[i], |j| {
-            if j as usize != i && dist(&pts[i], &pts[j as usize]) < K_MIN_CA {
-                tmp.push(j);
+        let pi = pts[i];
+        grid.for_each_near(&pi, |j| {
+            let ju = j as usize;
+            if ju != i {
+                let pj = pts[ju];
+                let dx = pi[0] - pj[0];
+                let dy = pi[1] - pj[1];
+                let dz = pi[2] - pj[2];
+                if dx * dx + dy * dy + dz * dz < lim2 {
+                    tmp.push(j);
+                }
             }
         });
         tmp.sort_unstable();
@@ -133,6 +142,29 @@ pub fn ca_neighbors(p: &Protein) -> CaNeighbors {
 /// ascending index order, which is the order upstream's i<j double loop
 /// reaches them; with strict `<` updates the two kept bonds are identical.
 pub fn hbonds(p: &Protein, nb: &CaNeighbors, acceptor: &mut [[HBond; 2]], donor: &mut [[HBond; 2]], lo: usize, hi: usize) -> Result<()> {
+    if lo == 0 && hi == p.res.len() {
+        acceptor[..hi].fill([NO_HB; 2]);
+        donor[..hi].fill([NO_HB; 2]);
+        // Evaluate each directed (donor r -> acceptor x) pair once in ascending r,
+        // ascending x order: acceptor[r] sees x ascending, donor[x] sees r ascending.
+        for r in 0..hi {
+            if p.res[r].rtype == PRO {
+                continue;
+            }
+            let list = &nb.idx[nb.off[r] as usize..nb.off[r + 1] as usize];
+            let mut acc = [NO_HB; 2];
+            for &x in list {
+                let x = x as usize;
+                if r != x + 1 {
+                    let e = hbond_energy(p, r, x)?;
+                    push_best(&mut acc, x, e);
+                    push_best(&mut donor[x], r, e);
+                }
+            }
+            acceptor[r] = acc;
+        }
+        return Ok(());
+    }
     for r in lo..hi {
         let list = &nb.idx[nb.off[r] as usize..nb.off[r + 1] as usize];
         let mut acc = [NO_HB; 2];

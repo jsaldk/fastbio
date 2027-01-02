@@ -217,38 +217,41 @@ pub fn run_batch_cpu(files: &[PathBuf], outdir: &Path, opts: &Opts, kern: Kernel
     let threads = opts.threads.max(1).min(files.len().max(1));
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= order.len() {
-                    break;
-                }
-                let f = &files[order[k].1];
-                let r = (|| -> Result<()> {
-                    let t = std::time::Instant::now();
-                    let data = load(f)?;
-                    prof::add(0, t);
-                    let t = std::time::Instant::now();
-                    let p = parse(&data, f)?;
-                    prof::add(1, t);
-                    let t = std::time::Instant::now();
-                    let mut a = crate::dssp::assign_structure(&p)?;
-                    prof::add(2, t);
-                    let t = std::time::Instant::now();
-                    a.acc = crate::surface::accessibility_cpu(&p, 1, kern);
-                    prof::add(3, t);
-                    let t = std::time::Instant::now();
-                    let out = render(&p, &a, opts.format, &date, &entry_name(f))?;
-                    prof::add(4, t);
-                    let t = std::time::Instant::now();
-                    let r = write_out(&output_name(f, outdir, opts.format), &out);
-                    prof::add(5, t);
-                    r
-                })();
-                match r {
-                    Ok(()) => {
-                        okc.fetch_add(1, Ordering::Relaxed);
+            s.spawn(|| {
+                let mut sc = crate::surface::Scratch::default();
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= order.len() {
+                        break;
                     }
-                    Err(e) => failed.lock().unwrap().push((f.clone(), e.0)),
+                    let f = &files[order[k].1];
+                    let r = (|| -> Result<()> {
+                        let t = std::time::Instant::now();
+                        let data = load(f)?;
+                        prof::add(0, t);
+                        let t = std::time::Instant::now();
+                        let p = parse(&data, f)?;
+                        prof::add(1, t);
+                        let t = std::time::Instant::now();
+                        let mut a = crate::dssp::assign_structure(&p)?;
+                        prof::add(2, t);
+                        let t = std::time::Instant::now();
+                        a.acc = crate::surface::accessibility_cpu_with_scratch(&p, 1, kern, &mut sc);
+                        prof::add(3, t);
+                        let t = std::time::Instant::now();
+                        let out = render(&p, &a, opts.format, &date, &entry_name(f))?;
+                        prof::add(4, t);
+                        let t = std::time::Instant::now();
+                        let r = write_out(&output_name(f, outdir, opts.format), &out);
+                        prof::add(5, t);
+                        r
+                    })();
+                    match r {
+                        Ok(()) => {
+                            okc.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => failed.lock().unwrap().push((f.clone(), e.0)),
+                    }
                 }
             });
         }
