@@ -500,7 +500,7 @@ unsafe fn ssv_avx512(t: &CircTables, dsq: &[u8], l: usize) -> u8 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn ssv_avx2(t: &CircTables, dsq: &[u8], l: usize) -> u8 {
-    dispatch_nb!(crate::simd::x86::A2, 12, t, dsq, l)
+    dispatch_nb!(crate::simd::x86::A2, 10, t, dsq, l)
 }
 
 unsafe fn ssv_portable(t: &CircTables, dsq: &[u8], l: usize) -> u8 {
@@ -516,7 +516,7 @@ unsafe fn ssv_subwin_avx512(t: &CircTables, seg: &[u8], sub_step: usize, out: &m
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn ssv_subwin_avx2(t: &CircTables, seg: &[u8], sub_step: usize, out: &mut [u8]) {
-    dispatch_subwin_nb!(crate::simd::x86::A2, 12, t, seg, sub_step, out)
+    dispatch_subwin_nb!(crate::simd::x86::A2, 10, t, seg, sub_step, out)
 }
 
 unsafe fn ssv_subwin_portable(t: &CircTables, seg: &[u8], sub_step: usize, out: &mut [u8]) {

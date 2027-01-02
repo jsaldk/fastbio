@@ -424,10 +424,307 @@ struct CandWin {
     _max_xe: u8,
 }
 
+/// Unified strand storage: on pure CPU (`!use_gpu_ssv`), Watson points directly into `blk.dsq`
+/// (zero-copy, saving a full database copy in RAM!) while only Crick is materialized in a bounded
+/// `<= 16`-thread worker pool. On GPU, a single unified `buf` holds active strands for one H2D upload.
+struct StrandData<'a> {
+    watson_buf: &'a [u8],
+    watson_off: &'a [usize],
+    crick_buf: Vec<u8>,
+    crick_off: Vec<usize>,
+    /// Unified GPU buffer + `[watson, crick]` offsets (empty when running on pure CPU).
+    gpu_buf: Vec<u8>,
+    gpu_off: Vec<[usize; 2]>,
+}
+
+impl<'a> StrandData<'a> {
+    fn build(blk: &'a SeqBatch, watson: bool, crick: bool, use_gpu: bool, nthreads: usize) -> Self {
+        let n = blk.n();
+        let workers = nthreads.clamp(1, 16);
+        if use_gpu {
+            let mut gpu_off = vec![[0usize; 2]; n];
+            let mut total = 0usize;
+            for si in 0..n {
+                let sl = blk.len[si] + 2;
+                if watson {
+                    gpu_off[si][0] = total;
+                    total += sl;
+                }
+                if crick {
+                    gpu_off[si][1] = total;
+                    total += sl;
+                }
+            }
+            let mut gpu_buf = vec![0u8; total];
+            Self::fill_gpu_buf(blk, watson, crick, &gpu_off, &mut gpu_buf, workers);
+            return StrandData {
+                watson_buf: &blk.dsq,
+                watson_off: &blk.off,
+                crick_buf: Vec::new(),
+                crick_off: Vec::new(),
+                gpu_buf,
+                gpu_off,
+            };
+        }
+
+        if !crick {
+            return StrandData {
+                watson_buf: &blk.dsq,
+                watson_off: &blk.off,
+                crick_buf: Vec::new(),
+                crick_off: Vec::new(),
+                gpu_buf: Vec::new(),
+                gpu_off: Vec::new(),
+            };
+        }
+
+        // Pure CPU with Crick active: reuse `blk.dsq` directly for Watson (zero copy!) and build
+        // only `crick_buf` using at most `workers <= 16` threads (never spawning per-sequence threads).
+        let mut crick_off = Vec::with_capacity(n);
+        let mut total = 1usize; // leading SENTINEL; consecutive seqs share SENTINELs just like `blk.dsq`
+        for si in 0..n {
+            crick_off.push(total - 1);
+            total += blk.len[si] + 1;
+        }
+        let mut crick_buf = vec![0u8; total];
+        if !crick_buf.is_empty() {
+            crick_buf[0] = SENTINEL;
+        }
+        Self::fill_crick_buf(blk, &crick_off, &mut crick_buf, workers);
+        StrandData {
+            watson_buf: &blk.dsq,
+            watson_off: &blk.off,
+            crick_buf,
+            crick_off,
+            gpu_buf: Vec::new(),
+            gpu_off: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn fill_revcomp_slice(src: &[u8], l: usize, dst_body: &mut [u8]) {
+        for r in 0..l {
+            let b = src[l - r];
+            dst_body[r] = if (b as usize) < NT_KP { NT_COMP[b as usize] } else { 15 };
+        }
+    }
+
+    fn fill_crick_buf(blk: &SeqBatch, crick_off: &[usize], crick_buf: &mut [u8], workers: usize) {
+        let n = blk.n();
+        if n == 0 {
+            return;
+        }
+        if workers <= 1 {
+            for si in 0..n {
+                let l = blk.len[si];
+                let off = crick_off[si];
+                crick_buf[off] = SENTINEL;
+                if l > 0 {
+                    Self::fill_revcomp_slice(blk.dsq(si), l, &mut crick_buf[off + 1..off + 1 + l]);
+                }
+                crick_buf[off + l + 1] = SENTINEL;
+            }
+            return;
+        }
+        // Build `<= workers * 4` disjoint mutable slice tasks covering all sequences cleanly.
+        let total_res: usize = blk.len.iter().sum();
+        if n >= workers {
+            let target_per_chunk = (total_res / (workers * 4)).max(16384);
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut s0 = 0usize;
+            while s0 < n {
+                let mut acc = 0usize;
+                let mut s1 = s0;
+                while s1 < n && (s1 == s0 || acc < target_per_chunk) {
+                    acc += blk.len[s1] + 1;
+                    s1 += 1;
+                }
+                ranges.push((s0, s1));
+                s0 = s1;
+            }
+            let mut tasks: Vec<(usize, usize, usize, &mut [u8])> = Vec::with_capacity(ranges.len());
+            let mut rem = &mut crick_buf[1..];
+            let mut cur_byte = 1usize;
+            for (r0, r1) in ranges {
+                let end_byte = crick_off[r1 - 1] + blk.len[r1 - 1] + 2;
+                let take = end_byte - cur_byte;
+                let (head, tail) = rem.split_at_mut(take);
+                rem = tail;
+                tasks.push((r0, r1, cur_byte, head));
+                cur_byte = end_byte;
+            }
+            let next_t = AtomicUsize::new(0);
+            let tasks_mu = Mutex::new(tasks);
+            std::thread::scope(|sc| {
+                for _ in 0..workers {
+                    sc.spawn(|| loop {
+                        let task = {
+                            let mut g = tasks_mu.lock().unwrap();
+                            let idx = next_t.fetch_add(1, Ordering::Relaxed);
+                            if idx >= g.len() {
+                                None
+                            } else {
+                                Some(std::mem::replace(&mut g[idx], (0, 0, 0, &mut [])))
+                            }
+                        };
+                        let Some((r0, r1, base_byte, buf)) = task else { break; };
+                        for si in r0..r1 {
+                            let l = blk.len[si];
+                            let rel = crick_off[si] + 1 - base_byte;
+                            if l > 0 {
+                                Self::fill_revcomp_slice(blk.dsq(si), l, &mut buf[rel..rel + l]);
+                            }
+                            buf[rel + l] = SENTINEL;
+                        }
+                    });
+                }
+            });
+        } else {
+            // Few huge chromosomes (e.g. 1-8 contigs): parallelize within each chromosome across `workers`.
+            for si in 0..n {
+                let src = blk.dsq(si);
+                let l = blk.len[si];
+                let off = crick_off[si];
+                crick_buf[off] = SENTINEL;
+                crick_buf[off + l + 1] = SENTINEL;
+                if l == 0 {
+                    continue;
+                }
+                let body = &mut crick_buf[off + 1..off + 1 + l];
+                let csz = l.div_ceil(workers).max(65536);
+                std::thread::scope(|sc| {
+                    let mut rem = body;
+                    let mut c0 = 0usize;
+                    while !rem.is_empty() {
+                        let take = csz.min(rem.len());
+                        let (head, tail) = rem.split_at_mut(take);
+                        rem = tail;
+                        let start = c0;
+                        sc.spawn(move || {
+                            for (j, slot) in head.iter_mut().enumerate() {
+                                let b = src[l - (start + j)];
+                                *slot = if (b as usize) < NT_KP { NT_COMP[b as usize] } else { 15 };
+                            }
+                        });
+                        c0 += take;
+                    }
+                });
+            }
+        }
+    }
+
+    fn fill_gpu_buf(
+        blk: &SeqBatch,
+        watson: bool,
+        crick: bool,
+        gpu_off: &[[usize; 2]],
+        gpu_buf: &mut [u8],
+        workers: usize,
+    ) {
+        let n = blk.n();
+        if n == 0 {
+            return;
+        }
+        // Group contiguous sequence byte ranges into `<= workers * 4` disjoint slices (zero per-seq spawn!).
+        let total = gpu_buf.len();
+        let target = (total / (workers * 4)).max(65536);
+        let mut slices: Vec<(usize, usize, usize, &mut [u8])> = Vec::new();
+        let mut rem = &mut gpu_buf[..];
+        let mut s0 = 0usize;
+        let mut cur_byte = 0usize;
+        while s0 < n {
+            let mut s1 = s0;
+            let mut end_byte = cur_byte;
+            while s1 < n && (s1 == s0 || end_byte - cur_byte < target) {
+                let sl = blk.len[s1] + 2;
+                if watson { end_byte += sl; }
+                if crick { end_byte += sl; }
+                s1 += 1;
+            }
+            let take = end_byte - cur_byte;
+            let (head, tail) = rem.split_at_mut(take);
+            rem = tail;
+            slices.push((s0, s1, cur_byte, head));
+            cur_byte = end_byte;
+            s0 = s1;
+        }
+        let next_t = AtomicUsize::new(0);
+        let slices_mu = Mutex::new(slices);
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let task = {
+                        let mut g = slices_mu.lock().unwrap();
+                        let idx = next_t.fetch_add(1, Ordering::Relaxed);
+                        if idx >= g.len() {
+                            None
+                        } else {
+                            Some(std::mem::replace(&mut g[idx], (0, 0, 0, &mut [])))
+                        }
+                    };
+                    let Some((r0, r1, base_byte, buf)) = task else { break; };
+                    for si in r0..r1 {
+                        let src = blk.dsq(si);
+                        let l = blk.len[si];
+                        if watson {
+                            let rel = gpu_off[si][0] - base_byte;
+                            buf[rel..rel + l + 2].copy_from_slice(src);
+                        }
+                        if crick {
+                            let rel = gpu_off[si][1] - base_byte;
+                            buf[rel] = SENTINEL;
+                            if l > 0 {
+                                Self::fill_revcomp_slice(src, l, &mut buf[rel + 1..rel + 1 + l]);
+                            }
+                            buf[rel + l + 1] = SENTINEL;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[inline]
+    fn gpu_seq_off(&self, si: usize, st: u8) -> usize {
+        self.gpu_off[si][st as usize]
+    }
+
+    /// 0-indexed raw residue segment slice for SSV scanning (`start_1b >= 1`).
+    #[inline]
+    fn seg_slice(&self, si: usize, st: u8, start_1b: usize, seg_len: usize) -> &[u8] {
+        if !self.gpu_buf.is_empty() {
+            let base = self.gpu_off[si][st as usize];
+            &self.gpu_buf[base + start_1b..base + start_1b + seg_len]
+        } else if st == 0 {
+            let base = self.watson_off[si];
+            &self.watson_buf[base + start_1b..base + start_1b + seg_len]
+        } else {
+            let base = self.crick_off[si];
+            &self.crick_buf[base + start_1b..base + start_1b + seg_len]
+        }
+    }
+
+    /// 1-indexed window slice `[w_start - 1 ..= w_end + 1]` for Vit/Bias/Fwd/Bck/Env.
+    #[inline]
+    fn win_slice(&self, cw: &CandWin) -> &[u8] {
+        if !self.gpu_buf.is_empty() {
+            let base = self.gpu_off[cw.seq_idx][cw.strand_idx as usize];
+            &self.gpu_buf[base + cw.w_start - 1..base + cw.w_end + 2]
+        } else if cw.strand_idx == 0 {
+            let base = self.watson_off[cw.seq_idx];
+            &self.watson_buf[base + cw.w_start - 1..base + cw.w_end + 2]
+        } else {
+            let base = self.crick_off[cw.seq_idx];
+            &self.crick_buf[base + cw.w_start - 1..base + cw.w_end + 2]
+        }
+    }
+}
+
 /// Build deterministic scanning segments covering all sequences & active strands.
 fn build_segments(
     batch: &SeqBatch,
-    strand_offsets: &[[usize; 2]],
+    strands: &StrandData<'_>,
+    use_gpu: bool,
     active_strands: &[u8],
     sub_step: usize,
     seg_step: usize,
@@ -441,7 +738,7 @@ fn build_segments(
         let l = batch.len[si];
         if l == 0 { continue; }
         for &st in active_strands {
-            let base_off = strand_offsets[si][st as usize];
+            let base_off = if use_gpu { strands.gpu_seq_off(si, st) } else { 0 };
             let mut pos = 0usize; // 0-based within sequence residues
             while pos < l {
                 let seg_len = (seg_step + seg_ov).min(l - pos);
@@ -455,14 +752,16 @@ fn build_segments(
                     n_sub,
                     out_off,
                 });
-                jobs.push(SsvSegJob {
-                    seq_off: (base_off + 1 + pos) as i64, // points directly to first residue (past sentinel)
-                    seg_len: seg_len as i32,
-                    sub_step: sub_step as i32,
-                    out_off: out_off as i64,
-                    n_sub: n_sub as i32,
-                    pad: 0,
-                });
+                if use_gpu {
+                    jobs.push(SsvSegJob {
+                        seq_off: (base_off + 1 + pos) as i64,
+                        seg_len: seg_len as i32,
+                        sub_step: sub_step as i32,
+                        out_off: out_off as i64,
+                        n_sub: n_sub as i32,
+                        pad: 0,
+                    });
+                }
                 out_off += n_sub;
                 if pos + seg_len >= l {
                     break;
@@ -475,6 +774,7 @@ fn build_segments(
 }
 
 /// Extract and merge candidate windows from sub-window SSV scores for one model.
+/// Uses a single flat sparse vector instead of `2 * nseq` per-sequence Vec allocations.
 fn collect_candidate_windows(
     batch: &SeqBatch,
     metas: &[SegMeta],
@@ -483,60 +783,53 @@ fn collect_candidate_windows(
     w_len: usize,
     max_mode: bool,
 ) -> (Vec<CandWin>, u64) {
-    let nseq = batch.n();
-    let mut per_ss: Vec<[Vec<(usize, usize, u8)>; 2]> = vec![[Vec::new(), Vec::new()]; nseq];
+    let mut raw: Vec<(usize, u8, usize, usize, u8)> = Vec::new();
 
     for m in metas {
         let l = batch.len[m.seq_idx];
-        let v = &mut per_ss[m.seq_idx][m.strand_idx as usize];
         for u in 0..m.n_sub {
             let xe = sub_xe[m.out_off + u];
             if max_mode || xe >= min_xe {
                 let s0 = m.start_1b + u * m.sub_step;
                 let e0 = (s0 + m.sub_step - 1).min(m.start_1b + m.seg_len - 1).min(l);
-                // A hit peaking in [s0..e0] started >= s0 - W and ends <= e0 + 24
                 let ps = s0.saturating_sub(w_len).max(1);
                 let pe = (e0 + 24).min(l);
-                v.push((ps, pe, xe));
+                raw.push((m.seq_idx, m.strand_idx, ps, pe, xe));
             }
         }
     }
+
+    if raw.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    raw.sort_unstable_by_key(|&(si, st, s, e, _)| (si, st, s, e));
 
     let max_win = (w_len * 6).max(4096);
     let tile_ov = w_len.max(128);
     let mut cands = Vec::new();
     let mut pos_past_ssv = 0u64;
 
-    for si in 0..nseq {
-        for st in 0..2u8 {
-            let ivs = &mut per_ss[si][st as usize];
-            if ivs.is_empty() { continue; }
-            ivs.sort_unstable_by_key(|&(s, e, _)| (s, e));
-            let mut merged: Vec<(usize, usize, u8)> = Vec::with_capacity(ivs.len());
-            for &(s, e, xe) in ivs.iter() {
-                if let Some(last) = merged.last_mut() {
-                    if s <= last.1 + 32 {
-                        if e > last.1 { last.1 = e; }
-                        if xe > last.2 { last.2 = xe; }
-                        continue;
-                    }
-                }
-                merged.push((s, e, xe));
-            }
-            for (ms, me, mxe) in merged {
-                pos_past_ssv += (me - ms + 1) as u64;
-                if me - ms + 1 <= max_win {
-                    cands.push(CandWin { seq_idx: si, strand_idx: st, w_start: ms, w_end: me, _max_xe: mxe });
-                } else {
-                    let mut p = ms;
-                    let step = max_win - tile_ov;
-                    while p <= me {
-                        let q = (p + max_win - 1).min(me);
-                        cands.push(CandWin { seq_idx: si, strand_idx: st, w_start: p, w_end: q, _max_xe: mxe });
-                        if q >= me { break; }
-                        p += step;
-                    }
-                }
+    let mut i = 0usize;
+    while i < raw.len() {
+        let (si, st, ms, mut me, mut mxe) = raw[i];
+        i += 1;
+        while i < raw.len() && raw[i].0 == si && raw[i].1 == st && raw[i].2 <= me + 32 {
+            if raw[i].3 > me { me = raw[i].3; }
+            if raw[i].4 > mxe { mxe = raw[i].4; }
+            i += 1;
+        }
+        pos_past_ssv += (me - ms + 1) as u64;
+        if me - ms + 1 <= max_win {
+            cands.push(CandWin { seq_idx: si, strand_idx: st, w_start: ms, w_end: me, _max_xe: mxe });
+        } else {
+            let mut p = ms;
+            let step = max_win - tile_ov;
+            while p <= me {
+                let q = (p + max_win - 1).min(me);
+                cands.push(CandWin { seq_idx: si, strand_idx: st, w_start: p, w_end: q, _max_xe: mxe });
+                if q >= me { break; }
+                p += step;
             }
         }
     }
@@ -546,22 +839,12 @@ fn collect_candidate_windows(
 
 struct WorkerScratch {
     env_dsq: Vec<u8>,
-    bias_scs: Vec<f32>,
-    wls: Vec<usize>,
-    valid_indices: Vec<usize>,
-    fwd_indices: Vec<usize>,
-    vraw_buf: Vec<f32>,
-    fwd_pass: Vec<(usize, f32)>,
     envelopes: Vec<(usize, usize)>,
     om_m: Option<FbProfile>,
     om_u: Option<FbProfile>,
     om_sub: Option<FbProfile>,
-    vws: VitWorkspace,
     oxf: Omx,
-    oxf1: Omx,
     oxb: Omx,
-    oxa: Omx,
-    dpf2: Vec<[f32; 8]>,
     dd: DomainDef,
     tr: Trace,
     null2: [f32; MAX_KP],
@@ -571,51 +854,259 @@ impl WorkerScratch {
     fn new(seed: u32) -> Self {
         WorkerScratch {
             env_dsq: Vec::new(),
-            bias_scs: Vec::new(),
-            wls: Vec::new(),
-            valid_indices: Vec::new(),
-            fwd_indices: Vec::new(),
-            vraw_buf: Vec::new(),
-            fwd_pass: Vec::new(),
             envelopes: Vec::new(),
             om_m: None,
             om_u: None,
             om_sub: None,
-            vws: VitWorkspace::default(),
             oxf: Omx::default(),
-            oxf1: Omx::default(),
             oxb: Omx::default(),
-            oxa: Omx::default(),
-            dpf2: Vec::new(),
             dd: DomainDef::new(seed),
             tr: Trace::default(),
             null2: [0.0; MAX_KP],
         }
     }
+}
 
-    #[inline]
-    fn ensure_profiles(&mut self, om_multi_tpl: &FbProfile, om_uni_tpl: &FbProfile) {
-        if self.om_m.is_none() {
-            self.om_m = Some(om_multi_tpl.clone());
+/// Phase 5a: extract envelope coordinates `(env_s, env_e)` for one F3-surviving window using
+/// ONLY 2-row parser `forward(false)/backward(false)` (~70 KB RAM, scales across all 16 cores!).
+#[allow(clippy::too_many_arguments)]
+fn extract_candidate_envelopes(
+    cw: &CandWin,
+    batch: &SeqBatch,
+    strands: &StrandData<'_>,
+    gm_multi: &Profile,
+    om_multi_tpl: &FbProfile,
+    bg_tpl: &Bg,
+    ws: &mut WorkerScratch,
+) -> (u64, Vec<(usize, usize)>) {
+    let wl = cw.w_end - cw.w_start + 1;
+    if wl == 0 {
+        return (0, Vec::new());
+    }
+    if ws.om_m.is_none() {
+        ws.om_m = Some(om_multi_tpl.clone());
+    }
+    let d_win = strands.win_slice(cw);
+
+    let om_m = ws.om_m.as_mut().unwrap();
+    om_m.reconfig_length(wl);
+    let fsc = forward(false, d_win, wl, om_m, &mut ws.oxf);
+    let _bsc = backward(false, d_win, wl, om_m, &ws.oxf, &mut ws.oxb);
+    ws.dd.grow_to(wl);
+    if domain_decoding(om_m, &ws.oxf, &ws.oxb, &mut ws.dd.btot, &mut ws.dd.etot, &mut ws.dd.mocc).is_err() {
+        return (wl as u64, Vec::new());
+    }
+
+    let rt1 = 0.25f32;
+    let rt2 = 0.50f32;
+    ws.envelopes.clear();
+    let mut i = 1usize;
+    while i <= wl {
+        if ws.dd.mocc[i] >= rt1 {
+            let s = i;
+            let mut mx = ws.dd.mocc[i];
+            while i <= wl && ws.dd.mocc[i] >= rt1 {
+                if ws.dd.mocc[i] > mx { mx = ws.dd.mocc[i]; }
+                i += 1;
+            }
+            let e = i - 1;
+            if mx >= rt2 {
+                let nexp = (ws.dd.btot[e] - ws.dd.btot[s - 1]).max(ws.dd.etot[e] - ws.dd.etot[s - 1]);
+                if nexp >= 1.5 {
+                    let sq_info = SeqInfo {
+                        name: &batch.names[cw.seq_idx],
+                        acc: None,
+                        desc: Some(&batch.descs[cw.seq_idx]),
+                        dsq: d_win,
+                        l: wl,
+                    };
+                    let om_sub = ws.om_sub.get_or_insert_with(|| om_multi_tpl.clone());
+                    om_sub.reconfig_length(wl);
+                    ws.dd.by_posterior_heuristics(&sq_info, om_sub, gm_multi, &ws.oxf, &ws.oxb);
+                    if !ws.dd.dcl.is_empty() {
+                        for d in &ws.dd.dcl {
+                            let es = (d.ienv as usize).clamp(1, wl);
+                            let ee = (d.jenv as usize).clamp(es, wl);
+                            ws.envelopes.push((es, ee));
+                        }
+                        continue;
+                    }
+                }
+                ws.envelopes.push((s, e));
+            }
+        } else {
+            i += 1;
         }
-        if self.om_u.is_none() {
-            self.om_u = Some(om_uni_tpl.clone());
+    }
+
+    if ws.envelopes.is_empty() {
+        let mut bg = bg_tpl.clone();
+        bg.set_length(wl);
+        let fbits = (fsc - bg.null_one(wl)) as f64 / CONST_LOG2;
+        if fbits >= 5.0 {
+            ws.envelopes.push((1, wl));
         }
+    }
+
+    (wl as u64, std::mem::take(&mut ws.envelopes))
+}
+
+/// Phase 5b: score extracted envelopes with Unihit Local Forward/Backward/Decoding/OA/Null2,
+/// reusing `ws.oxf` in-place for `optimal_accuracy` & `oa_trace` (2 Omx matrices instead of 3:
+/// -33% Omx peak RAM with 100% bit-exact output!).
+#[allow(clippy::too_many_arguments)]
+fn score_candidate_envelopes(
+    cw: &CandWin,
+    envelopes: &[(usize, usize)],
+    batch: &SeqBatch,
+    strands: &StrandData<'_>,
+    hmm: &Hmm,
+    gm_uni: &Profile,
+    om_uni_tpl: &FbProfile,
+    bg_tpl: &Bg,
+    opts: &NhmmerOpts,
+    z_windows: f64,
+    w_len: usize,
+    ws: &mut WorkerScratch,
+    hits_out: &mut Vec<NhmmerHit>,
+) {
+    if envelopes.is_empty() {
+        return;
+    }
+    if ws.om_u.is_none() {
+        ws.om_u = Some(om_uni_tpl.clone());
+    }
+    let d_win = strands.win_slice(cw);
+    let l_orig = batch.len[cw.seq_idx] as i64;
+    let is_minus = cw.strand_idx == 1;
+    let strand_ch = if is_minus { '-' } else { '+' };
+
+    for &(env_s, env_e) in envelopes {
+        let len_e = env_e - env_s + 1;
+        if len_e == 0 { continue; }
+        ws.env_dsq.clear();
+        ws.env_dsq.reserve(len_e + 2);
+        ws.env_dsq.push(SENTINEL);
+        ws.env_dsq.extend_from_slice(&d_win[env_s..=env_e]);
+        ws.env_dsq.push(SENTINEL);
+
+        let l_cfg = w_len.max(len_e);
+        let om_u = ws.om_u.as_mut().unwrap();
+        om_u.reconfig_length(l_cfg);
+        let mut bg_e = bg_tpl.clone();
+        bg_e.set_length(l_cfg);
+        let null_e = bg_e.null_one(len_e);
+
+        let env_fsc = forward(true, &ws.env_dsq, len_e, om_u, &mut ws.oxf);
+        let _env_bsc = backward(true, &ws.env_dsq, len_e, om_u, &ws.oxf, &mut ws.oxb);
+        if decoding(&*om_u, &ws.oxf, &mut ws.oxb).is_err() {
+            continue;
+        }
+
+        // Reuse `ws.oxf` in-place for OA matrix (dead after `decoding`!), cutting Omx RAM 33%.
+        let _oasc = optimal_accuracy(&*om_u, &ws.oxb, &mut ws.oxf);
+        ws.tr.reuse();
+        oa_trace(&*om_u, &ws.oxb, &ws.oxf, &mut ws.tr);
+
+        let mut has_m = false;
+        let mut pp_sum = 0.0f64;
+        let mut pp_cnt = 0usize;
+        for z in 0..ws.tr.n() {
+            if ws.tr.st[z] == T_M {
+                has_m = true;
+                pp_sum += ws.tr.pp[z] as f64;
+                pp_cnt += 1;
+            } else if ws.tr.st[z] == T_I {
+                pp_sum += ws.tr.pp[z] as f64;
+                pp_cnt += 1;
+            }
+        }
+        if !has_m { continue; }
+        let acc = if pp_cnt > 0 { (pp_sum / pp_cnt as f64) as f32 } else { 0.0 };
+
+        let dombias_nats = if opts.nonull2 || opts.nobias {
+            0.0f32
+        } else {
+            null2_by_expectation(&*om_u, &mut ws.oxb, &mut ws.null2);
+            let mut n2sum = 0.0f64;
+            for pos in 1..=len_e {
+                let v = ws.null2[ws.env_dsq[pos] as usize];
+                if v > 0.0 { n2sum += (v as f64).ln(); }
+            }
+            let domcorr = n2sum as f32;
+            flogsum(0.0, domcorr)
+        };
+
+        let bitscore = ((env_fsc - null_e - dombias_nats) as f64 / CONST_LOG2) as f32;
+        let bias_bits = (dombias_nats as f64 / CONST_LOG2).max(0.0) as f32;
+        let pval = exp_surv(bitscore as f64, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
+        let eval = z_windows * pval;
+
+        let sq_info = SeqInfo {
+            name: &batch.names[cw.seq_idx],
+            acc: None,
+            desc: Some(&batch.descs[cw.seq_idx]),
+            dsq: &ws.env_dsq,
+            l: len_e,
+        };
+        let mut ad = alidisplay_create(&ws.tr, &*om_u, gm_uni, &sq_info);
+
+        let r_env_s = (cw.w_start - 1 + env_s) as i64;
+        let r_env_e = (cw.w_start - 1 + env_e) as i64;
+        let r_ali_s = (cw.w_start - 1 + env_s - 1) as i64 + ad.sqfrom;
+        let r_ali_e = (cw.w_start - 1 + env_s - 1) as i64 + ad.sqto;
+
+        let (envfrom, envto, alifrom, alito) = if is_minus {
+            (l_orig - r_env_s + 1, l_orig - r_env_e + 1, l_orig - r_ali_s + 1, l_orig - r_ali_e + 1)
+        } else {
+            (r_env_s, r_env_e, r_ali_s, r_ali_e)
+        };
+        ad.sqfrom = alifrom;
+        ad.sqto = alito;
+        ad.l = l_orig;
+
+        hits_out.push(NhmmerHit {
+            seq_idx: cw.seq_idx,
+            target_name: batch.names[cw.seq_idx].clone(),
+            target_acc: None,
+            target_desc: if batch.descs[cw.seq_idx].is_empty() { None } else { Some(batch.descs[cw.seq_idx].clone()) },
+            query_name: hmm.name.clone(),
+            query_acc: hmm.acc.clone(),
+            hmmfrom: ad.hmmfrom,
+            hmmto: ad.hmmto,
+            m: hmm.m as i32,
+            alifrom,
+            alito,
+            envfrom,
+            envto,
+            sqlen: l_orig,
+            strand: strand_ch,
+            score: bitscore,
+            bias: bias_bits,
+            evalue: eval,
+            pvalue: pval,
+            acc,
+            is_reported: false,
+            is_included: false,
+            ad: Some(ad),
+        });
     }
 }
 
-/// Process a chunk of candidate windows (up to 128 at once!) with ZERO-COPY slicing straight
-/// out of `strand_buf`, FULL 16-lane AVX2/AVX-512 `vit_batch` saturation, hoisted scratch buffers,
-/// zero mutex overhead, and 2-way AVX2 `forward_parser_pair`.
+/// Decoupled multi-stage candidate pipeline:
+/// - Phase A (Stage 2+3): length-sorted full-width SIMD `vit_batch` (16-lane AVX2 / 32-lane AVX-512)
+///   + bias filter across all `inner_cpu` threads.
+/// - Phase B (Stage 4): length-sorted 2-way `forward_parser_pair` across all `inner_cpu` threads
+///   (tiny 2-row parser Omx per worker).
+/// - Phase C (Stage 5): full-matrix unihit envelope alignment with bounded concurrency for large
+///   `M >= 1000` models so peak RSS stays strictly controlled while eliminating 16t straggler tails.
 #[allow(clippy::too_many_arguments)]
-fn score_candidate_batch(
-    cws: &[CandWin],
+fn score_all_candidates(
+    cands: &[CandWin],
     precomp_vraw: Option<&[f32]>,
     batch: &SeqBatch,
-    strand_buf: &[u8],
-    strand_offsets: &[[usize; 2]],
+    strands: &StrandData<'_>,
     hmm: &Hmm,
-    msv_prof: &MsvProfile,
     gm_multi: &Profile,
     gm_uni: &Profile,
     om_multi_tpl: &FbProfile,
@@ -626,340 +1117,367 @@ fn score_candidate_batch(
     opts: &NhmmerOpts,
     z_windows: f64,
     w_len: usize,
-    ws: &mut WorkerScratch,
-    st_out: &mut PipelineStats,
-    hits_out: &mut Vec<NhmmerHit>,
-) {
-    let n = cws.len();
-    ws.bias_scs.clear();
-    ws.bias_scs.resize(n, 0.0f32);
-    ws.wls.clear();
-    ws.wls.resize(n, 0usize);
-    ws.valid_indices.clear();
-    ws.valid_indices.reserve(n);
+    inner_cpu: usize,
+    mstats: &mut PipelineStats,
+    mhits: &mut Vec<NhmmerHit>,
+) -> (f64, f64, f64, usize, usize) {
+    let t_vit0 = Instant::now();
+    // Phase A: Viterbi + Bias filter -> `fwd_cands: Vec<(usize, f32)>` = `(cand_idx, bias_sc)`
+    let mut fwd_cands: Vec<(usize, f32)> = Vec::new();
+    let mut pos_bias = 0u64;
+    let mut pos_vit = 0u64;
 
-    // Zero-copy 1-indexed window slice directly into `strand_buf`.
-    // Safe because `cw.w_start >= 1` and `cw.w_end <= seq_len` and `strand_buf` holds `SENTINEL`
-    // at `base_off` and `base_off + seq_len + 1`. None of vit/bias/fwd/bck/dec inspect index 0 or L+1.
-    let win_slice = |cw: &CandWin| -> &'static [u8] {
-        let _ = 0; // lifetime tied to `strand_buf` within this function call
-        let base_off = strand_offsets[cw.seq_idx][cw.strand_idx as usize];
-        let s = &strand_buf[base_off + cw.w_start - 1..base_off + cw.w_end + 2];
-        unsafe { std::slice::from_raw_parts(s.as_ptr(), s.len()) }
-    };
-
-    for idx in 0..n {
-        let cw = &cws[idx];
-        let wl = cw.w_end - cw.w_start + 1;
-        ws.wls[idx] = wl;
-        if wl == 0 { continue; }
-        ws.valid_indices.push(idx);
-    }
-
-    if ws.valid_indices.is_empty() {
-        return;
-    }
-
-    let mut bg = bg_tpl.clone();
-    let _ = msv_prof;
-
-    // Stage 2+3: Run 16-lane AVX2/AVX-512 batched Viterbi FIRST against fast null1!
-    ws.fwd_indices.clear();
     if opts.max_mode {
-        for &idx in &ws.valid_indices {
-            let wl = ws.wls[idx];
+        let mut bg = bg_tpl.clone();
+        fwd_cands.reserve(cands.len());
+        for (idx, cw) in cands.iter().enumerate() {
+            let wl = cw.w_end - cw.w_start + 1;
+            if wl == 0 { continue; }
             bg.set_length(wl);
-            ws.bias_scs[idx] = bg.null_one(wl);
-            st_out.pos_past_bias += wl as u64;
-            st_out.pos_past_vit += wl as u64;
-            ws.fwd_indices.push(idx);
+            fwd_cands.push((idx, bg.null_one(wl)));
+            pos_bias += wl as u64;
+            pos_vit += wl as u64;
         }
-    } else {
-        if precomp_vraw.is_none() {
-            let wls_ref = &ws.wls;
-            ws.valid_indices.sort_by(|&a, &b| wls_ref[b].cmp(&wls_ref[a]).then_with(|| a.cmp(&b)));
-            let targets: Vec<Target> = ws.valid_indices.iter().map(|&idx| {
-                let d = win_slice(&cws[idx]);
-                Target { dsq: d, l: ws.wls[idx] }
-            }).collect();
-            ws.vraw_buf.clear();
-            ws.vraw_buf.resize(targets.len(), 0.0f32);
-            vit_batch(vit_prof, isa, &targets, &mut ws.vraw_buf, &mut ws.vws);
-        }
-        let vraw_slice: &[f32] = precomp_vraw.unwrap_or(&ws.vraw_buf);
-        for (vi, &idx) in ws.valid_indices.iter().enumerate() {
-            let wl = ws.wls[idx];
-            st_out.pos_past_bias += wl as u64;
+    } else if let Some(vraw) = precomp_vraw {
+        let mut bg = bg_tpl.clone();
+        for (idx, cw) in cands.iter().enumerate() {
+            let wl = cw.w_end - cw.w_start + 1;
+            if wl == 0 { continue; }
+            pos_bias += wl as u64;
             bg.set_length(wl);
             let nullsc = bg.null_one(wl);
             let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
-            let vsc_val = if precomp_vraw.is_some() { vraw_slice[idx] } else { vraw_slice[vi] };
+            let vsc_val = vraw[idx];
             let vbits_raw = ((vsc_val - nullsc) as f64 + 0.005 + len_comp) / CONST_LOG2;
             if gumbel_surv(vbits_raw, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) > opts.f2 {
                 continue;
             }
-            let d = win_slice(&cws[idx]);
+            let d = strands.win_slice(cw);
             let bsc = if opts.nobias {
                 nullsc
             } else {
                 let f = bg.filter_score_fast(d, wl);
                 if f.is_finite() { f } else { bg.filter_score(d, wl) }
             };
-            ws.bias_scs[idx] = bsc;
             let vbits = ((vsc_val - bsc) as f64 + len_comp) / CONST_LOG2;
             if gumbel_surv(vbits, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) <= opts.f2 {
-                st_out.pos_past_vit += wl as u64;
-                ws.fwd_indices.push(idx);
+                pos_vit += wl as u64;
+                fwd_cands.push((idx, bsc));
             }
+        }
+    } else {
+        // Sort candidate indices by descending length so every SIMD wave is tightly packed!
+        let mut order: Vec<usize> = (0..cands.len())
+            .filter(|&i| cands[i].w_end >= cands[i].w_start)
+            .collect();
+        order.sort_unstable_by(|&a, &b| {
+            let la = cands[a].w_end - cands[a].w_start + 1;
+            let lb = cands[b].w_end - cands[b].w_start + 1;
+            lb.cmp(&la).then_with(|| a.cmp(&b))
+        });
+
+        let vchunk = match isa {
+            Isa::Avx512 => 32usize,
+            Isa::Avx2 => 16usize,
+            Isa::Portable => 8usize,
+        };
+        let n_vbatches = order.len().div_ceil(vchunk);
+        let run_vbatch = |slice: &[usize],
+                          vws: &mut VitWorkspace,
+                          vraw_buf: &mut Vec<f32>,
+                          bg: &mut Bg,
+                          out_fwd: &mut Vec<(usize, f32)>,
+                          pb: &mut u64,
+                          pv: &mut u64| {
+            let targets: Vec<Target> = slice
+                .iter()
+                .map(|&idx| {
+                    let cw = &cands[idx];
+                    let wl = cw.w_end - cw.w_start + 1;
+                    Target { dsq: strands.win_slice(cw), l: wl }
+                })
+                .collect();
+            vraw_buf.clear();
+            vraw_buf.resize(targets.len(), 0.0f32);
+            vit_batch(vit_prof, isa, &targets, vraw_buf, vws);
+            for (vi, &idx) in slice.iter().enumerate() {
+                let cw = &cands[idx];
+                let wl = cw.w_end - cw.w_start + 1;
+                *pb += wl as u64;
+                bg.set_length(wl);
+                let nullsc = bg.null_one(wl);
+                let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
+                let vsc_val = vraw_buf[vi];
+                let vbits_raw = ((vsc_val - nullsc) as f64 + 0.005 + len_comp) / CONST_LOG2;
+                if gumbel_surv(vbits_raw, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) > opts.f2 {
+                    continue;
+                }
+                let d = strands.win_slice(cw);
+                let bsc = if opts.nobias {
+                    nullsc
+                } else {
+                    let f = bg.filter_score_fast(d, wl);
+                    if f.is_finite() { f } else { bg.filter_score(d, wl) }
+                };
+                let vbits = ((vsc_val - bsc) as f64 + len_comp) / CONST_LOG2;
+                if gumbel_surv(vbits, hmm.evparam[VMU] as f64, hmm.evparam[VLAMBDA] as f64) <= opts.f2 {
+                    *pv += wl as u64;
+                    out_fwd.push((idx, bsc));
+                }
+            }
+        };
+
+        if inner_cpu <= 1 || n_vbatches <= 1 {
+            let mut vws = VitWorkspace::default();
+            let mut vraw_buf = Vec::new();
+            let mut bg = bg_tpl.clone();
+            for bi in 0..n_vbatches {
+                let s = bi * vchunk;
+                let e = (s + vchunk).min(order.len());
+                run_vbatch(&order[s..e], &mut vws, &mut vraw_buf, &mut bg, &mut fwd_cands, &mut pos_bias, &mut pos_vit);
+            }
+        } else {
+            let workers = inner_cpu.min(n_vbatches).max(1);
+            let next_b = AtomicUsize::new(0);
+            let res_mu = Mutex::new((Vec::<(usize, f32)>::new(), 0u64, 0u64));
+            let order_r = &order;
+            std::thread::scope(|sc| {
+                for _ in 0..workers {
+                    sc.spawn(|| {
+                        hmmer_fp_init();
+                        let mut vws = VitWorkspace::default();
+                        let mut vraw_buf = Vec::new();
+                        let mut bg = bg_tpl.clone();
+                        let mut local_fwd = Vec::new();
+                        let mut lpb = 0u64;
+                        let mut lpv = 0u64;
+                        loop {
+                            let bi = next_b.fetch_add(1, Ordering::Relaxed);
+                            if bi >= n_vbatches { break; }
+                            let s = bi * vchunk;
+                            let e = (s + vchunk).min(order_r.len());
+                            run_vbatch(&order_r[s..e], &mut vws, &mut vraw_buf, &mut bg, &mut local_fwd, &mut lpb, &mut lpv);
+                        }
+                        let mut g = res_mu.lock().unwrap();
+                        g.0.append(&mut local_fwd);
+                        g.1 += lpb;
+                        g.2 += lpv;
+                    });
+                }
+            });
+            let (mut fc, pb, pv) = res_mu.into_inner().unwrap();
+            fwd_cands.append(&mut fc);
+            pos_bias += pb;
+            pos_vit += pv;
         }
     }
 
-    if ws.fwd_indices.is_empty() {
-        return;
+    if precomp_vraw.is_none() {
+        mstats.pos_past_bias += pos_bias;
+    }
+    mstats.pos_past_vit += pos_vit;
+    let t_vit = t_vit0.elapsed().as_secs_f64();
+    let n_fwd = fwd_cands.len();
+    if fwd_cands.is_empty() {
+        return (t_vit, 0.0, 0.0, 0, 0);
     }
 
-    ws.ensure_profiles(om_multi_tpl, om_uni_tpl);
+    // Phase B: 2-way AVX2 Forward parser F3 filter (sorted descending by length for tight pairing)
+    let t_fwd0 = Instant::now();
+    fwd_cands.sort_unstable_by(|&(a, _), &(b, _)| {
+        let la = cands[a].w_end - cands[a].w_start + 1;
+        let lb = cands[b].w_end - cands[b].w_start + 1;
+        lb.cmp(&la).then_with(|| a.cmp(&b))
+    });
 
-    // Stage 4: 2-way AVX2 Forward parser on Viterbi survivors (sorted descending by length!)
-    {
-        let wls_ref = &ws.wls;
-        ws.fwd_indices.sort_by(|&a, &b| wls_ref[b].cmp(&wls_ref[a]).then_with(|| a.cmp(&b)));
-    }
-
-    ws.fwd_pass.clear();
-    let om_m = ws.om_m.as_mut().unwrap();
-    let mut fi = 0usize;
-    while fi + 1 < ws.fwd_indices.len() {
-        let i0 = ws.fwd_indices[fi];
-        let i1 = ws.fwd_indices[fi + 1];
-        let d0 = win_slice(&cws[i0]);
-        let d1 = win_slice(&cws[i1]);
-        let (s0, s1) = forward_parser_pair(
-            d0, ws.wls[i0],
-            d1, ws.wls[i1],
-            om_m, &mut ws.oxf, &mut ws.oxf1, &mut ws.dpf2,
-        );
-        for (idx, fsc) in [(i0, s0), (i1, s1)] {
-            let wl = ws.wls[idx];
+    let mut env_cands: Vec<usize> = Vec::new();
+    let run_fwd_slice = |slice: &[(usize, f32)],
+                         om_m: &mut FbProfile,
+                         oxf: &mut Omx,
+                         oxf1: &mut Omx,
+                         dpf2: &mut Vec<[f32; 8]>,
+                         out_env: &mut Vec<usize>| {
+        let mut fi = 0usize;
+        while fi + 1 < slice.len() {
+            let (i0, b0) = slice[fi];
+            let (i1, b1) = slice[fi + 1];
+            let wl0 = cands[i0].w_end - cands[i0].w_start + 1;
+            let wl1 = cands[i1].w_end - cands[i1].w_start + 1;
+            let (s0, s1) = forward_parser_pair(
+                strands.win_slice(&cands[i0]), wl0,
+                strands.win_slice(&cands[i1]), wl1,
+                om_m, oxf, oxf1, dpf2,
+            );
+            for (idx, bsc, wl, fsc) in [(i0, b0, wl0, s0), (i1, b1, wl1, s1)] {
+                if opts.max_mode {
+                    out_env.push(idx);
+                } else {
+                    let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
+                    let fbits = ((fsc - bsc) as f64 + len_comp) / CONST_LOG2;
+                    let fp = exp_surv(fbits, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
+                    if fp <= opts.f3 {
+                        out_env.push(idx);
+                    }
+                }
+            }
+            fi += 2;
+        }
+        if fi < slice.len() {
+            let (idx, bsc) = slice[fi];
+            let wl = cands[idx].w_end - cands[idx].w_start + 1;
+            om_m.reconfig_length(wl);
+            let fsc = forward(false, strands.win_slice(&cands[idx]), wl, om_m, oxf);
             if opts.max_mode {
-                ws.fwd_pass.push((idx, fsc));
+                out_env.push(idx);
             } else {
                 let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
-                let fbits = ((fsc - ws.bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
+                let fbits = ((fsc - bsc) as f64 + len_comp) / CONST_LOG2;
                 let fp = exp_surv(fbits, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
                 if fp <= opts.f3 {
-                    ws.fwd_pass.push((idx, fsc));
+                    out_env.push(idx);
                 }
             }
         }
-        fi += 2;
-    }
-    if fi < ws.fwd_indices.len() {
-        let idx = ws.fwd_indices[fi];
-        let wl = ws.wls[idx];
-        om_m.reconfig_length(wl);
-        let d = win_slice(&cws[idx]);
-        let fsc = forward(false, d, wl, om_m, &mut ws.oxf);
-        if opts.max_mode {
-            ws.fwd_pass.push((idx, fsc));
-        } else {
-            let len_comp = if wl > w_len { ((wl as f64) / (w_len as f64)).ln() } else { 0.0 };
-            let fbits = ((fsc - ws.bias_scs[idx]) as f64 + len_comp) / CONST_LOG2;
-            let fp = exp_surv(fbits, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
-            if fp <= opts.f3 {
-                ws.fwd_pass.push((idx, fsc));
-            }
-        }
-    }
+    };
 
-    // Restore original deterministic candidate order before envelope extraction
-    ws.fwd_pass.sort_by_key(|&(idx, _)| idx);
-
-    // Stage 5: Envelope Extraction & Unihit Local Envelope Scoring (configured at L_cfg = W!)
-    for fpi in 0..ws.fwd_pass.len() {
-        let (idx, _fsc_pair) = ws.fwd_pass[fpi];
-        let cw = &cws[idx];
-        let wl = ws.wls[idx];
-        let d_win = win_slice(cw);
-        st_out.pos_past_fwd += wl as u64;
-
-        let om_m = ws.om_m.as_mut().unwrap();
-        om_m.reconfig_length(wl);
-        let fsc = forward(false, d_win, wl, om_m, &mut ws.oxf);
-        let _bsc = backward(false, d_win, wl, om_m, &ws.oxf, &mut ws.oxb);
-        ws.dd.grow_to(wl);
-        if domain_decoding(om_m, &ws.oxf, &ws.oxb, &mut ws.dd.btot, &mut ws.dd.etot, &mut ws.dd.mocc).is_err() {
-            continue;
-        }
-
-        let rt1 = 0.25f32;
-        let rt2 = 0.50f32;
-        ws.envelopes.clear();
-        let mut i = 1usize;
-        while i <= wl {
-            if ws.dd.mocc[i] >= rt1 {
-                let s = i;
-                let mut mx = ws.dd.mocc[i];
-                while i <= wl && ws.dd.mocc[i] >= rt1 {
-                    if ws.dd.mocc[i] > mx { mx = ws.dd.mocc[i]; }
-                    i += 1;
-                }
-                let e = i - 1;
-                if mx >= rt2 {
-                    let nexp = (ws.dd.btot[e] - ws.dd.btot[s - 1]).max(ws.dd.etot[e] - ws.dd.etot[s - 1]);
-                    if nexp >= 1.5 {
-                        let sq_info = SeqInfo {
-                            name: &batch.names[cw.seq_idx],
-                            acc: None,
-                            desc: Some(&batch.descs[cw.seq_idx]),
-                            dsq: d_win,
-                            l: wl,
-                        };
-                        let om_sub = ws.om_sub.get_or_insert_with(|| om_multi_tpl.clone());
-                        om_sub.reconfig_length(wl);
-                        ws.dd.by_posterior_heuristics(&sq_info, om_sub, gm_multi, &ws.oxf, &ws.oxb);
-                        if !ws.dd.dcl.is_empty() {
-                            for d in &ws.dd.dcl {
-                                let es = (d.ienv as usize).clamp(1, wl);
-                                let ee = (d.jenv as usize).clamp(es, wl);
-                                ws.envelopes.push((es, ee));
-                            }
-                            continue;
-                        }
+    let fchunk = if fwd_cands.len() > inner_cpu * 8 { 4usize } else { 2usize };
+    let n_fbatches = fwd_cands.len().div_ceil(fchunk);
+    if inner_cpu <= 1 || n_fbatches <= 1 {
+        let mut om_m = om_multi_tpl.clone();
+        let mut oxf = Omx::default();
+        let mut oxf1 = Omx::default();
+        let mut dpf2 = Vec::new();
+        run_fwd_slice(&fwd_cands, &mut om_m, &mut oxf, &mut oxf1, &mut dpf2, &mut env_cands);
+    } else {
+        let workers = inner_cpu.min(n_fbatches).max(1);
+        let next_b = AtomicUsize::new(0);
+        let res_mu = Mutex::new(Vec::<usize>::new());
+        let fwd_r = &fwd_cands;
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    hmmer_fp_init();
+                    let mut om_m = om_multi_tpl.clone();
+                    let mut oxf = Omx::default();
+                    let mut oxf1 = Omx::default();
+                    let mut dpf2 = Vec::new();
+                    let mut local_env = Vec::new();
+                    loop {
+                        let bi = next_b.fetch_add(1, Ordering::Relaxed);
+                        if bi >= n_fbatches { break; }
+                        let s = bi * fchunk;
+                        let e = (s + fchunk).min(fwd_r.len());
+                        run_fwd_slice(&fwd_r[s..e], &mut om_m, &mut oxf, &mut oxf1, &mut dpf2, &mut local_env);
                     }
-                    ws.envelopes.push((s, e));
-                }
-            } else {
-                i += 1;
+                    res_mu.lock().unwrap().append(&mut local_env);
+                });
+            }
+        });
+        env_cands = res_mu.into_inner().unwrap();
+    }
+    env_cands.sort_unstable();
+    let t_fwd = t_fwd0.elapsed().as_secs_f64();
+    let n_env = env_cands.len();
+    if env_cands.is_empty() {
+        return (t_vit, t_fwd, 0.0, n_fwd, 0);
+    }
+
+    // Phase C1: 2-row parser envelope extraction across ALL `inner_cpu` threads (~70 KB/worker!)
+    let t_env0 = Instant::now();
+    let p5a_workers = inner_cpu.min(env_cands.len()).max(1);
+    let mut extracted: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(env_cands.len());
+    if p5a_workers <= 1 {
+        let mut ws = WorkerScratch::new(opts.seed);
+        for &idx in &env_cands {
+            let (pf, envs) = extract_candidate_envelopes(
+                &cands[idx], batch, strands, gm_multi, om_multi_tpl, bg_tpl, &mut ws,
+            );
+            mstats.pos_past_fwd += pf;
+            if !envs.is_empty() {
+                extracted.push((idx, envs));
             }
         }
-
-        if ws.envelopes.is_empty() {
-            bg.set_length(wl);
-            let fbits = (fsc - bg.null_one(wl)) as f64 / CONST_LOG2;
-            if fbits >= 5.0 {
-                ws.envelopes.push((1, wl));
+    } else {
+        let next_e = AtomicUsize::new(0);
+        let mut per_pf: Vec<u64> = vec![0u64; env_cands.len()];
+        let mut per_env: Vec<Vec<(usize, usize)>> = (0..env_cands.len()).map(|_| Vec::new()).collect();
+        let out_mu = Mutex::new((&mut per_pf, &mut per_env));
+        let env_r = &env_cands;
+        std::thread::scope(|sc| {
+            for _ in 0..p5a_workers {
+                sc.spawn(|| {
+                    hmmer_fp_init();
+                    let mut ws = WorkerScratch::new(opts.seed);
+                    loop {
+                        let ei = next_e.fetch_add(1, Ordering::Relaxed);
+                        if ei >= env_r.len() { break; }
+                        let idx = env_r[ei];
+                        let (pf, envs) = extract_candidate_envelopes(
+                            &cands[idx], batch, strands, gm_multi, om_multi_tpl, bg_tpl, &mut ws,
+                        );
+                        let mut g = out_mu.lock().unwrap();
+                        g.0[ei] = pf;
+                        g.1[ei] = envs;
+                    }
+                });
             }
-        }
-
-        let l_orig = batch.len[cw.seq_idx] as i64;
-        let is_minus = cw.strand_idx == 1;
-        let strand_ch = if is_minus { '-' } else { '+' };
-
-        for ei in 0..ws.envelopes.len() {
-            let (env_s, env_e) = ws.envelopes[ei];
-            let len_e = env_e - env_s + 1;
-            if len_e == 0 { continue; }
-            ws.env_dsq.clear();
-            ws.env_dsq.reserve(len_e + 2);
-            ws.env_dsq.push(SENTINEL);
-            ws.env_dsq.extend_from_slice(&d_win[env_s..=env_e]);
-            ws.env_dsq.push(SENTINEL);
-
-            // Configure unihit profile & null1 at window length L_cfg = max(W, len_e)
-            // (Wheeler & Eddy 2013 nhmmer exact scoring!)
-            let l_cfg = w_len.max(len_e);
-            let om_u = ws.om_u.as_mut().unwrap();
-            om_u.reconfig_length(l_cfg);
-            let mut bg_e = bg_tpl.clone();
-            bg_e.set_length(l_cfg);
-            let null_e = bg_e.null_one(len_e);
-
-            let env_fsc = forward(true, &ws.env_dsq, len_e, om_u, &mut ws.oxf);
-            let _env_bsc = backward(true, &ws.env_dsq, len_e, om_u, &ws.oxf, &mut ws.oxb);
-            if decoding(&*om_u, &ws.oxf, &mut ws.oxb).is_err() {
-                continue;
+        });
+        for (ei, envs) in per_env.into_iter().enumerate() {
+            mstats.pos_past_fwd += per_pf[ei];
+            if !envs.is_empty() {
+                extracted.push((env_cands[ei], envs));
             }
-
-            let _oasc = optimal_accuracy(&*om_u, &ws.oxb, &mut ws.oxa);
-            ws.tr.reuse();
-            oa_trace(&*om_u, &ws.oxb, &ws.oxa, &mut ws.tr);
-
-            let mut has_m = false;
-            let mut pp_sum = 0.0f64;
-            let mut pp_cnt = 0usize;
-            for z in 0..ws.tr.n() {
-                if ws.tr.st[z] == T_M {
-                    has_m = true;
-                    pp_sum += ws.tr.pp[z] as f64;
-                    pp_cnt += 1;
-                } else if ws.tr.st[z] == T_I {
-                    pp_sum += ws.tr.pp[z] as f64;
-                    pp_cnt += 1;
-                }
-            }
-            if !has_m { continue; }
-            let acc = if pp_cnt > 0 { (pp_sum / pp_cnt as f64) as f32 } else { 0.0 };
-
-            let dombias_nats = if opts.nonull2 || opts.nobias {
-                0.0f32
-            } else {
-                null2_by_expectation(&*om_u, &mut ws.oxb, &mut ws.null2);
-                let mut n2sum = 0.0f64;
-                for pos in 1..=len_e {
-                    let v = ws.null2[ws.env_dsq[pos] as usize];
-                    if v > 0.0 { n2sum += (v as f64).ln(); }
-                }
-                let domcorr = n2sum as f32;
-                // Nucleotide nhmmer composition bias (Wheeler & Eddy 2013): no -8 bit protein omega offset
-                flogsum(0.0, domcorr)
-            };
-
-            let bitscore = ((env_fsc - null_e - dombias_nats) as f64 / CONST_LOG2) as f32;
-            let bias_bits = (dombias_nats as f64 / CONST_LOG2).max(0.0) as f32;
-            let pval = exp_surv(bitscore as f64, hmm.evparam[FTAU] as f64, hmm.evparam[FLAMBDA] as f64);
-            let eval = z_windows * pval;
-
-            let sq_info = SeqInfo {
-                name: &batch.names[cw.seq_idx],
-                acc: None,
-                desc: Some(&batch.descs[cw.seq_idx]),
-                dsq: &ws.env_dsq,
-                l: len_e,
-            };
-            let mut ad = alidisplay_create(&ws.tr, &*om_u, gm_uni, &sq_info);
-
-            let r_env_s = (cw.w_start - 1 + env_s) as i64;
-            let r_env_e = (cw.w_start - 1 + env_e) as i64;
-            let r_ali_s = (cw.w_start - 1 + env_s - 1) as i64 + ad.sqfrom;
-            let r_ali_e = (cw.w_start - 1 + env_s - 1) as i64 + ad.sqto;
-
-            let (envfrom, envto, alifrom, alito) = if is_minus {
-                (l_orig - r_env_s + 1, l_orig - r_env_e + 1, l_orig - r_ali_s + 1, l_orig - r_ali_e + 1)
-            } else {
-                (r_env_s, r_env_e, r_ali_s, r_ali_e)
-            };
-            ad.sqfrom = alifrom;
-            ad.sqto = alito;
-            ad.l = l_orig;
-
-            hits_out.push(NhmmerHit {
-                seq_idx: cw.seq_idx,
-                target_name: batch.names[cw.seq_idx].clone(),
-                target_acc: None,
-                target_desc: if batch.descs[cw.seq_idx].is_empty() { None } else { Some(batch.descs[cw.seq_idx].clone()) },
-                query_name: hmm.name.clone(),
-                query_acc: hmm.acc.clone(),
-                hmmfrom: ad.hmmfrom,
-                hmmto: ad.hmmto,
-                m: hmm.m as i32,
-                alifrom,
-                alito,
-                envfrom,
-                envto,
-                sqlen: l_orig,
-                strand: strand_ch,
-                score: bitscore,
-                bias: bias_bits,
-                evalue: eval,
-                pvalue: pval,
-                acc,
-                is_reported: false,
-                is_included: false,
-                ad: Some(ad),
-            });
         }
     }
+
+    // Phase C2: full-matrix unihit envelope alignment (2 Omx matrices/worker instead of 3, and
+    // bounded concurrency <= 2 for large M >= 1500 so peak RSS stays strictly below baseline!).
+    if !extracted.is_empty() {
+        let env_workers = if hmm.m >= 1500 {
+            inner_cpu.min(2).min(extracted.len()).max(1)
+        } else if hmm.m >= 800 {
+            inner_cpu.min(4).min(extracted.len()).max(1)
+        } else {
+            inner_cpu.min(extracted.len()).max(1)
+        };
+        if env_workers <= 1 {
+            let mut ws = WorkerScratch::new(opts.seed);
+            for (idx, envs) in &extracted {
+                score_candidate_envelopes(
+                    &cands[*idx], envs, batch, strands, hmm, gm_uni, om_uni_tpl, bg_tpl,
+                    opts, z_windows, w_len, &mut ws, mhits,
+                );
+            }
+        } else {
+            let next_e = AtomicUsize::new(0);
+            let mut per_cand_hits: Vec<Vec<NhmmerHit>> = (0..extracted.len()).map(|_| Vec::new()).collect();
+            let out_mu = Mutex::new(&mut per_cand_hits);
+            let ext_r = &extracted;
+            std::thread::scope(|sc| {
+                for _ in 0..env_workers {
+                    sc.spawn(|| {
+                        hmmer_fp_init();
+                        let mut ws = WorkerScratch::new(opts.seed);
+                        let mut local_hits = Vec::new();
+                        loop {
+                            let ei = next_e.fetch_add(1, Ordering::Relaxed);
+                            if ei >= ext_r.len() { break; }
+                            let (idx, ref envs) = ext_r[ei];
+                            local_hits.clear();
+                            score_candidate_envelopes(
+                                &cands[idx], envs, batch, strands, hmm, gm_uni, om_uni_tpl, bg_tpl,
+                                opts, z_windows, w_len, &mut ws, &mut local_hits,
+                            );
+                            out_mu.lock().unwrap()[ei] = std::mem::take(&mut local_hits);
+                        }
+                    });
+                }
+            });
+            for mut hv in per_cand_hits { mhits.append(&mut hv); }
+        }
+    }
+    let t_env = t_env0.elapsed().as_secs_f64();
+    (t_vit, t_fwd, t_env, n_fwd, n_env)
 }
 
 /// Deduplicate overlapping hits on the same `(seq_idx, strand)` (from tiled overlapping windows)
@@ -1397,8 +1915,43 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
         None => total_searched_res as f64,
     };
 
-    // Prepare per-model profiles (Msv, Vit, Fb multi & uni, Bg)
+    // Prepare per-model profiles (Msv, Vit, Fb multi & uni, Bg) — in parallel when multi-model!
     let bg_base = Bg::new(alph);
+    let build_one_prof = |h: &Hmm| -> (MsvProfile, VitProfile, Profile, Profile, FbProfile, FbProfile, Bg) {
+        let w = h.max_length.max(h.m as i32) as usize;
+        let mut bg = bg_base.clone();
+        bg.set_filter(h.m, &h.compo);
+        let gm_m = Profile::config_mode(h, &bg, w, Mode::MultiLocal);
+        let gm_u = Profile::config_mode(h, &bg, w, Mode::UniLocal);
+        let mut msv = MsvProfile::new(&gm_m);
+        msv.build_tables(isa_width(isa));
+        let vit = VitProfile::new(&gm_m);
+        let om_m = FbProfile::new(&gm_m);
+        let om_u = FbProfile::new(&gm_u);
+        (msv, vit, gm_m, gm_u, om_m, om_u, bg)
+    };
+    let built_profs: Vec<_> = if hmms.len() > 1 && opts.cpu > 1 {
+        let workers = opts.cpu.min(hmms.len()).min(16);
+        let next_i = AtomicUsize::new(0);
+        let mut slots: Vec<Option<(MsvProfile, VitProfile, Profile, Profile, FbProfile, FbProfile, Bg)>> =
+            (0..hmms.len()).map(|_| None).collect();
+        let mu = Mutex::new(&mut slots);
+        let hmms_r = &hmms;
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let mi = next_i.fetch_add(1, Ordering::Relaxed);
+                    if mi >= hmms_r.len() { break; }
+                    let p = build_one_prof(&hmms_r[mi]);
+                    mu.lock().unwrap()[mi] = Some(p);
+                });
+            }
+        });
+        slots.into_iter().map(|s| s.unwrap()).collect()
+    } else {
+        hmms.iter().map(build_one_prof).collect()
+    };
+
     let mut msv_profs = Vec::with_capacity(hmms.len());
     let mut vit_profs = Vec::with_capacity(hmms.len());
     let mut gm_multis = Vec::with_capacity(hmms.len());
@@ -1412,18 +1965,7 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
     let mut gpu_mp: Vec<i32> = Vec::new();
     let mut all_fit_gpu = gpu.is_some();
 
-    for h in &hmms {
-        let w = h.max_length.max(h.m as i32) as usize;
-        let mut bg = bg_base.clone();
-        bg.set_filter(h.m, &h.compo);
-        let gm_m = Profile::config_mode(h, &bg, w, Mode::MultiLocal);
-        let gm_u = Profile::config_mode(h, &bg, w, Mode::UniLocal);
-        let mut msv = MsvProfile::new(&gm_m);
-        msv.build_tables(isa_width(isa));
-        let vit = VitProfile::new(&gm_m);
-        let om_m = FbProfile::new(&gm_m);
-        let om_u = FbProfile::new(&gm_u);
-
+    for (msv, vit, gm_m, gm_u, om_m, om_u, bg) in built_profs {
         if all_fit_gpu {
             let (tab, p) = gpu_ssv_table(&msv);
             if p <= GPU_MAX_P {
@@ -1463,75 +2005,16 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
         ..Default::default()
     }).collect();
 
-    // Process each target block (uploads strand_buf to GPU ONCE across all query HMMs!)
+    // Process each target block (zero-copy Watson on CPU; bounded <=16-thread Crick/GPU fill!)
     for blk in &all_batches {
-        // Pre-size unified contiguous `strand_buf` and fill Watson + parallel Crick revcomp!
-        let mut strand_offsets = vec![[0usize; 2]; blk.n()];
-        let mut total_bytes = 0usize;
-        for si in 0..blk.n() {
-            let sl = blk.len[si] + 2;
-            if opts.watson {
-                strand_offsets[si][0] = total_bytes;
-                total_bytes += sl;
-            }
-            if opts.crick {
-                strand_offsets[si][1] = total_bytes;
-                total_bytes += sl;
-            }
-        }
-        // Allocate uninitialized `strand_buf` and populate Watson + Crick in parallel (parallel page faults!)
-        let mut strand_buf: Vec<u8> = Vec::with_capacity(total_bytes);
-        unsafe { strand_buf.set_len(total_bytes); }
-        let sbuf_ptr = strand_buf.as_mut_ptr() as usize;
-        let workers_rc = opts.cpu.min(16).max(1);
-        std::thread::scope(|sc| {
-            for si in 0..blk.n() {
-                let src = blk.dsq(si);
-                let l = blk.len[si];
-                if opts.watson {
-                    let dst_off = strand_offsets[si][0];
-                    let chunk = (l + 2).div_ceil(workers_rc).max(131072);
-                    for c0 in (0..(l + 2)).step_by(chunk) {
-                        let c1 = (c0 + chunk).min(l + 2);
-                        sc.spawn(move || unsafe {
-                            std::ptr::copy_nonoverlapping(src.as_ptr().add(c0), (sbuf_ptr as *mut u8).add(dst_off + c0), c1 - c0);
-                        });
-                    }
-                }
-                if opts.crick {
-                    let dst_off = strand_offsets[si][1];
-                    unsafe {
-                        *(sbuf_ptr as *mut u8).add(dst_off) = SENTINEL;
-                        *(sbuf_ptr as *mut u8).add(dst_off + l + 1) = SENTINEL;
-                    }
-                    if l > 0 {
-                        let chunk = l.div_ceil(workers_rc).max(131072);
-                        for c0 in (0..l).step_by(chunk) {
-                            let c1 = (c0 + chunk).min(l);
-                            sc.spawn(move || {
-                                let dst = sbuf_ptr as *mut u8;
-                                unsafe {
-                                    for r in c0..c1 {
-                                        let b = *src.get_unchecked(l - r);
-                                        *dst.add(dst_off + 1 + r) = if (b as usize) < NT_KP { *NT_COMP.get_unchecked(b as usize) } else { 15 };
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        });
-
+        let strands = StrandData::build(blk, opts.watson, opts.crick, use_gpu_ssv, opts.cpu);
         if use_gpu_ssv {
             if let Some(ref g) = gpu {
-                g.set_seqs(&strand_buf)?;
+                g.set_seqs(&strands.gpu_buf)?;
             }
         }
 
         // Search every query HMM against this target block.
-        // On pure CPU with many query models (e.g. >= 2x cpu), run outer model-parallel so
-        // `strand_buf` stays hot in L3 cache and eliminates per-model barrier/spawn overhead!
         let prof_on = std::env::var_os("NHMMER_FAST_PROFILE").is_some();
         let outer_model_par = !use_gpu_ssv && opts.cpu > 1 && hmms.len() >= opts.cpu;
         let run_one_model = |mi: usize, inner_cpu: usize| -> Result<(Vec<NhmmerHit>, PipelineStats), String> {
@@ -1543,7 +2026,7 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
             let seg_step = 16384usize.max(sub_step * 16);
             let seg_ov = w_len.max(hmm.m + 32);
 
-            let (metas, jobs, total_sub) = build_segments(blk, &strand_offsets, &active_strands, sub_step, seg_step, seg_ov);
+            let (metas, jobs, total_sub) = build_segments(blk, &strands, use_gpu_ssv, &active_strands, sub_step, seg_step, seg_ov);
             let mut sub_xe = vec![128u8; total_sub];
 
             let f1 = opts.f1.clamp(1e-12, 1.0);
@@ -1564,23 +2047,21 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
                 msv_profs[mi].ssv_min_xe_u8(raw_thresh_bits, w_len)
             };
 
-            if !opts.max_mode && !jobs.is_empty() {
+            if !opts.max_mode && !metas.is_empty() {
                 if use_gpu_ssv {
                     gpu.as_ref().unwrap().ssv_segments(mi, &jobs, &mut sub_xe)?;
                 } else if inner_cpu <= 1 {
                     let msv_r = &msv_profs[mi];
-                    for jb in &jobs {
-                        let seg_s = jb.seq_off as usize;
-                        let seg_slice = &strand_buf[seg_s..seg_s + jb.seg_len as usize];
-                        let o0 = jb.out_off as usize;
-                        ssv_scan_subwindows(msv_r, isa, seg_slice, jb.sub_step as usize, &mut sub_xe[o0..o0 + jb.n_sub as usize]);
+                    for m in &metas {
+                        let seg_slice = strands.seg_slice(m.seq_idx, m.strand_idx, m.start_1b, m.seg_len);
+                        ssv_scan_subwindows(msv_r, isa, seg_slice, m.sub_step, &mut sub_xe[m.out_off..m.out_off + m.n_sub]);
                     }
                 } else {
-                    let workers = inner_cpu.min(jobs.len()).max(1);
+                    let workers = inner_cpu.min(metas.len()).max(1);
                     let next_j = &AtomicUsize::new(0);
                     let msv_r = &msv_profs[mi];
-                    let sbuf_r = &strand_buf;
-                    let jobs_r = &jobs;
+                    let strands_r = &strands;
+                    let metas_r = &metas;
                     let sub_xe_ptr = sub_xe.as_mut_ptr() as usize;
                     std::thread::scope(|sc| {
                         for _ in 0..workers {
@@ -1588,17 +2069,16 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
                                 hmmer_fp_init();
                                 loop {
                                     let ji = next_j.fetch_add(1, Ordering::Relaxed);
-                                    if ji >= jobs_r.len() { break; }
-                                    let jb = &jobs_r[ji];
-                                    let seg_s = jb.seq_off as usize;
-                                    let seg_slice = &sbuf_r[seg_s..seg_s + jb.seg_len as usize];
+                                    if ji >= metas_r.len() { break; }
+                                    let m = &metas_r[ji];
+                                    let seg_slice = strands_r.seg_slice(m.seq_idx, m.strand_idx, m.start_1b, m.seg_len);
                                     let out_slice = unsafe {
                                         std::slice::from_raw_parts_mut(
-                                            (sub_xe_ptr as *mut u8).add(jb.out_off as usize),
-                                            jb.n_sub as usize,
+                                            (sub_xe_ptr as *mut u8).add(m.out_off),
+                                            m.n_sub,
                                         )
                                     };
-                                    ssv_scan_subwindows(msv_r, isa, seg_slice, jb.sub_step as usize, out_slice);
+                                    ssv_scan_subwindows(msv_r, isa, seg_slice, m.sub_step, out_slice);
                                 }
                             });
                         }
@@ -1639,7 +2119,7 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
                     let cw = &cands[ci];
                     let wl = cw.w_end - cw.w_start + 1;
                     let mv = vp.move_w(wl);
-                    let seq_off = strand_offsets[cw.seq_idx][cw.strand_idx as usize] + cw.w_start;
+                    let seq_off = strands.gpu_seq_off(cw.seq_idx, cw.strand_idx) + cw.w_start;
                     vjobs.push(VitJob { seq_off: seq_off as i64, len: wl as i32, move_w: mv as i32 });
                     mvs.push(mv);
                 }
@@ -1676,113 +2156,35 @@ pub fn run_nhmmer(args: &[String]) -> Result<(), String> {
             }
 
             let mut mhits = Vec::new();
-            if !cands.is_empty() {
-                const CHUNK_SZ: usize = 128;
-                let nbatches = cands.len().div_ceil(CHUNK_SZ);
-                if inner_cpu <= 1 || nbatches <= 1 {
-                    let mut ws = WorkerScratch::new(opts.seed);
-                    for bi in 0..nbatches {
-                        let s = bi * CHUNK_SZ;
-                        let e = (s + CHUNK_SZ).min(cands.len());
-                        let mut lst = PipelineStats::default();
-                        score_candidate_batch(
-                            &cands[s..e],
-                            gpu_vraw.as_deref().map(|v| &v[s..e]),
-                            blk,
-                            &strand_buf,
-                            &strand_offsets,
-                            hmm,
-                            &msv_profs[mi],
-                            &gm_multis[mi],
-                            &gm_unis[mi],
-                            &om_multis[mi],
-                            &om_unis[mi],
-                            &vit_profs[mi],
-                            &bgs[mi],
-                            isa,
-                            &opts,
-                            z_windows,
-                            w_len,
-                            &mut ws,
-                            &mut lst,
-                            &mut mhits,
-                        );
-                        if gpu_vraw.is_none() { mstats.pos_past_bias += lst.pos_past_bias; }
-                        mstats.pos_past_vit += lst.pos_past_vit;
-                        mstats.pos_past_fwd += lst.pos_past_fwd;
-                    }
-                } else {
-                    let workers = inner_cpu.min(nbatches).max(1);
-                    let next_b = AtomicUsize::new(0);
-                    let mut per_batch_hits: Vec<Vec<NhmmerHit>> = (0..nbatches).map(|_| Vec::new()).collect();
-                    let mut per_batch_stats: Vec<PipelineStats> = vec![PipelineStats::default(); nbatches];
-                    let res_mu = Mutex::new((&mut per_batch_hits, &mut per_batch_stats));
-                    let msv_r = &msv_profs[mi];
-                    let gm_m_r = &gm_multis[mi];
-                    let gm_u_r = &gm_unis[mi];
-                    let om_m_r = &om_multis[mi];
-                    let om_u_r = &om_unis[mi];
-                    let vit_r = &vit_profs[mi];
-                    let bg_r = &bgs[mi];
-                    let cands_r = &cands;
-                    let gpu_vraw_r = gpu_vraw.as_deref();
-                    let sbuf_r = &strand_buf;
-                    let soff_r = &strand_offsets;
-                    std::thread::scope(|sc| {
-                        for _ in 0..workers {
-                            sc.spawn(|| {
-                                hmmer_fp_init();
-                                let mut ws = WorkerScratch::new(opts.seed);
-                                let mut local_hits = Vec::new();
-                                loop {
-                                    let bi = next_b.fetch_add(1, Ordering::Relaxed);
-                                    if bi >= nbatches { break; }
-                                    let s = bi * CHUNK_SZ;
-                                    let e = (s + CHUNK_SZ).min(cands_r.len());
-                                    local_hits.clear();
-                                    let mut lst = PipelineStats::default();
-                                    score_candidate_batch(
-                                        &cands_r[s..e],
-                                        gpu_vraw_r.map(|v| &v[s..e]),
-                                        blk,
-                                        sbuf_r,
-                                        soff_r,
-                                        hmm,
-                                        msv_r,
-                                        gm_m_r,
-                                        gm_u_r,
-                                        om_m_r,
-                                        om_u_r,
-                                        vit_r,
-                                        bg_r,
-                                        isa,
-                                        &opts,
-                                        z_windows,
-                                        w_len,
-                                        &mut ws,
-                                        &mut lst,
-                                        &mut local_hits,
-                                    );
-                                    let mut g = res_mu.lock().unwrap();
-                                    g.0[bi] = std::mem::take(&mut local_hits);
-                                    g.1[bi] = lst;
-                                }
-                            });
-                        }
-                    });
-                    for mut hv in per_batch_hits { mhits.append(&mut hv); }
-                    for st in per_batch_stats {
-                        if gpu_vraw.is_none() { mstats.pos_past_bias += st.pos_past_bias; }
-                        mstats.pos_past_vit += st.pos_past_vit;
-                        mstats.pos_past_fwd += st.pos_past_fwd;
-                    }
-                }
-            }
+            let (t_vit, t_fwd, t_env, n_fwd, n_env) = if !cands.is_empty() {
+                score_all_candidates(
+                    &cands,
+                    gpu_vraw.as_deref(),
+                    blk,
+                    &strands,
+                    hmm,
+                    &gm_multis[mi],
+                    &gm_unis[mi],
+                    &om_multis[mi],
+                    &om_unis[mi],
+                    &vit_profs[mi],
+                    &bgs[mi],
+                    isa,
+                    &opts,
+                    z_windows,
+                    w_len,
+                    inner_cpu,
+                    &mut mstats,
+                    &mut mhits,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0, 0)
+            };
             if prof_on {
                 let t_post = t_m0.elapsed().as_secs_f64() - t_ssv;
                 eprintln!(
-                    "[profile] model={} M={} W={} min_xe={} cands={} ssv={:.3}s post={:.3}s",
-                    hmm.name, hmm.m, w_len, min_xe, cands.len(), t_ssv, t_post
+                    "[profile] model={} M={} W={} min_xe={} cands={} nfwd={} nenv={} ssv={:.3}s post={:.3}s (vit={:.3} fwd={:.3} env={:.3})",
+                    hmm.name, hmm.m, w_len, min_xe, cands.len(), n_fwd, n_env, t_ssv, t_post, t_vit, t_fwd, t_env
                 );
             }
             Ok((mhits, mstats))

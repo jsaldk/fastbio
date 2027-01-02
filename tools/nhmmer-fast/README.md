@@ -12,6 +12,35 @@
 
 `nhmmer-fast` v0.2.0 is a clean-room, `std`-only Rust + AVX-512/AVX2 SIMD + optional dual CUDA 13 / CUDA 12 (`dlopen`) multi-call drop-in acceleration of HMMER 3.4 **`nhmmer`**, **`hmmbuild`**, and **`hmmalign`**.
 
+## What's New in v0.2.1
+
+- **Direct `pread` parallel FASTA loader (`src/seqio.rs`):** eliminates the 3x full-file RAM spike (`fs::read` + per-record `Vec`s + `dsq`) by streaming `256 KiB` per-worker `pread` chunks on record-aligned boundaries (with single-chromosome parallel chunking and fail-closed truncation checks).
+- **Zero-copy Watson strand & bounded `<= 16`-thread Crick construction (`src/nhmmer.rs`):** eliminates copying the Watson database on CPU and fixes per-sequence thread spawning on multi-thousand-contig metagenomes (`-46 MiB` Watson copy + `~10x` faster load/strand prep).
+- **Decoupled 16-core Stage 2–5 pipeline & 2-matrix OA reuse (`src/nhmmer.rs`, `src/hmmalign.rs`):** replaces the fixed `128`-candidate chunking bottleneck with length-sorted SIMD `vit_batch` waves, 16-core 2-way `forward_parser_pair`, 16-core 2-row parser envelope extraction, and bounded-concurrency full-matrix envelope alignment reusing `oxf` in-place for `optimal_accuracy`/`oa_trace` (`-33%` Omx RAM).
+- **Register-pressure-tuned AVX2 SSV (`max_nb = 10`, `src/msv.rs`)** and **flat sparse insert arena (`src/hmmalign.rs`):** cuts `hmmalign` 1t peak RSS `3.10x` (`20.7 -> 6.7 MiB`) and 16t wall time `1.45x`.
+
+## v0.2.0 -> v0.2.1 CPU Benchmarks
+
+Measured on a 16-core x86-64 AVX2 host (1 warmup + 3 interleaved repeats, `--device cpu`, `CUDA_VISIBLE_DEVICES=""`, `16/16` workloads 100% SHA-256 byte-exact):
+
+```text
+Workload                        Threads   v0.2.0 (Peak RSS)      v0.2.1 (Peak RSS)      Speedup  RSS Cut
+------------------------------  -------  ----------------------  ----------------------  -------  -------
+nhmmer bac (3 rRNA) x 46M meta   1t      11.47 s (390.6 MiB)     10.65 s (268.7 MiB)     1.08x    1.45x
+nhmmer bac (3 rRNA) x 46M meta   8t       3.81 s (394.6 MiB)      1.91 s (391.5 MiB)     1.99x    1.01x
+nhmmer bac (3 rRNA) x 46M meta  16t       3.35 s (399.7 MiB)      1.31 s (391.4 MiB)     2.55x    1.02x
+nhmmer bac portable ISA          8t       6.66 s (392.4 MiB)      4.01 s (391.6 MiB)     1.66x    1.00x
+nhmmer rrna_all (11 HMM) x 46M   8t      10.55 s (596.7 MiB)      9.75 s (304.5 MiB)     1.08x    1.96x
+nhmmer rrna_all (11 HMM) x 46M  16t       8.51 s (516.4 MiB)      4.55 s (408.8 MiB)     1.87x    1.26x
+nhmmer made20 (20 HMM) x 46M     1t       5.66 s (136.8 MiB)      4.71 s ( 98.9 MiB)     1.20x    1.38x
+nhmmer made20 (20 HMM) x 46M     8t       1.65 s (156.4 MiB)      0.77 s (111.0 MiB)     2.13x    1.41x
+nhmmer made20 (20 HMM) x 46M    16t       1.41 s (177.7 MiB)      0.55 s (122.9 MiB)     2.57x    1.45x
+nhmmer bac x 5.4M single chr    16t       0.84 s (274.6 MiB)      0.60 s (187.3 MiB)     1.39x    1.47x
+nhmmer bac x 5.4M .fna.gz       16t       0.88 s (275.4 MiB)      0.64 s (185.4 MiB)     1.38x    1.49x
+hmmalign 2,000 Protein seqs      1t       0.26 s ( 20.7 MiB)      0.24 s (  6.7 MiB)     1.11x    3.10x
+hmmalign 2,000 Protein seqs     16t       0.05 s ( 28.1 MiB)      0.03 s ( 17.7 MiB)     1.45x    1.59x
+```
+
 ## What's New in v0.2.0
 
 - **Zero-copy candidate window slicing:** `score_candidate_batch` slices candidate windows directly out of the unified strand buffer instead of copying every candidate window with synthetic sentinels.
