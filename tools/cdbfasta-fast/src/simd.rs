@@ -62,20 +62,24 @@ pub fn simd_caps() -> u32 {
     unsafe { cdbfasta_simd_caps() }
 }
 
-pub fn scan_fasta_starts(
+pub fn scan_fasta_starts_into(
     buf: &[u8],
     delim: u8,
     check_zero: bool,
     base_off: u64,
     simd: SimdMode,
-) -> Vec<u64> {
+    scratch: &mut Vec<u64>,
+    out: &mut Vec<u64>,
+) {
+    out.clear();
     if buf.is_empty() {
-        return Vec::new();
+        return;
     }
     const SUB_CHUNK: usize = 2 * 1024 * 1024;
     const SCRATCH_CAP: usize = 32768;
-    let mut out = Vec::with_capacity((buf.len() / 256).max(64));
-    let mut scratch = vec![0u64; SCRATCH_CAP];
+    if scratch.len() < SCRATCH_CAP {
+        scratch.resize(SCRATCH_CAP, 0);
+    }
     let mut pos = 0usize;
     while pos < buf.len() {
         let end = (pos + SUB_CHUNK).min(buf.len());
@@ -116,6 +120,21 @@ pub fn scan_fasta_starts(
         }
         pos = end;
     }
+}
+
+pub fn scan_fasta_starts(
+    buf: &[u8],
+    delim: u8,
+    check_zero: bool,
+    base_off: u64,
+    simd: SimdMode,
+) -> Vec<u64> {
+    if buf.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((buf.len() / 256).max(64));
+    let mut scratch = Vec::new();
+    scan_fasta_starts_into(buf, delim, check_zero, base_off, simd, &mut scratch, &mut out);
     out
 }
 
