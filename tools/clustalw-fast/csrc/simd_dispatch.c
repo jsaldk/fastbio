@@ -223,3 +223,28 @@ void cw_prf_score_matrix_i16(
     (void)lvl;
     cw_prf_score_matrix_scalar_i16(p1, m, p2, n, out);
 }
+
+void cw_nj_scan_block_f64(
+    const double *row,
+    const double *rsum,
+    int32_t len,
+    double fnseqs2,
+    double two_sumd,
+    double djq,
+    double *out_min,
+    int32_t *out_idx)
+{
+    int32_t lvl = cw_simd_level();
+#ifdef CW_HAVE_X86_SIMD
+    if (lvl == CW_SIMD_AVX512) {
+        cw_nj_scan_block_avx512_f64(row, rsum, len, fnseqs2, two_sumd, djq, out_min, out_idx);
+        return;
+    }
+    if (lvl == CW_SIMD_AVX2) {
+        cw_nj_scan_block_avx2_f64(row, rsum, len, fnseqs2, two_sumd, djq, out_min, out_idx);
+        return;
+    }
+#endif
+    (void)lvl;
+    cw_nj_scan_block_scalar_f64(row, rsum, len, fnseqs2, two_sumd, djq, out_min, out_idx);
+}

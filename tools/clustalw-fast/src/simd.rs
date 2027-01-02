@@ -81,6 +81,17 @@ extern "C" {
         n: i32,
         out: *mut i32,
     );
+
+    fn cw_nj_scan_block_f64(
+        row: *const f64,
+        rsum: *const f64,
+        len: i32,
+        fnseqs2: f64,
+        two_sumd: f64,
+        djq: f64,
+        out_min: *mut f64,
+        out_idx: *mut i32,
+    );
 }
 
 pub fn simd_level_name() -> &'static str {
@@ -279,4 +290,33 @@ pub fn prf_score_matrix_i16(p1: &[i16], m: usize, p2: &[i16], n: usize, out: &mu
     unsafe {
         cw_prf_score_matrix_i16(p1.as_ptr(), m as i32, p2.as_ptr(), n as i32, out.as_mut_ptr());
     }
+}
+
+#[inline]
+pub fn nj_scan_block_f64(
+    row: &[f64],
+    rsum: &[f64],
+    fnseqs2: f64,
+    two_sumd: f64,
+    djq: f64,
+) -> (f64, i32) {
+    let len = row.len().min(rsum.len());
+    if len == 0 {
+        return (f64::INFINITY, -1);
+    }
+    let mut out_min = f64::INFINITY;
+    let mut out_idx = -1i32;
+    unsafe {
+        cw_nj_scan_block_f64(
+            row.as_ptr(),
+            rsum.as_ptr(),
+            len as i32,
+            fnseqs2,
+            two_sumd,
+            djq,
+            &mut out_min,
+            &mut out_idx,
+        );
+    }
+    (out_min, out_idx)
 }

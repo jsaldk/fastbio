@@ -107,7 +107,24 @@ void cw_prf_score_matrix_i16(
     int32_t n,
     int32_t *out);
 
+/* Exact non-FMA Neighbor-Joining Q-matrix row block scan.
+ * Evaluates total = ((fnseqs2 * row[k]) + two_sumd) - rsum[k] - djq for k in 0..len
+ * and writes the minimum value and earliest achieving index k (or -1 if none finite). */
+void cw_nj_scan_block_f64(
+    const double *row,
+    const double *rsum,
+    int32_t len,
+    double fnseqs2,
+    double two_sumd,
+    double djq,
+    double *out_min,
+    int32_t *out_idx);
+
 /* Internal ISA-specific entry points */
+void cw_nj_scan_block_scalar_f64(
+    const double *row, const double *rsum, int32_t len,
+    double fnseqs2, double two_sumd, double djq,
+    double *out_min, int32_t *out_idx);
 void cw_pw_forward_batch_scalar_i16(
     const uint8_t *seq1, int32_t n, const uint8_t *seq2_packed,
     const int32_t *m_lens, int32_t max_m, const int16_t *mat_i16,
@@ -189,6 +206,16 @@ void cw_pw_diff_mid_batch_avx512_i32(
 
 void cw_prf_score_matrix_avx512_i16(
     const int16_t *p1, int32_t m, const int16_t *p2, int32_t n, int32_t *out);
+
+void cw_nj_scan_block_avx2_f64(
+    const double *row, const double *rsum, int32_t len,
+    double fnseqs2, double two_sumd, double djq,
+    double *out_min, int32_t *out_idx);
+
+void cw_nj_scan_block_avx512_f64(
+    const double *row, const double *rsum, int32_t len,
+    double fnseqs2, double two_sumd, double djq,
+    double *out_min, int32_t *out_idx);
 #endif
 
 #ifdef __cplusplus

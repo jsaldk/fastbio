@@ -192,10 +192,9 @@ pub fn remove_first_iterate(aln: &mut AlignmentData, params: &UserParams) -> Res
                 full_dm.make_similarity_matrix();
                 res.seq_weights
             } else {
-                let mut dm_work = sub_dm.clone();
-                let mut tree = generate_nj_tree(&mut dm_work, 1, n - 1);
+                let tree = generate_nj_tree(&mut sub_dm, 1, n - 1);
                 let newick = format_phylip_tree_nj(
-                    &mut tree,
+                    &tree,
                     &sub_aln,
                     &sub_dm,
                     1,

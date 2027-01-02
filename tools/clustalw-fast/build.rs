@@ -15,6 +15,7 @@ fn main() {
         .include("csrc")
         .opt_level(3)
         .flag_if_supported("-std=c11")
+        .flag_if_supported("-ffp-contract=off")
         .flag_if_supported("-fno-math-errno")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra");
@@ -30,6 +31,7 @@ fn main() {
             .opt_level(3)
             .flag_if_supported("-std=c11")
             .flag("-mavx2")
+            .flag_if_supported("-ffp-contract=off")
             .flag_if_supported("-fno-math-errno")
             .flag_if_supported("-Wall")
             .flag_if_supported("-Wextra")
@@ -43,6 +45,7 @@ fn main() {
             .flag("-mavx512f")
             .flag("-mavx512bw")
             .flag("-mavx512dq")
+            .flag_if_supported("-ffp-contract=off")
             .flag_if_supported("-fno-math-errno")
             .flag_if_supported("-Wall")
             .flag_if_supported("-Wextra")
