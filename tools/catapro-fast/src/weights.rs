@@ -2,6 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use memmap2::Mmap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct UnigramPiece {
@@ -37,7 +38,7 @@ pub struct T5LayerOffsets {
 
 pub struct T5Weights {
     pub path: PathBuf,
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     pub cfg: T5Config,
     pub embed_off: usize,
     pub rel_bias_off: usize,
@@ -154,7 +155,7 @@ impl T5Weights {
 
         Ok(Self {
             path,
-            mmap,
+            mmap: Arc::new(mmap),
             cfg,
             embed_off,
             rel_bias_off,
@@ -162,6 +163,11 @@ impl T5Weights {
             final_ln_off,
             vocab,
         })
+    }
+
+    #[inline]
+    pub fn mmap_arc(&self) -> Arc<Mmap> {
+        Arc::clone(&self.mmap)
     }
 
     #[inline]

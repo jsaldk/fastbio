@@ -1,7 +1,8 @@
-use crate::weights::{CataproHeads, T5Weights};
+use crate::weights::{CataproHeads, T5LayerOffsets, T5Weights};
 use anyhow::Result;
+use memmap2::Mmap;
 use rayon::prelude::*;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const CPU_CAP_AVX2: u32 = 1 << 0;
 pub const CPU_CAP_AVX512F: u32 = 1 << 1;
@@ -153,6 +154,7 @@ enum LayerWeightsCpu {
         wi: Vec<f32>,
         wo: Vec<f32>,
     },
+    Fp16Stream(T5LayerOffsets),
 }
 
 pub struct CpuT5Engine {
@@ -171,6 +173,19 @@ pub struct CpuT5Engine {
     ffn_lns: Vec<Vec<f32>>,
     final_ln: Vec<f32>,
     layers: Vec<LayerWeightsCpu>,
+    fp16_mmap: Option<Arc<Mmap>>,
+}
+
+fn release_mmap_range(mmap: &Mmap, start_off: usize, end_off: usize) {
+    let page_mask = !4095usize;
+    let start = (start_off + 4095) & page_mask;
+    let end = end_off.min(mmap.len()) & page_mask;
+    if end > start {
+        unsafe {
+            let ptr = mmap.as_ptr().add(start) as *mut libc::c_void;
+            let _ = libc::madvise(ptr, end - start, libc::MADV_DONTNEED);
+        }
+    }
 }
 
 fn build_rel_lut(num_buckets: usize, max_distance: usize) -> [u8; 257] {
@@ -246,31 +261,38 @@ impl CpuT5Engine {
 
         let wi_rows = if cfg.ffn_type == 1 { 2 * cfg.d_ff } else { cfg.d_ff };
         let use_bf16 = matches!(backend, CpuBackend::AmxBf16 | CpuBackend::Avx512Bf16);
+        let stream_fp16 = !use_bf16 && cfg.weight_dtype == 1;
 
         let elem_bytes = if cfg.weight_dtype == 1 { 2 } else { 4 };
-        let layers: Vec<LayerWeightsCpu> = (0..cfg.num_layers)
-            .into_par_iter()
-            .map(|li| {
-                let lo = &weights.layers[li];
-                let layer_w = if use_bf16 {
-                    LayerWeightsCpu::Bf16 {
-                        qkv: pack_matrix_bf16(weights, lo.qkv, 3 * hd, cfg.d_model),
-                        o_proj: pack_matrix_bf16(weights, lo.o_proj, cfg.d_model, hd),
-                        wi: pack_matrix_bf16(weights, lo.wi, wi_rows, cfg.d_model),
-                        wo: pack_matrix_bf16(weights, lo.wo, cfg.d_model, cfg.d_ff),
-                    }
-                } else {
-                    LayerWeightsCpu::Fp32 {
-                        qkv: load_matrix_f32(weights, lo.qkv, 3 * hd * cfg.d_model),
-                        o_proj: load_matrix_f32(weights, lo.o_proj, cfg.d_model * hd),
-                        wi: load_matrix_f32(weights, lo.wi, wi_rows * cfg.d_model),
-                        wo: load_matrix_f32(weights, lo.wo, cfg.d_model * cfg.d_ff),
-                    }
-                };
-                weights.release_range(lo.attn_ln, lo.wo + cfg.d_model * cfg.d_ff * elem_bytes);
-                layer_w
-            })
-            .collect();
+        let (layers, fp16_mmap) = if stream_fp16 {
+            let ls = weights.layers.iter().copied().map(LayerWeightsCpu::Fp16Stream).collect();
+            (ls, Some(weights.mmap_arc()))
+        } else {
+            let ls: Vec<LayerWeightsCpu> = (0..cfg.num_layers)
+                .into_par_iter()
+                .map(|li| {
+                    let lo = &weights.layers[li];
+                    let layer_w = if use_bf16 {
+                        LayerWeightsCpu::Bf16 {
+                            qkv: pack_matrix_bf16(weights, lo.qkv, 3 * hd, cfg.d_model),
+                            o_proj: pack_matrix_bf16(weights, lo.o_proj, cfg.d_model, hd),
+                            wi: pack_matrix_bf16(weights, lo.wi, wi_rows, cfg.d_model),
+                            wo: pack_matrix_bf16(weights, lo.wo, cfg.d_model, cfg.d_ff),
+                        }
+                    } else {
+                        LayerWeightsCpu::Fp32 {
+                            qkv: load_matrix_f32(weights, lo.qkv, 3 * hd * cfg.d_model),
+                            o_proj: load_matrix_f32(weights, lo.o_proj, cfg.d_model * hd),
+                            wi: load_matrix_f32(weights, lo.wi, wi_rows * cfg.d_model),
+                            wo: load_matrix_f32(weights, lo.wo, cfg.d_model * cfg.d_ff),
+                        }
+                    };
+                    weights.release_range(lo.attn_ln, lo.wo + cfg.d_model * cfg.d_ff * elem_bytes);
+                    layer_w
+                })
+                .collect();
+            (ls, None)
+        };
 
         Ok(Self {
             backend,
@@ -288,6 +310,7 @@ impl CpuT5Engine {
             ffn_lns,
             final_ln,
             layers,
+            fp16_mmap,
         })
     }
 
@@ -395,6 +418,47 @@ impl CpuT5Engine {
         });
     }
 
+    /// Streaming FP16->FP32 strip GEMM: converts each N-strip of mmap'd FP16 weights directly into
+    /// a thread-local L2/L3-hot FP32 buffer and runs bit-exact FP32 GEMM without materializing 4.6 GB.
+    fn gemm_fp16_stream_par(&self, m: usize, n: usize, k: usize, a: &[f32], b_off: usize, c: &mut [f32]) {
+        let mmap = self.fp16_mmap.as_ref().expect("fp16_mmap must exist for Fp16Stream");
+        let b_u16: &[u16] = bytemuck::cast_slice(&mmap[b_off..b_off + n * k * 2]);
+        let use_blas = self.backend == CpuBackend::OpenBlasFp32;
+        let strip_n = if n >= 4096 { 256 } else { 64 };
+        let n_strips = n.div_ceil(strip_n);
+        let m_chunk = if n_strips < 16 && m >= 32 { m.div_ceil(4).max(1) } else { m };
+        let m_tiles = m.div_ceil(m_chunk);
+        let total_tasks = m_tiles * n_strips;
+
+        let a_ptr = SendPtr(a.as_ptr());
+        let b_ptr = SendPtr(b_u16.as_ptr());
+        let c_ptr = SendMutPtr(c.as_mut_ptr());
+
+        (0..total_tasks).into_par_iter().for_each_init(Vec::<f32>::new, |b_strip, task| {
+            let mt = task / n_strips;
+            let ns = task % n_strips;
+            let m0 = mt * m_chunk;
+            let m_len = (m - m0).min(m_chunk);
+            let n0 = ns * strip_n;
+            let n_len = (n - n0).min(strip_n);
+            if m_len == 0 || n_len == 0 { return; }
+            let elems = n_len * k;
+            if b_strip.len() < elems {
+                b_strip.resize(elems, 0.0f32);
+            }
+            unsafe {
+                catapro_cpu_f16_to_f32(b_ptr.get().add(n0 * k), b_strip.as_mut_ptr(), elems);
+                let ap = a_ptr.get().add(m0 * k);
+                let cp = c_ptr.get().add(m0 * n + n0);
+                if use_blas {
+                    catapro_cpu_sgemm_nt(m_len as i32, n_len as i32, k as i32, ap, k as i32, b_strip.as_ptr(), k as i32, cp, n as i32);
+                } else {
+                    catapro_cpu_sgemm_nt_simd(m_len as i32, n_len as i32, k as i32, ap, k as i32, b_strip.as_ptr(), k as i32, cp, n as i32);
+                }
+            }
+        });
+    }
+
     /// Encode a batch of tokenized sequences (each ending with EOS=1).
     /// Returns (mean_embeddings [n_seqs * d_model], optional per_token_hidden [total_tokens * d_model]).
     pub fn encode_batch(
@@ -481,6 +545,9 @@ impl CpuT5Engine {
                 }
                 LayerWeightsCpu::Fp32 { qkv: w_qkv, .. } => {
                     self.gemm_fp32_par(total_tok, 3 * hd, d_model, &norm_f32, w_qkv, &mut qkv);
+                }
+                LayerWeightsCpu::Fp16Stream(lo) => {
+                    self.gemm_fp16_stream_par(total_tok, 3 * hd, d_model, &norm_f32, lo.qkv, &mut qkv);
                 }
             }
 
@@ -585,6 +652,9 @@ impl CpuT5Engine {
                 LayerWeightsCpu::Fp32 { o_proj, .. } => {
                     self.gemm_fp32_par(total_tok, d_model, hd, &attn_out, o_proj, &mut delta);
                 }
+                LayerWeightsCpu::Fp16Stream(lo) => {
+                    self.gemm_fp16_stream_par(total_tok, d_model, hd, &attn_out, lo.o_proj, &mut delta);
+                }
             }
             x.par_chunks_mut(d_model)
                 .zip(delta[..total_tok * d_model].par_chunks(d_model))
@@ -635,6 +705,26 @@ impl CpuT5Engine {
                                 catapro_cpu_gated_gelu_f32(1, d_ff as i32, inp.as_ptr(), o.as_mut_ptr());
                             });
                         self.gemm_fp32_par(total_tok, d_model, d_ff, &ffn_act_f32, wo, &mut delta);
+                    }
+                }
+                LayerWeightsCpu::Fp16Stream(lo) => {
+                    self.gemm_fp16_stream_par(total_tok, wi_rows, d_model, &norm_f32, lo.wi, &mut ffn_mid_f32);
+                    if self.ffn_type == 0 {
+                        ffn_mid_f32[..total_tok * d_ff]
+                            .par_chunks_mut(d_ff)
+                            .for_each(|row| unsafe { catapro_cpu_relu_f32(row.as_mut_ptr(), d_ff) });
+                        self.gemm_fp16_stream_par(total_tok, d_model, d_ff, &ffn_mid_f32, lo.wo, &mut delta);
+                    } else {
+                        ffn_act_f32[..total_tok * d_ff]
+                            .par_chunks_mut(d_ff)
+                            .zip(ffn_mid_f32[..total_tok * 2 * d_ff].par_chunks(2 * d_ff))
+                            .for_each(|(o, inp)| unsafe {
+                                catapro_cpu_gated_gelu_f32(1, d_ff as i32, inp.as_ptr(), o.as_mut_ptr());
+                            });
+                        self.gemm_fp16_stream_par(total_tok, d_model, d_ff, &ffn_act_f32, lo.wo, &mut delta);
+                    }
+                    if let Some(ref mmap) = self.fp16_mmap {
+                        release_mmap_range(mmap, lo.attn_ln, lo.wo + d_model * d_ff * 2);
                     }
                 }
             }
