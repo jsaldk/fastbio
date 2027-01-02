@@ -37,6 +37,16 @@ int fpf_cpu_force(int level);
 void fpf_mc_job_cpu(const FpfMcJob *job, const uint32_t *cell_start, const float *sx, const float *sy,
                     const float *sz, const float *sr2, uint32_t *counts);
 
+/* Runtime-dispatched fused SIMD ASA per-atom evaluation (sphere point generation,
+ * alpha-sphere in-pocket filter, and neighbor burial with bit-exact IEEE-754 semantics). */
+void fpf_asa_atom_cpu(int n_sph, const double *sph_x, const double *sph_y, const double *sph_z,
+                      double ax, double ay, double az, double rr,
+                      int n_uv, const float *uv_x, const float *uv_y, const float *uv_z, const float *uv_r2,
+                      int n_nb, const float *nx, const float *ny, const float *nz,
+                      const double *nlim, const uint8_t *napol_flag,
+                      int track_pol,
+                      int *napol_out, int *npol_out, int *nnb_out);
+
 #ifdef __cplusplus
 }
 #endif

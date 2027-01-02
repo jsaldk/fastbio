@@ -118,6 +118,45 @@ pub fn orient3d(a: &[i64; 3], b: &[i64; 3], c: &[i64; 3], d: &[i64; 3]) -> i32 {
     orient3d_exact(a, b, c, d)
 }
 
+/// Fast pre-cast f64 variant of `orient3d` for coordinates bounded by `|c| <= 2^43`
+/// (where `a[k] - d[k]` is exact in IEEE-754 f64, bit-identical to `orient3d`).
+#[inline(always)]
+pub(crate) fn orient3d_f64(
+    a: &[f64; 3],
+    b: &[f64; 3],
+    c: &[f64; 3],
+    d: &[f64; 3],
+    ai: &[i64; 3],
+    bi: &[i64; 3],
+    ci: &[i64; 3],
+    di: &[i64; 3],
+) -> i32 {
+    let adx = a[0] - d[0];
+    let ady = a[1] - d[1];
+    let adz = a[2] - d[2];
+    let bdx = b[0] - d[0];
+    let bdy = b[1] - d[1];
+    let bdz = b[2] - d[2];
+    let cdx = c[0] - d[0];
+    let cdy = c[1] - d[1];
+    let cdz = c[2] - d[2];
+    let bdxcdy = bdx * cdy;
+    let cdxbdy = cdx * bdy;
+    let cdxady = cdx * ady;
+    let adxcdy = adx * cdy;
+    let adxbdy = adx * bdy;
+    let bdxady = bdx * ady;
+    let det = adz * (bdxcdy - cdxbdy) + bdz * (cdxady - adxcdy) + cdz * (adxbdy - bdxady);
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * adz.abs()
+        + (cdxady.abs() + adxcdy.abs()) * bdz.abs()
+        + (adxbdy.abs() + bdxady.abs()) * cdz.abs();
+    let errbound = 1.0e-15 * permanent;
+    if det > errbound || -det > errbound {
+        return sgn(det);
+    }
+    orient3d_exact(ai, bi, ci, di)
+}
+
 #[cold]
 fn orient3d_exact(a: &[i64; 3], b: &[i64; 3], c: &[i64; 3], d: &[i64; 3]) -> i32 {
     let f = |p: &[i64; 3], i: usize| I512::from_i64(p[i] - d[i]);
@@ -211,6 +250,144 @@ pub fn insphere(a: &[i64; 3], b: &[i64; 3], c: &[i64; 3], d: &[i64; 3], e: &[i64
     insphere_exact(a, b, c, d, e)
 }
 
+/// Fast pre-cast f64 variant of `insphere` with a mathematically sound O(1)
+/// static error filter (`err2 = 4e-27 * max(alift,blift,clift,dlift)^5 >= (2e-15 * permanent)^2`)
+/// before falling back to the exact permanent check and 512-bit integer arithmetic.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insphere_f64(
+    a: &[f64; 3],
+    b: &[f64; 3],
+    c: &[f64; 3],
+    d: &[f64; 3],
+    e: &[f64; 3],
+    ai: &[i64; 3],
+    bi: &[i64; 3],
+    ci: &[i64; 3],
+    di: &[i64; 3],
+    ei: &[i64; 3],
+) -> i32 {
+    let aex = a[0] - e[0];
+    let aey = a[1] - e[1];
+    let aez = a[2] - e[2];
+    let bex = b[0] - e[0];
+    let bey = b[1] - e[1];
+    let bez = b[2] - e[2];
+    let cex = c[0] - e[0];
+    let cey = c[1] - e[1];
+    let cez = c[2] - e[2];
+    let dex = d[0] - e[0];
+    let dey = d[1] - e[1];
+    let dez = d[2] - e[2];
+
+    let aexbey = aex * bey;
+    let bexaey = bex * aey;
+    let ab = aexbey - bexaey;
+    let bexcey = bex * cey;
+    let cexbey = cex * bey;
+    let bc = bexcey - cexbey;
+    let cexdey = cex * dey;
+    let dexcey = dex * cey;
+    let cd = cexdey - dexcey;
+    let dexaey = dex * aey;
+    let aexdey = aex * dey;
+    let da = dexaey - aexdey;
+    let aexcey = aex * cey;
+    let cexaey = cex * aey;
+    let ac = aexcey - cexaey;
+    let bexdey = bex * dey;
+    let dexbey = dex * bey;
+    let bd = bexdey - dexbey;
+
+    let abc = aez * bc - bez * ac + cez * ab;
+    let bcd = bez * cd - cez * bd + dez * bc;
+    let cda = cez * da + dez * ac + aez * cd;
+    let dab = dez * ab + aez * bd + bez * da;
+
+    let alift = aex * aex + aey * aey + aez * aez;
+    let blift = bex * bex + bey * bey + bez * bez;
+    let clift = cex * cex + cey * cey + cez * cez;
+    let dlift = dex * dex + dey * dey + dez * dez;
+
+    let det = (dlift * abc - clift * dab) + (blift * cda - alift * bcd);
+
+    // Since permanent <= 24 * m2^2.5 where m2 = max(alift, blift, clift, dlift),
+    // (2e-15 * permanent)^2 <= 2.304e-27 * m2^5 < 4.0e-27 * m2^5.
+    let m2 = alift.max(blift).max(clift).max(dlift);
+    let m2_2 = m2 * m2;
+    let err2 = 4.0e-27 * m2_2 * m2_2 * m2;
+    if det.is_finite() && det * det > err2 {
+        return sgn(det);
+    }
+    insphere_slow(
+        aexbey, bexaey, bexcey, cexbey, cexdey, dexcey, dexaey, aexdey, aexcey, cexaey, bexdey,
+        dexbey, aez, bez, cez, dez, alift, blift, clift, dlift, det, ai, bi, ci, di, ei,
+    )
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn insphere_slow(
+    aexbey: f64,
+    bexaey: f64,
+    bexcey: f64,
+    cexbey: f64,
+    cexdey: f64,
+    dexcey: f64,
+    dexaey: f64,
+    aexdey: f64,
+    aexcey: f64,
+    cexaey: f64,
+    bexdey: f64,
+    dexbey: f64,
+    aez: f64,
+    bez: f64,
+    cez: f64,
+    dez: f64,
+    alift: f64,
+    blift: f64,
+    clift: f64,
+    dlift: f64,
+    det: f64,
+    ai: &[i64; 3],
+    bi: &[i64; 3],
+    ci: &[i64; 3],
+    di: &[i64; 3],
+    ei: &[i64; 3],
+) -> i32 {
+    let aezp = aez.abs();
+    let bezp = bez.abs();
+    let cezp = cez.abs();
+    let dezp = dez.abs();
+    let aexbeyp = aexbey.abs();
+    let bexaeyp = bexaey.abs();
+    let bexceyp = bexcey.abs();
+    let cexbeyp = cexbey.abs();
+    let cexdeyp = cexdey.abs();
+    let dexceyp = dexcey.abs();
+    let dexaeyp = dexaey.abs();
+    let aexdeyp = aexdey.abs();
+    let aexceyp = aexcey.abs();
+    let cexaeyp = cexaey.abs();
+    let bexdeyp = bexdey.abs();
+    let dexbeyp = dexbey.abs();
+    let permanent = ((cexdeyp + dexceyp) * bezp
+        + (dexbeyp + bexdeyp) * cezp
+        + (bexceyp + cexbeyp) * dezp)
+        * alift
+        + ((dexaeyp + aexdeyp) * cezp + (aexceyp + cexaeyp) * dezp + (cexdeyp + dexceyp) * aezp)
+            * blift
+        + ((aexbeyp + bexaeyp) * dezp + (bexdeyp + dexbeyp) * aezp + (dexaeyp + aexdeyp) * bezp)
+            * clift
+        + ((bexceyp + cexbeyp) * aezp + (cexaeyp + aexceyp) * bezp + (aexbeyp + bexaeyp) * cezp)
+            * dlift;
+    let errbound = 2.0e-15 * permanent;
+    if det > errbound || -det > errbound {
+        return sgn(det);
+    }
+    insphere_exact(ai, bi, ci, di, ei)
+}
+
 #[cold]
 fn insphere_exact(a: &[i64; 3], b: &[i64; 3], c: &[i64; 3], d: &[i64; 3], e: &[i64; 3]) -> i32 {
     let f = |p: &[i64; 3], i: usize| I512::from_i64(p[i] - e[i]);
@@ -278,5 +455,57 @@ mod tests {
         let (p, q) = if s > 0 { (a, b) } else { (b, a) };
         assert_eq!(insphere(&p, &q, &c, &d, &e), 1);
         assert_eq!(insphere_exact(&p, &q, &c, &d, &e), 1);
+        let to_f = |v: &[i64; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+        assert_eq!(
+            orient3d_f64(&to_f(&a), &to_f(&b), &to_f(&c), &to_f(&d), &a, &b, &c, &d),
+            s
+        );
+        assert_eq!(
+            insphere_f64(
+                &to_f(&p),
+                &to_f(&q),
+                &to_f(&c),
+                &to_f(&d),
+                &to_f(&e),
+                &p,
+                &q,
+                &c,
+                &d,
+                &e
+            ),
+            1
+        );
+    }
+    #[test]
+    fn fast_f64_predicates_match_exact_near_degeneracies() {
+        let to_f = |v: &[i64; 3]| [v[0] as f64, v[1] as f64, v[2] as f64];
+        let cases: &[([i64; 3], [i64; 3], [i64; 3], [i64; 3], [i64; 3])] = &[
+            ([0, 0, 0], [1000, 0, 0], [0, 1000, 0], [0, 0, -1000], [1000, 1000, -1000]),
+            ([0, 0, 0], [1000, 0, 0], [0, 1000, 0], [0, 0, -1000], [1000, 1000, -999]),
+            ([0, 0, 0], [1000, 0, 0], [0, 1000, 0], [0, 0, -1000], [1000, 1000, -1001]),
+            ([0, 0, 0], [1 << 30, 0, 0], [0, 1 << 30, 0], [0, 0, -(1 << 30)], [1 << 30, 1 << 30, -(1 << 30)]),
+            ([0, 0, 0], [1 << 30, 0, 0], [0, 1 << 30, 0], [0, 0, -(1 << 30)], [1 << 30, 1 << 30, -(1 << 30) + 1]),
+            ([0, 0, 0], [1 << 30, 0, 0], [0, 1 << 30, 0], [0, 0, -(1 << 30)], [1 << 30, 1 << 30, -(1 << 30) - 1]),
+            ([0, 0, 0], [1 << 20, 1, 0], [0, 1 << 20, 0], [1 << 20, 1 << 20, 1], [1 << 19, 1 << 19, 0]),
+        ];
+        for (a, b, c, d, e) in cases {
+            let o_ref = orient3d(a, b, c, d);
+            let o_fast = orient3d_f64(&to_f(a), &to_f(b), &to_f(c), &to_f(d), a, b, c, d);
+            assert_eq!(o_fast, o_ref);
+            let s_ref = insphere(a, b, c, d, e);
+            let s_fast = insphere_f64(
+                &to_f(a),
+                &to_f(b),
+                &to_f(c),
+                &to_f(d),
+                &to_f(e),
+                a,
+                b,
+                c,
+                d,
+                e,
+            );
+            assert_eq!(s_fast, s_ref);
+        }
     }
 }

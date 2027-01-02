@@ -412,23 +412,30 @@ pub fn base_descriptors(
 
 pub struct SpherePts {
     pub pts: Vec<[f32; 3]>,
+    pub x64: Vec<f64>,
+    pub y64: Vec<f64>,
+    pub z64: Vec<f64>,
 }
 
 pub fn sphere_points(nop: usize) -> SpherePts {
     let inc: f32 = (std::f64::consts::PI * (3.0 - 5.0f64.sqrt())) as f32;
     let off: f32 = (2.0 / nop as f32 as f64) as f32;
     let mut pts = Vec::with_capacity(nop);
+    let mut x64 = Vec::with_capacity(nop);
+    let mut y64 = Vec::with_capacity(nop);
+    let mut z64 = Vec::with_capacity(nop);
     for k in 0..nop {
         let y: f32 = (((k as f32) * off) as f64 - 1.0 + (off as f64 / 2.0)) as f32;
         let r: f32 = (1.0 - (y * y) as f64).sqrt() as f32;
         let phi: f32 = (k as f32) * inc;
-        pts.push([
-            ((phi as f64).cos() * r as f64) as f32,
-            y,
-            ((phi as f64).sin() * r as f64) as f32,
-        ]);
+        let px = ((phi as f64).cos() * r as f64) as f32;
+        let pz = ((phi as f64).sin() * r as f64) as f32;
+        pts.push([px, y, pz]);
+        x64.push(px as f64);
+        y64.push(y as f64);
+        z64.push(pz as f64);
     }
-    SpherePts { pts }
+    SpherePts { pts, x64, y64, z64 }
 }
 
 pub struct AsaUpdate {
@@ -474,6 +481,34 @@ impl<'a> AsaCtx<'a> {
     }
 }
 
+extern "C" {
+    fn fpf_asa_atom_cpu(
+        n_sph: i32,
+        sph_x: *const f64,
+        sph_y: *const f64,
+        sph_z: *const f64,
+        ax: f64,
+        ay: f64,
+        az: f64,
+        rr: f64,
+        n_uv: i32,
+        uv_x: *const f32,
+        uv_y: *const f32,
+        uv_z: *const f32,
+        uv_r2: *const f32,
+        n_nb: i32,
+        nx: *const f32,
+        ny: *const f32,
+        nz: *const f32,
+        nlim: *const f64,
+        napol_flag: *const u8,
+        track_pol: i32,
+        napol_out: *mut i32,
+        npol_out: *mut i32,
+        nnb_out: *mut i32,
+    );
+}
+
 /// fpocket `set_ASA` for one pocket. Returns surfaces and the per-atom side
 /// effects (applied later in fpocket's pocket order).
 pub fn pocket_asa(ctx: &AsaCtx, p: &Pocket, verts: &[Vert]) -> AsaResult {
@@ -517,109 +552,203 @@ pub fn pocket_asa(ctx: &AsaCtx, p: &Pocket, verts: &[Vert]) -> AsaResult {
     }
     // local grid over surrounding atoms
     let sa_grid = CellGrid::new(&ctx.wlig_pts, &sa, (ctx.max_rad + 2.2).max(1.0));
-    let reach = ctx.max_rad + 2.2 + 1e-3;
     let tv_data: Vec<[f32; 4]> = tv.iter().map(|v| [v.x, v.y, v.z, v.ray * v.ray]).collect();
-    // (atom_idx, x, y, z, (radius + probe)^2) packed in L1 cache
-    let mut nbs: Vec<(u32, f32, f32, f32, f64)> = Vec::with_capacity(64);
+    // Pre-gathered neighbors per atom at max probe (2.2): (atom_idx, dsq_center, x, y, z, rad, is_apol)
+    let mut nbs_all: Vec<(u32, f64, f32, f32, f32, f64, bool)> = Vec::with_capacity(96);
+    let mut nbs_p0: Vec<(u32, f64, f32, f32, f32, f64, u8)> = Vec::with_capacity(64);
+    let mut nbs_p1: Vec<(f64, f32, f32, f32, f64)> = Vec::with_capacity(96);
+    let mut uv_x: Vec<f32> = Vec::with_capacity(16);
+    let mut uv_y: Vec<f32> = Vec::with_capacity(16);
+    let mut uv_z: Vec<f32> = Vec::with_capacity(16);
+    let mut uv_r2: Vec<f32> = Vec::with_capacity(16);
+    let mut nb_x: Vec<f32> = Vec::with_capacity(96);
+    let mut nb_y: Vec<f32> = Vec::with_capacity(96);
+    let mut nb_z: Vec<f32> = Vec::with_capacity(96);
+    let mut nb_lim: Vec<f64> = Vec::with_capacity(96);
+    let mut nb_apol: Vec<u8> = Vec::with_capacity(96);
     let mut res = AsaResult {
         surf: [0.0; 6],
         n_abpa: 0,
         updates: Vec::with_capacity(ua.len()),
     };
     let mut abpatmp: Vec<f32> = vec![0.0; ua.len()];
-    for pass in 0..2 {
-        let probe: f64 = if pass == 0 { 1.4 } else { 2.2 };
-        let atom_reach = ctx.max_rad + probe + 1e-3;
-        for (i, &atom_idx) in ua.iter().enumerate() {
-            let cura = &ctx.pdb.atoms[atom_idx as usize];
-            let mut napol_s = 0f32;
-            let mut npol_s = 0f32;
-            let mut nnb = 0i32;
-            let rr = cura.radius as f64 + probe;
-            let ax = cura.x as f64;
-            let ay = cura.y as f64;
-            let az = cura.z as f64;
-            // Gather every surrounding atom that can bury any sphere point of
-            // this atom once per (pass, atom), sorted by ascending index so
-            // the first hit is exact.
-            nbs.clear();
-            let qrad = rr + atom_reach;
-            sa_grid.for_each_near([ax, ay, az], qrad, |j| {
-                let a = &wl.atoms[j as usize];
-                let dsq = fddist(cura.x, cura.y, cura.z, a.x, a.y, a.z) as f64;
-                let max_d = rr + a.radius as f64 + probe + 1e-3;
-                if dsq <= max_d * max_d {
-                    let rp = a.radius as f64 + probe;
-                    nbs.push((j, a.x, a.y, a.z, rp * rp));
-                }
-            });
-            nbs.sort_unstable_by_key(|x| x.0);
-            let uvs = &ua_verts[i];
-            for k in 0..100 {
-                let sp = ctx.sph.pts[k];
-                let tx = (ax + sp[0] as f64 * rr) as f32;
-                let ty = (ay + sp[1] as f64 * rr) as f32;
-                let tz = (az + sp[2] as f64 * rr) as f32;
-                // fpocket's `vrefburried` is 0 when the point lies inside one of
-                // the pocket's alpha spheres touching this atom; only such
-                // points can count as accessible
-                let in_pocket = uvs.iter().any(|&vk| {
-                    let v = tv_data[vk as usize];
-                    fddist(tx, ty, tz, v[0], v[1], v[2]) <= v[3]
-                });
-                if !in_pocket {
-                    continue;
-                }
-                // first burying atom in sa order
-                let mut best = u32::MAX;
-                for &(j, nx, ny, nz, lim) in &nbs {
-                    let dsq = fddist(tx, ty, tz, nx, ny, nz) as f64;
-                    if dsq < lim {
-                        best = j;
-                        break;
+    let atom_reach22 = ctx.max_rad + 2.2 + 1e-3;
+    let n_sph = ctx.sph.x64.len() as i32;
+    let sph_x_ptr = ctx.sph.x64.as_ptr();
+    let sph_y_ptr = ctx.sph.y64.as_ptr();
+    let sph_z_ptr = ctx.sph.z64.as_ptr();
+    for (i, &atom_idx) in ua.iter().enumerate() {
+        let cura = &ctx.pdb.atoms[atom_idx as usize];
+        let rr14 = cura.radius as f64 + 1.4;
+        let rr22 = cura.radius as f64 + 2.2;
+        let ax = cura.x as f64;
+        let ay = cura.y as f64;
+        let az = cura.z as f64;
+        // Gather surrounding atoms ONCE at probe=2.2 (strict superset of probe=1.4).
+        nbs_all.clear();
+        let qrad = rr22 + atom_reach22;
+        sa_grid.for_each_near([ax, ay, az], qrad, |j| {
+            let a = &wl.atoms[j as usize];
+            let dsq = fddist(cura.x, cura.y, cura.z, a.x, a.y, a.z) as f64;
+            let rad = a.radius as f64;
+            let max_d22 = rr22 + rad + 2.2 + 1e-3;
+            if dsq <= max_d22 * max_d22 {
+                nbs_all.push((j, dsq, a.x, a.y, a.z, rad, (a.electroneg as f64) < 2.8));
+            }
+        });
+        let uvs = &ua_verts[i];
+        uv_x.clear();
+        uv_y.clear();
+        uv_z.clear();
+        uv_r2.clear();
+        for &vk in uvs {
+            let v = tv_data[vk as usize];
+            uv_x.push(v[0]);
+            uv_y.push(v[1]);
+            uv_z.push(v[2]);
+            uv_r2.push(v[3]);
+        }
+
+        // Pass 0 (probe = 1.4): fused SIMD sphere-point generation + in_pocket + burial.
+        let (mut napol_i, mut npol_i, mut nnb0) = (0i32, 0i32, 0i32);
+        if !uv_x.is_empty() {
+            nbs_p0.clear();
+            let mut any_apol = false;
+            let mut any_pol = false;
+            for &(j, dsq, nx, ny, nz, rad, is_apol) in &nbs_all {
+                let max_d14 = rr14 + rad + 1.4 + 1e-3;
+                if dsq <= max_d14 * max_d14 {
+                    let rp = rad + 1.4;
+                    nbs_p0.push((j, dsq, nx, ny, nz, rp * rp, u8::from(is_apol)));
+                    if is_apol {
+                        any_apol = true;
+                    } else {
+                        any_pol = true;
                     }
-                }
-                if best != u32::MAX {
-                    if pass == 0 {
-                        if (wl.atoms[best as usize].electroneg as f64) < 2.8 {
-                            napol_s += 1.0;
-                        } else {
-                            npol_s += 1.0;
-                        }
-                    }
-                } else {
-                    nnb += 1;
                 }
             }
-            let _ = reach;
-            let area: f32 =
-                ((4.0 * std::f64::consts::PI * rr * rr / (100.0f32 as f64)) * nnb as f64) as f32;
-            if pass == 0 {
-                abpatmp[i] = area;
-                if (cura.electroneg as f64) < 2.8 {
-                    res.surf[0] += area;
-                } else {
-                    res.surf[1] += area;
-                }
-                res.surf[2] += area;
-                res.updates.push(AsaUpdate {
-                    atom: atom_idx,
-                    prob: napol_s / (napol_s + npol_s),
-                    abpa: None,
-                });
+            if any_apol && any_pol {
+                nbs_p0.sort_unstable_by_key(|x| x.0);
             } else {
-                if (cura.electroneg as f64) < 2.8 {
-                    res.surf[3] += area;
-                } else {
-                    if area < abpatmp[i] && (abpatmp[i] as f64) <= 10.0 && (area as f64) >= 0.0 {
-                        res.n_abpa += 1;
-                        res.updates[i].abpa = Some((abpatmp[i], area - abpatmp[i]));
-                    }
-                    res.surf[4] += area;
-                }
-                res.surf[5] += area;
+                nbs_p0.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+            }
+            nb_x.clear();
+            nb_y.clear();
+            nb_z.clear();
+            nb_lim.clear();
+            nb_apol.clear();
+            for &(_, _, nx, ny, nz, lim, ap) in &nbs_p0 {
+                nb_x.push(nx);
+                nb_y.push(ny);
+                nb_z.push(nz);
+                nb_lim.push(lim);
+                nb_apol.push(ap);
+            }
+            unsafe {
+                fpf_asa_atom_cpu(
+                    n_sph,
+                    sph_x_ptr,
+                    sph_y_ptr,
+                    sph_z_ptr,
+                    ax,
+                    ay,
+                    az,
+                    rr14,
+                    uv_x.len() as i32,
+                    uv_x.as_ptr(),
+                    uv_y.as_ptr(),
+                    uv_z.as_ptr(),
+                    uv_r2.as_ptr(),
+                    nb_x.len() as i32,
+                    nb_x.as_ptr(),
+                    nb_y.as_ptr(),
+                    nb_z.as_ptr(),
+                    nb_lim.as_ptr(),
+                    nb_apol.as_ptr(),
+                    1,
+                    &mut napol_i,
+                    &mut npol_i,
+                    &mut nnb0,
+                );
             }
         }
+        let napol_s = napol_i as f32;
+        let npol_s = npol_i as f32;
+        let area0: f32 =
+            ((4.0 * std::f64::consts::PI * rr14 * rr14 / (100.0f32 as f64)) * nnb0 as f64) as f32;
+        abpatmp[i] = area0;
+        if (cura.electroneg as f64) < 2.8 {
+            res.surf[0] += area0;
+        } else {
+            res.surf[1] += area0;
+        }
+        res.surf[2] += area0;
+        res.updates.push(AsaUpdate {
+            atom: atom_idx,
+            prob: napol_s / (napol_s + npol_s),
+            abpa: None,
+        });
+
+        // Pass 1 (probe = 2.2): only buried-vs-accessible boolean matters, sort closest-first!
+        let mut nnb1 = 0i32;
+        if !uv_x.is_empty() {
+            nbs_p1.clear();
+            for &(_, dsq, nx, ny, nz, rad, _) in &nbs_all {
+                let rp = rad + 2.2;
+                nbs_p1.push((dsq, nx, ny, nz, rp * rp));
+            }
+            nbs_p1.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            nb_x.clear();
+            nb_y.clear();
+            nb_z.clear();
+            nb_lim.clear();
+            for &(_, nx, ny, nz, lim) in &nbs_p1 {
+                nb_x.push(nx);
+                nb_y.push(ny);
+                nb_z.push(nz);
+                nb_lim.push(lim);
+            }
+            let (mut d_a, mut d_p) = (0i32, 0i32);
+            unsafe {
+                fpf_asa_atom_cpu(
+                    n_sph,
+                    sph_x_ptr,
+                    sph_y_ptr,
+                    sph_z_ptr,
+                    ax,
+                    ay,
+                    az,
+                    rr22,
+                    uv_x.len() as i32,
+                    uv_x.as_ptr(),
+                    uv_y.as_ptr(),
+                    uv_z.as_ptr(),
+                    uv_r2.as_ptr(),
+                    nb_x.len() as i32,
+                    nb_x.as_ptr(),
+                    nb_y.as_ptr(),
+                    nb_z.as_ptr(),
+                    nb_lim.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    &mut d_a,
+                    &mut d_p,
+                    &mut nnb1,
+                );
+            }
+        }
+        let area1: f32 =
+            ((4.0 * std::f64::consts::PI * rr22 * rr22 / (100.0f32 as f64)) * nnb1 as f64) as f32;
+        if (cura.electroneg as f64) < 2.8 {
+            res.surf[3] += area1;
+        } else {
+            if area1 < abpatmp[i] && (abpatmp[i] as f64) <= 10.0 && (area1 as f64) >= 0.0 {
+                res.n_abpa += 1;
+                res.updates[i].abpa = Some((abpatmp[i], area1 - abpatmp[i]));
+            }
+            res.surf[4] += area1;
+        }
+        res.surf[5] += area1;
     }
     res
 }
@@ -805,6 +934,42 @@ pub fn sort_pockets_by_score(v: &mut Vec<Pocket>) {
     rec(v, 0, n - 1);
 }
 
+/// Batch version of `surrounding_atoms`: builds the structure `CellGrid` ONCE
+/// across all pockets instead of once per pocket.
+pub fn surrounding_atoms_batch(s: &Structure, pockets: &[Pocket], verts: &[Vert]) -> Vec<Vec<u32>> {
+    if pockets.is_empty() {
+        return Vec::new();
+    }
+    let pts: Vec<[f32; 3]> = s.atoms.iter().map(|a| [a.x, a.y, a.z]).collect();
+    let ids: Vec<u32> = (0..s.atoms.len() as u32)
+        .filter(|&i| !s.atoms[i as usize].starts_with_h())
+        .collect();
+    let g = CellGrid::new(&pts, &ids, 8.0);
+    pockets
+        .iter()
+        .map(|pk| {
+            let mut sa: Vec<u32> = Vec::new();
+            for &vi in &pk.verts {
+                let v = &verts[vi as usize];
+                let lim = ((v.ray as f64) + 1.0) * ((v.ray as f64) + 1.0);
+                g.for_each_near(
+                    [v.x as f64, v.y as f64, v.z as f64],
+                    v.ray as f64 + 1.0 + 1e-3,
+                    |i| {
+                        let a = pts[i as usize];
+                        if (fddist(a[0], a[1], a[2], v.x, v.y, v.z) as f64) < lim {
+                            sa.push(i);
+                        }
+                    },
+                );
+            }
+            sa.sort_unstable();
+            sa.dedup();
+            sa
+        })
+        .collect()
+}
+
 /// fpocket `get_surrounding_atoms_idx`: indices of non-H atoms of `s` within
 /// (ray + 1.0) of any vertex, ascending.
 pub fn surrounding_atoms(s: &Structure, tv: &[&Vert]) -> Vec<u32> {
@@ -852,5 +1017,66 @@ mod tests {
         assert_eq!(g, vec![vec![0, 1], vec![2]]);
         p.distance_measure = b'e';
         assert_eq!(cluster(&v, &p).len(), 3);
+    }
+
+    #[test]
+    fn asa_atom_simd_matches_scalar_exact() {
+        let sph = sphere_points(100);
+        let (ax, ay, az) = (12.345f64, -4.567f64, 8.901f64);
+        let uv_x = [14.1f32, 10.2, 12.8];
+        let uv_y = [-3.9f32, -5.1, -2.4];
+        let uv_z = [9.5f32, 8.2, 10.1];
+        let uv_r2 = [16.0f32, 12.25, 14.44];
+        let nb_x = [15.5f32, 9.8, 12.0, 13.7, 11.1];
+        let nb_y = [-4.0f32, -4.2, -7.2, -2.1, -5.8];
+        let nb_z = [8.5f32, 9.1, 9.0, 10.3, 6.9];
+        let nb_lim = [9.61f64, 10.24, 9.0, 11.56, 8.41];
+        let nb_apol = [1u8, 0, 1, 0, 1];
+
+        let run_case = |rr: f64, n_uv: i32, n_nb: i32, track_pol: i32| -> (i32, i32, i32) {
+            let (mut a, mut p, mut n) = (-1, -1, -1);
+            unsafe {
+                fpf_asa_atom_cpu(
+                    sph.x64.len() as i32,
+                    sph.x64.as_ptr(),
+                    sph.y64.as_ptr(),
+                    sph.z64.as_ptr(),
+                    ax,
+                    ay,
+                    az,
+                    rr,
+                    n_uv,
+                    uv_x.as_ptr(),
+                    uv_y.as_ptr(),
+                    uv_z.as_ptr(),
+                    uv_r2.as_ptr(),
+                    n_nb,
+                    nb_x.as_ptr(),
+                    nb_y.as_ptr(),
+                    nb_z.as_ptr(),
+                    nb_lim.as_ptr(),
+                    if track_pol != 0 { nb_apol.as_ptr() } else { std::ptr::null() },
+                    track_pol,
+                    &mut a,
+                    &mut p,
+                    &mut n,
+                );
+            }
+            (a, p, n)
+        };
+
+        let cases = [
+            (3.1, 3, 5, 1),
+            (3.9, 3, 5, 0),
+            (3.1, 0, 5, 1),
+            (3.1, 3, 0, 1),
+        ];
+        crate::volume::cpu_force(1);
+        let ref_out: Vec<_> = cases.iter().map(|&(r, u, n, t)| run_case(r, u, n, t)).collect();
+        assert!(ref_out[0].0 + ref_out[0].1 + ref_out[0].2 > 0);
+        assert_eq!(ref_out[2], (0, 0, 0));
+        crate::volume::cpu_force(0);
+        let simd_out: Vec<_> = cases.iter().map(|&(r, u, n, t)| run_case(r, u, n, t)).collect();
+        assert_eq!(simd_out, ref_out);
     }
 }

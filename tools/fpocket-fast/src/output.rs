@@ -681,6 +681,11 @@ pub fn write_db(
     env_atoms: &[Vec<u32>],
     out: &mut impl Write,
 ) {
+    write_db_mt(input, pdb, pockets, verts, env_atoms, out, 1);
+}
+
+/// Formats the `-d` descriptor table for `pockets`.
+pub fn format_db_table(pockets: &[Pocket]) -> String {
     let mut s = String::new();
     s.push_str("cav_id drug_score volume nb_asph inter_chain apol_asph_proportion mean_asph_radius as_density mean_asph_solv_acc mean_loc_hyd_dens flex hydrophobicity_score volume_score charge_score polarity_score a0_apol a0_pol af_apol af_pol n_abpa ala cys asp glu phe gly his ile lys leu met asn pro gln arg ser thr val trp tyr chain_1_type chain_2_type num_res_chain_1 num_res_chain_2 lig_het_tag name_chain_1 name_chain_2\n");
     for (k, p) in pockets.iter().enumerate() {
@@ -743,19 +748,29 @@ pub fn write_db(
             c2
         );
     }
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
+    s
+}
+
+/// Writes the `-d` per-pocket coordinate files into `<stem>_out/`.
+pub fn write_db_files(
+    input: &str,
+    pdb: &Structure,
+    pockets: &[Pocket],
+    verts: &[Vert],
+    env_atoms: &[Vec<u32>],
+    threads: usize,
+) {
     let (outdir, _) = out_dir(input);
     let _ = std::fs::create_dir_all(&outdir);
-    for (k, p) in pockets.iter().enumerate() {
+    crate::run::par_map(threads.min(4), pockets, |k, p| {
         let i = k + 1;
-        let mut o = String::new();
+        let mut o = String::with_capacity(p.verts.len() * 72 + 16);
         for (j, &vi) in p.verts.iter().enumerate() {
             pqr_vert(&mut o, &verts[vi as usize], (j + 1) as i32);
         }
         o.push_str("TER\nEND\n");
         write_file(&format!("{}/pocket{}_vert.pqr", outdir, i), &o);
-        let mut o = String::new();
+        let mut o = String::with_capacity(env_atoms[k].len() * 82 + 16);
         for &a in &env_atoms[k] {
             atom_line(&mut o, &pdb.atoms[a as usize]);
         }
@@ -765,8 +780,23 @@ pub fn write_db(
             &format!("{}/pocket{}_atm.pdb", outdir, i),
             &pocket_atm_pdb(p, i, verts, pdb),
         );
-    }
+    });
     let _ = Path::new(&outdir);
+}
+
+pub fn write_db_mt(
+    input: &str,
+    pdb: &Structure,
+    pockets: &[Pocket],
+    verts: &[Vert],
+    env_atoms: &[Vec<u32>],
+    out: &mut impl Write,
+    threads: usize,
+) {
+    let s = format_db_table(pockets);
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+    write_db_files(input, pdb, pockets, verts, env_atoms, threads);
 }
 
 #[cfg(test)]

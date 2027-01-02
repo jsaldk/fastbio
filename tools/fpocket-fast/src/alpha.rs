@@ -170,6 +170,115 @@ pub fn small_tets(pts: &[[i64; 3]], rmax: f64, threads: usize) -> Vec<[u32; 4]> 
     all
 }
 
+fn small_tets_filtered(
+    pts: &[[i64; 3]],
+    rmin: f64,
+    rmax: f64,
+    threads: usize,
+) -> Vec<([u32; 4], [f64; 3])> {
+    let mut ord: Vec<u32> = (0..pts.len() as u32).collect();
+    ord.sort_unstable_by_key(|&i| (pts[i as usize], i));
+    let mut uniq: Vec<u32> = Vec::with_capacity(pts.len());
+    for (k, &i) in ord.iter().enumerate() {
+        if k == 0 || pts[ord[k - 1] as usize] != pts[i as usize] {
+            uniq.push(i);
+        }
+    }
+    uniq.sort_unstable();
+    let n = uniq.len();
+    let mut lo = [i64::MAX; 3];
+    let mut hi = [i64::MIN; 3];
+    for &i in &uniq {
+        for d in 0..3 {
+            lo[d] = lo[d].min(pts[i as usize][d]);
+            hi[d] = hi[d].max(pts[i as usize][d]);
+        }
+    }
+    let nblocks_target = n.div_ceil(BLOCK_POINTS).max(1);
+    let ext: Vec<f64> = (0..3).map(|d| ((hi[d] - lo[d]).max(1)) as f64).collect();
+    let mut dims = [1usize; 3];
+    if nblocks_target > 1 {
+        let vol: f64 = ext.iter().product();
+        let edge = (vol / nblocks_target as f64).cbrt().max(3.0 * rmax);
+        for d in 0..3 {
+            dims[d] = ((ext[d] / edge).ceil() as usize).max(1);
+        }
+    }
+    let nb = dims[0] * dims[1] * dims[2];
+    let size: Vec<f64> = (0..3).map(|d| ext[d] / dims[d] as f64).collect();
+    let owner = |c: [f64; 3]| -> usize {
+        let mut b = [0usize; 3];
+        for d in 0..3 {
+            let k = ((c[d] - lo[d] as f64) / size[d]).floor();
+            b[d] = if k < 0.0 {
+                0
+            } else {
+                (k as usize).min(dims[d] - 1)
+            };
+        }
+        (b[2] * dims[1] + b[1]) * dims[0] + b[0]
+    };
+    let halo = rmax + 0.5e6;
+    let blocks: Vec<usize> = (0..nb).collect();
+    let per_block = crate::run::par_map(threads, &blocks, |_, &bi| {
+        let bx = [
+            bi % dims[0],
+            (bi / dims[0]) % dims[1],
+            bi / (dims[0] * dims[1]),
+        ];
+        let local: Vec<u32> = if nb == 1 {
+            uniq.clone()
+        } else {
+            uniq.iter()
+                .copied()
+                .filter(|&i| {
+                    let q = pts[i as usize];
+                    (0..3).all(|d| {
+                        let a = lo[d] as f64 + bx[d] as f64 * size[d] - halo;
+                        let b = lo[d] as f64 + (bx[d] + 1) as f64 * size[d] + halo;
+                        (q[d] as f64) >= a && (q[d] as f64) <= b
+                    })
+                })
+                .collect()
+        };
+        let lp: Vec<[i64; 3]> = local.iter().map(|&i| pts[i as usize]).collect();
+        let tri = tetrahedralize(&lp);
+        let mut out = Vec::new();
+        for t in &tri.tets {
+            let mut g = [
+                local[t[0] as usize],
+                local[t[1] as usize],
+                local[t[2] as usize],
+                local[t[3] as usize],
+            ];
+            g.sort_unstable();
+            let a = pts[g[0] as usize];
+            let rel = |q: [i64; 3]| {
+                [
+                    (q[0] - a[0]) as f64,
+                    (q[1] - a[1]) as f64,
+                    (q[2] - a[2]) as f64,
+                ]
+            };
+            let (o, r) = circum_rel(
+                rel(pts[g[1] as usize]),
+                rel(pts[g[2] as usize]),
+                rel(pts[g[3] as usize]),
+            );
+            if !(r >= rmin && r <= rmax) {
+                continue;
+            }
+            if nb == 1 || owner([a[0] as f64 + o[0], a[1] as f64 + o[1], a[2] as f64 + o[2]]) == bi {
+                out.push((g, o));
+            }
+        }
+        out
+    });
+    let mut all: Vec<([u32; 4], [f64; 3])> = per_block.into_iter().flatten().collect();
+    all.sort_unstable_by_key(|x| x.0);
+    all
+}
+
 /// Circumcentre (absolute, grid units) and radius of a tetrahedron given by
 /// sorted indices, evaluated in a fixed vertex order.
 fn circumcentre(pts: &[[i64; 3]], g: &[u32; 4]) -> ([f64; 3], f64) {
@@ -236,32 +345,16 @@ pub fn alpha_spheres(pdb: &Structure, p: &Params, threads: usize) -> Vec<Vert> {
         .collect();
     let rmin = p.asph_min_size as f64 - 0.01;
     let rmax = p.asph_max_size as f64 + 0.01;
-    let tets = small_tets(&grid, rmax * 1e6, threads);
+    let tets = small_tets_filtered(&grid, rmin * 1e6, rmax * 1e6, threads);
     let n_xlig = pdb.xlig.len();
-    let mut out: Vec<Vert> = Vec::with_capacity(tets.len() / 2);
-    for g in tets.iter() {
-        // circumcentre in Angstrom, relative to the first (lowest index) vertex
+    let mut out: Vec<Vert> = Vec::with_capacity(tets.len());
+    for (g, o_grid) in tets.iter() {
         let a = grid[g[0] as usize];
-        let rel = |q: [i64; 3]| {
-            [
-                (q[0] - a[0]) as f64 / 1e6,
-                (q[1] - a[1]) as f64 / 1e6,
-                (q[2] - a[2]) as f64 / 1e6,
-            ]
-        };
-        let (o, r) = circum_rel(
-            rel(grid[g[1] as usize]),
-            rel(grid[g[2] as usize]),
-            rel(grid[g[3] as usize]),
-        );
-        if !(r >= rmin && r <= rmax) {
-            continue;
-        }
         let a0 = [a[0] as f64 / 1e6, a[1] as f64 / 1e6, a[2] as f64 / 1e6];
         let xyz = [
-            qhull_f32(a0[0] + o[0]),
-            qhull_f32(a0[1] + o[1]),
-            qhull_f32(a0[2] + o[2]),
+            qhull_f32(a0[0] + o_grid[0] / 1e6),
+            qhull_f32(a0[1] + o_grid[1] / 1e6),
+            qhull_f32(a0[2] + o_grid[2] / 1e6),
         ];
         let nb = [
             h_tr[g[0] as usize],

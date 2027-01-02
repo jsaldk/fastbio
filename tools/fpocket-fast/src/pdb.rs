@@ -232,6 +232,85 @@ fn xlig_match(p: &Params, chain: u8, resn: i32, resb: &Fix<8>) -> bool {
         && p.xlig_resname[2] == resb.b[2]
 }
 
+/// Parse both receptor-only (`pdb`) and with-ligand (`wlig`) views in a single pass
+/// when no MODEL selection, explicit ligand, or chain_as_ligand is active.
+pub fn read_pdb_pair(data: &[u8], p: &Params) -> Option<(Structure, Structure)> {
+    if p.model_number == 0 && p.xlig_resnumber == -1 && p.chain_as_ligand[0] == 0 {
+        let mut s_nolig = Structure::default();
+        let mut s_wlig = Structure::default();
+        let est = data.len() / 80;
+        s_nolig.atoms.reserve(est);
+        s_wlig.atoms.reserve(est);
+        let mut l = Fgets::new(data);
+        let (mut tx, mut ty, mut tz) = (0f32, 0f32, 0f32);
+        while l.next_line() {
+            let b0 = l.buf[0];
+            if b0 == b'A' && l.starts(b"ATOM ") {
+                let c21 = l.buf[21];
+                if chain_kept(p, c21) {
+                    let c = extract_coords(&l);
+                    tx = c.0;
+                    ty = c.1;
+                    tz = c.2;
+                }
+                if (l.buf[16] == b' ' || l.buf[16] == b'A')
+                    && tx < 9990.0
+                    && ty < 9990.0
+                    && tz < 9990.0
+                {
+                    if chain_kept(p, c21) {
+                        let a = extract_atom(&l);
+                        s_nolig.atoms.push(a.clone());
+                        s_wlig.atoms.push(a);
+                    }
+                }
+            } else if b0 == b'H' && l.starts(b"HETATM") {
+                let c21 = l.buf[21];
+                if chain_kept(p, c21) {
+                    let c = extract_coords(&l);
+                    tx = c.0;
+                    ty = c.1;
+                    tz = c.2;
+                }
+                if (l.buf[16] == b' ' || l.buf[16] == b'A')
+                    && tx < 9990.0
+                    && ty < 9990.0
+                    && tz < 9990.0
+                {
+                    if chain_kept(p, c21) {
+                        let resb = extract_resname(&l);
+                        let rb = resb.as_bytes();
+                        let kept_h = kept_hetatm_bytes(&resb.b[..3]);
+                        let keep_w = not_water(rb) || kept_h;
+                        if keep_w {
+                            let a = extract_atom(&l);
+                            if kept_h {
+                                let idx = s_nolig.atoms.len();
+                                s_nolig.atoms.push(a.clone());
+                                s_nolig.hetatm.push(idx);
+                            }
+                            let idx_w = s_wlig.atoms.len();
+                            s_wlig.atoms.push(a);
+                            s_wlig.hetatm.push(idx_w);
+                        }
+                    }
+                }
+            } else if b0 == b'E' && l.starts(b"END") {
+                break;
+            }
+        }
+        if s_nolig.atoms.is_empty() || s_wlig.atoms.is_empty() {
+            return None;
+        }
+        finalize(&mut s_nolig, 0, Vec::new());
+        finalize(&mut s_wlig, 0, Vec::new());
+        return Some((s_nolig, s_wlig));
+    }
+    let a = read_pdb(data, false, p)?;
+    let b = read_pdb(data, true, p)?;
+    Some((a, b))
+}
+
 /// Parse a PDB file the way fpocket does. `keep_lig` selects between the
 /// receptor-only view (`pdb`) and the view keeping all non-water HETATM
 /// (`pdb_w_lig`). Returns None when no atom is read.
@@ -491,4 +570,55 @@ pub fn finalize(s: &mut Structure, n_xlig: usize, mut xlig_filled: Vec<[f32; 3]>
     s.avg_bfactor = sum / ((s.atoms.len() - nh) as f32);
     xlig_filled.resize(n_xlig, [0.0, 0.0, 0.0]);
     s.xlig = xlig_filled;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_struct_eq(a: &Structure, b: &Structure) {
+        assert_eq!(a.atoms.len(), b.atoms.len());
+        assert_eq!(a.hetatm, b.hetatm);
+        assert_eq!(a.natoms_h, b.natoms_h);
+        assert_eq!(a.avg_bfactor.to_bits(), b.avg_bfactor.to_bits());
+        assert_eq!(a.xlig, b.xlig);
+        for (x, y) in a.atoms.iter().zip(b.atoms.iter()) {
+            assert_eq!(x.id, y.id);
+            assert_eq!(x.name.as_bytes(), y.name.as_bytes());
+            assert_eq!(x.res_name.as_bytes(), y.res_name.as_bytes());
+            assert_eq!(x.chain.as_bytes(), y.chain.as_bytes());
+            assert_eq!(x.res_id, y.res_id);
+            assert_eq!(x.x.to_bits(), y.x.to_bits());
+            assert_eq!(x.y.to_bits(), y.y.to_bits());
+            assert_eq!(x.z.to_bits(), y.z.to_bits());
+            assert_eq!(x.bfactor.to_bits(), y.bfactor.to_bits());
+            assert_eq!(x.radius.to_bits(), y.radius.to_bits());
+            assert_eq!(x.electroneg.to_bits(), y.electroneg.to_bits());
+        }
+    }
+
+    #[test]
+    fn read_pdb_pair_matches_separate_reads() {
+        let sample = concat!(
+            "MODEL        1\n",
+            "ATOM      1  N   ALA A   1      11.104  13.207   2.100  1.00 20.00           N  \n",
+            "ATOM      2  CA  ALA A   1      12.560  13.207   2.100  1.00 21.00           C  \n",
+            "ATOM      3  H   ALA A   1      10.500  13.207   2.100  1.00 10.00           H  \n",
+            "HETATM    4  FE  HEM A 200      15.000  15.000   5.000  1.00 15.00          FE  \n",
+            "HETATM    5  C1  LIG A 300      18.000  18.000   6.000  1.00 30.00           C  \n",
+            "HETATM    6  O   HOH A 400      20.000  20.000   7.000  1.00 40.00           O  \n",
+            "ENDMDL\n",
+            "MODEL        2\n",
+            "ATOM      7  CA  GLY A   1      99.000  99.000  99.000  1.00 10.00           C  \n",
+            "ENDMDL\n",
+            "END\n",
+        );
+        let p = Params::default();
+        let (no_lig, with_lig) = read_pdb_pair(sample.as_bytes(), &p).unwrap();
+        let ref_no = read_pdb(sample.as_bytes(), false, &p).unwrap();
+        let ref_yes = read_pdb(sample.as_bytes(), true, &p).unwrap();
+        assert_struct_eq(&no_lig, &ref_no);
+        assert_struct_eq(&with_lig, &ref_yes);
+        assert!(with_lig.atoms.len() > no_lig.atoms.len());
+    }
 }
