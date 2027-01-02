@@ -12,7 +12,7 @@
 
 use crate::alphabet::{K, SYM};
 use crate::bg::Bg;
-use crate::calibrate::{calibrate_hmm, CalibConfig};
+use crate::calibrate::{calibrate_hmm_mt, CalibConfig};
 use crate::hmm::{Hmm, FLAMBDA, FTAU, H_DD, H_DM, H_II, H_IM, H_MD, H_MI, H_MM, MLAMBDA, MMU, UNSET, VLAMBDA, VMU};
 use crate::msa::{msa_digit, Msa};
 use crate::scoremat::set_hmm_composition;
@@ -433,6 +433,20 @@ pub fn build_hmm_from_msa(
     bg: &Bg,
     isa: Isa,
 ) -> Hmm {
+    build_hmm_from_msa_mt(msa, name, desc, cfg, bg, isa, 1)
+}
+
+/// Multi-threaded deterministic variant of `build_hmm_from_msa` (parallelizes E-value calibration
+/// across `threads` when active queries < worker threads).
+pub fn build_hmm_from_msa_mt(
+    msa: &Msa,
+    name: &str,
+    desc: Option<&str>,
+    cfg: &BuildConfig,
+    bg: &Bg,
+    isa: Isa,
+    threads: usize,
+) -> Hmm {
     let nseq = msa.seqs.len();
     assert!(nseq > 0, "cannot build HMM from empty MSA");
 
@@ -679,7 +693,7 @@ pub fn build_hmm_from_msa(
         eff_nseq: eff_nseq as f32,
     };
     set_hmm_composition(&mut hmm);
-    calibrate_hmm(&mut hmm, bg, isa, &cfg.calib);
+    calibrate_hmm_mt(&mut hmm, bg, isa, &cfg.calib, threads);
     hmm
 }
 

@@ -25,6 +25,7 @@ unsafe fn decoding_avx2(om: &FbProfile, oxf: &Omx, pp: &mut Omx) -> Result<(), E
     let px = pp.xmx.as_mut_ptr();
     let pd = pp.dpf.as_mut_ptr() as *mut f32;
     let zero = _mm_setzero_ps();
+    let zero256 = _mm256_setzero_ps();
     for q in 0..qn {
         let o = q * 12;
         _mm_store_ps(pd.add(o), zero);
@@ -41,8 +42,25 @@ unsafe fn decoding_avx2(om: &FbProfile, oxf: &Omx, pp: &mut Omx) -> Result<(), E
         let r = i * stride4;
         let xi = i * NXCELLS;
         let xp = (i - 1) * NXCELLS;
-        let totrv = _mm_set1_ps(scaleproduct * *fx.add(xi + XSCALE));
-        for q in 0..qn {
+        let tot = scaleproduct * *fx.add(xi + XSCALE);
+        let totrv256 = _mm256_set1_ps(tot);
+        let totrv = _mm_set1_ps(tot);
+        // Process 2 consecutive `q` stripes (24 floats = 3x __m256) per iteration:
+        //   v0 = [M_q,     D_q    ] -> blend D_q (hi4 = 0xF0) to 0
+        //   v1 = [I_q,     M_{q+1}] -> both multiplied by totrv256
+        //   v2 = [D_{q+1}, I_{q+1}] -> blend D_{q+1} (lo4 = 0x0F) to 0
+        let mut q = 0usize;
+        while q + 1 < qn {
+            let o = r + q * 12;
+            let v0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(fd.add(o)), _mm256_loadu_ps(pd.add(o))), totrv256);
+            _mm256_storeu_ps(pd.add(o), _mm256_blend_ps(v0, zero256, 0xF0));
+            let v1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(fd.add(o + 8)), _mm256_loadu_ps(pd.add(o + 8))), totrv256);
+            _mm256_storeu_ps(pd.add(o + 8), v1);
+            let v2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(fd.add(o + 16)), _mm256_loadu_ps(pd.add(o + 16))), totrv256);
+            _mm256_storeu_ps(pd.add(o + 16), _mm256_blend_ps(v2, zero256, 0x0F));
+            q += 2;
+        }
+        if q < qn {
             let o = r + q * 12;
             _mm_store_ps(pd.add(o), _mm_mul_ps(_mm_mul_ps(_mm_load_ps(fd.add(o)), _mm_load_ps(pd.add(o))), totrv));
             _mm_store_ps(pd.add(o + 4), zero);

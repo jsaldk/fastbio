@@ -468,8 +468,10 @@ macro_rules! dispatch_nb {
         let t = $t;
         let mut best = 0u8;
         let mut b0 = 0;
+        let mut tiles_left = t.nb.div_ceil($max_nb);
         while b0 < t.nb {
-            let n = (t.nb - b0).min($max_nb);
+            let n = (t.nb - b0).div_ceil(tiles_left);
+            tiles_left -= 1;
             let r = match n {
                 1 => ssv_kernel::<$V, 1>(t, $dsq, $l, b0),
                 2 => ssv_kernel::<$V, 2>(t, $dsq, $l, b0),
