@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import tempfile
 from threading import Event, Lock
+import tracemalloc
 import unittest
 from unittest.mock import patch
 import weakref
@@ -403,6 +404,109 @@ class PdbBatchTests(unittest.TestCase):
                             self.assertIsNone(refs[0]())
                         else:
                             self.fail("expected the second read to fail")
+
+        # Concurrent parser failures (e.g. HETATM fallback required) in load_family_chains
+        # must also drop all decoded payloads before releasing leases, even when the caller
+        # keeps the raised exception and its traceback alive.
+        het_pdb = _sample_pdb(200)[:-4] + b"HETATM  999  CA  MSE A 201       1.000   2.000   3.000  1.00 20.00           C  \nEND\n"
+        het_gz = gzip.compress(het_pdb, mtime=0)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "h1.pdb.gz").write_bytes(het_gz)
+            (d / "h2.pdb.gz").write_bytes(het_gz)
+            for workers in (1, 2):
+                with self.subTest(chains_parser_fail_workers=workers):
+                    cap = len(het_pdb)
+                    budget = DecompressionBudget(max_file_bytes=cap, max_total_bytes=cap * workers)
+                    refs = []
+                    orig_decode = pdb_batch._decode_spec_bytes
+
+                    def tracked_decode(spec, limit, handle):
+                        raw = orig_decode(spec, limit, handle)
+                        tracked = TrackedPayload(raw)
+                        refs.append(weakref.ref(tracked))
+                        return tracked
+
+                    with patch("nextlib.pdb_batch._decode_spec_bytes", new=tracked_decode):
+                        try:
+                            load_family_chains(
+                                d,
+                                allow_gz=True,
+                                workers=workers,
+                                budget=budget,
+                                use_fastgz=False,
+                            )
+                        except FastPdbFallbackRequired as exc:
+                            # Retain exc + traceback in scope while checking live payloads.
+                            self.assertEqual(budget.used, 0)
+                            self.assertGreaterEqual(len(refs), 1)
+                            live = [r() for r in refs if r() is not None]
+                            self.assertEqual(
+                                len(live),
+                                0,
+                                f"retained {sum(len(x) for x in live)} decoded bytes in traceback/futures while budget.used==0",
+                            )
+                            del exc
+                        else:
+                            self.fail("expected FastPdbFallbackRequired on HETATM gzip PDBs")
+
+    def test_native_fastgz_handoff_avoids_double_payload_copy(self):
+        handle = load_fastgz_handle()
+        if handle is None:
+            self.skipTest("libfastgz.so not available")
+        # Native byte-returning path must stream chunks directly into Python without
+        # allocating a full decoded Rust Vec concurrently with a Python copy.
+        self.assertTrue(
+            hasattr(handle._lib, "fastgz_stream_open")
+            and hasattr(handle._lib, "fastgz_stream_read")
+            and hasattr(handle._lib, "fastgz_stream_close"),
+            "libfastgz.so must expose streaming chunk API to avoid 2x payload copy",
+        )
+        big_pdb = _sample_pdb(6000)
+        self.assertGreater(len(big_pdb), 900 * 1024)
+        self.assertLess(len(big_pdb), 1024 * 1024)
+        big_gz = gzip.compress(big_pdb, mtime=0)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "big.pdb.gz"
+            p.write_bytes(big_gz)
+            cap = 1024 * 1024
+            budget = DecompressionBudget(max_file_bytes=cap, max_total_bytes=cap)
+            # Ensure decompress_file never invokes the old 2x-copy full-Vec FFI entry point
+            # and stays strictly near 1x payload peak in Python tracemalloc (no double copy).
+            tracemalloc.start()
+            try:
+                with patch.object(
+                    handle._lib,
+                    "fastgz_decompress_file_bounded",
+                    side_effect=AssertionError("must not use 2x-copy fastgz_decompress_file_bounded"),
+                ):
+                    out = read_pdb_bytes_bounded(
+                        discover_family_pdbs(td, allow_gz=True)[0],
+                        budget=budget,
+                        use_fastgz=True,
+                    )
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(out, big_pdb)
+            self.assertLess(
+                peak,
+                len(big_pdb) + 256 * 1024,
+                f"native handoff peaked at {peak} B for {len(big_pdb)} B payload (>= 1x + 256 KiB)",
+            )
+            self.assertEqual(budget.used, 0)
+            self.assertLessEqual(budget.peak_used, cap)
+
+            # Streaming & atomic byte-batch APIs also work with exact parity via streaming handoff.
+            b_iter = DecompressionBudget(max_file_bytes=cap, max_total_bytes=cap)
+            streamed = list(iter_pdb_batch_bytes(td, allow_gz=True, workers=2, budget=b_iter, use_fastgz=True))
+            self.assertEqual(streamed, [("big", big_pdb)])
+            self.assertEqual(b_iter.used, 0)
+
+            b_atom = DecompressionBudget(max_file_bytes=cap, max_total_bytes=cap)
+            loaded = load_pdb_batch_bytes(td, allow_gz=True, workers=2, budget=b_atom, use_fastgz=True)
+            self.assertEqual(loaded, [("big", big_pdb)])
+            self.assertEqual(b_atom.used, 0)
 
     def test_running_worker_keeps_lease_until_joined(self):
         class Payload(bytearray):
