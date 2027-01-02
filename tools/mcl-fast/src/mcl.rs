@@ -294,7 +294,11 @@ fn prune_inflate_from_split(
         tmp_v.extend_from_slice(kept_v);
         tmp_r.extend_from_slice(pruned_r);
         tmp_v.extend_from_slice(pruned_v);
-    } else if front >= recover_num {
+    } else if front == recover_num {
+        // All kept entries fit. The first excluded index would be past the slice.
+        use_kept_r = true;
+        tmp_v.extend_from_slice(kept_v);
+    } else if front > recover_num {
         if recover_num > 0 {
             sort_keys.clear();
             sort_keys.reserve(front);

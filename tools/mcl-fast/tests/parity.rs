@@ -1,6 +1,8 @@
 use mcl_fast::cli::{parse_args, MclConfig, OverlapMode, SortMode};
 use mcl_fast::cluster::write_clusters;
 use mcl_fast::execute_mcl;
+use mcl_fast::matrix::CscMatrix;
+use mcl_fast::mcl::run_mcl;
 use mcl_fast::transform::TransformSpec;
 use std::collections::HashSet;
 use std::fs;
@@ -30,6 +32,35 @@ fn two_cliques_abc() -> String {
     }
     s.push_str("A4\tB0\t0.1\n");
     s
+}
+
+#[test]
+fn recovery_at_exact_kept_count() {
+    // Column 0 sends 84% of its mass to 1400 rows above the default cutoff.
+    // The remaining rows fall below it. Self-loops preserve this split on expansion.
+    let mut m = CscMatrix::empty(3401);
+    for row in 1..=3400 {
+        m.row_idx.push(row);
+        m.vals.push(if row <= 1400 { 0.0006 } else { 0.00008 });
+    }
+    m.col_ptr[1] = m.nnz();
+    for j in 1..m.n {
+        m.row_idx.push(j as u32);
+        m.vals.push(1.0);
+        m.col_ptr[j + 1] = m.nnz();
+    }
+
+    for recover_num in [1399, 1400, 1401] {
+        let cfg = MclConfig {
+            max_iters: 1,
+            recover_num,
+            ..Default::default()
+        };
+        let (out, _) = run_mcl(m.clone(), &cfg);
+        let (rows, vals) = out.col(0);
+        assert!(rows.iter().copied().eq(1..=recover_num as u32));
+        assert!((vals.iter().map(|&v| v as f64).sum::<f64>() - 1.0).abs() < 1e-6);
+    }
 }
 
 #[test]
