@@ -1,5 +1,8 @@
 use crate::cuda_loader::{CudaBackend, FamsaDpTaskDesc};
-use crate::lcs::famsa_cpu_dp_dot_row;
+use crate::lcs::{
+    famsa_cpu_dp_dot_row, famsa_cpu_dp_row_profprof, famsa_cpu_dp_row_seqprof,
+    famsa_cpu_dp_row_seqseq,
+};
 use crate::params::{
     Params, GAP_EXT, GAP_OPEN, GAP_SYM, GAP_TERM_EXT, GAP_TERM_OPEN, NO_AMINOACIDS,
     NO_AMINOACIDS_AND_GAPS, NO_SYMBOLS, SCORE_INF,
@@ -7,6 +10,9 @@ use crate::params::{
 use crate::sequence::{GappedSeq, Sequence};
 use crate::tree::TreeStructure;
 use rayon::prelude::*;
+
+mod batches;
+mod wavefront;
 
 pub const DIR_D: u8 = 0;
 pub const DIR_H: u8 = 1;
@@ -114,10 +120,12 @@ impl Profile {
     }
 
     pub fn count_non_zeros(&self) -> usize {
+        // Match FAMSA 2.5.2 CProfileValues<counter_t, NO_SYMBOLS>::get_num_of_non_zeros()
+        // which counts all 32 entries including GAP_SYM (index 30).
         let mut nnz = 0usize;
         for col in 1..=self.width {
             let c = &self.counters[col];
-            for &v in c.iter().take(NO_AMINOACIDS_AND_GAPS) {
+            for &v in c.iter() {
                 if v != 0 {
                     nnz += 1;
                 }
@@ -179,23 +187,6 @@ pub fn compute_scores_from_counters(
         s_col[GAP_TERM_EXT] = tot_n_sym * params.gap_term_ext;
     }
     scores
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct DpElem {
-    d: i64,
-    h: i64,
-    v: i64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct GapCorr {
-    start_open: i64,
-    start_ext: i64,
-    start_term_open: i64,
-    start_term_ext: i64,
-    cont_ext: i64,
-    cont_term_ext: i64,
 }
 
 #[inline]
@@ -290,16 +281,24 @@ pub fn find_row_ranges(
 #[derive(Default)]
 pub struct DpScratch {
     pub dp_mat: Vec<u8>,
-    pub prev_row: Vec<DpElem>,
-    pub curr_row: Vec<DpElem>,
+    pub prev_d: Vec<i64>,
+    pub prev_h: Vec<i64>,
+    pub prev_v: Vec<i64>,
+    pub curr_d: Vec<i64>,
+    pub curr_h: Vec<i64>,
+    pub curr_v: Vec<i64>,
     pub s2_soa: Vec<i64>,
     pub t_row: Vec<i64>,
+    pub p2_n_sym: Vec<i64>,
     pub p2_gap_open: Vec<i64>,
     pub p2_gap_ext: Vec<i64>,
     pub p2_gap_term_open: Vec<i64>,
     pub p2_gap_term_ext: Vec<i64>,
-    gap_corr2: Vec<GapCorr>,
+    pub v_gap_start: Vec<i64>,
+    pub v_gap_cont: Vec<i64>,
     pub gaps_p2_change: Vec<i64>,
+    pub seq1_syms: Vec<u8>,
+    pub seq2_syms: Vec<u8>,
     pub row_ranges: Vec<(usize, usize)>,
 }
 
@@ -340,6 +339,87 @@ pub fn align_two_profiles(
     (merged, path, swap_order)
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dp_cell_edge(
+    prev_d: &[i64],
+    prev_h: &[i64],
+    prev_v: &[i64],
+    curr_d: &mut [i64],
+    curr_h: &mut [i64],
+    curr_v: &mut [i64],
+    j: usize,
+    t: i64,
+    delta_t: i64,
+    g2_delta: i64,
+    gap_corr_h: i64,
+    cont_h: i64,
+    gap_corr_v: i64,
+    cont_v: i64,
+    dp_cell: &mut u8,
+) {
+    let pd = prev_d[j - 1];
+    let th = prev_h[j - 1] + delta_t;
+    let tv = prev_v[j - 1] + g2_delta;
+    let (best_d, dir_d) = if pd > th && pd > tv {
+        (pd + t, DIR_D)
+    } else if th > tv {
+        (th + t, DIR_H)
+    } else {
+        (tv + t, DIR_V)
+    };
+    curr_d[j] = best_d;
+
+    let hd = curr_d[j - 1] + gap_corr_h;
+    let hh = curr_h[j - 1] + cont_h;
+    let (best_h, dir_h) = if hd > hh {
+        (hd, DIR_D)
+    } else {
+        (hh, DIR_H)
+    };
+    curr_h[j] = best_h;
+
+    let vd = prev_d[j] + gap_corr_v;
+    let vv = prev_v[j] + cont_v;
+    let (best_v, dir_v) = if vd > vv {
+        (vd, DIR_D)
+    } else {
+        (vv, DIR_V)
+    };
+    curr_v[j] = best_v;
+
+    *dp_cell = dir_d | (dir_h << 2) | (dir_v << 4);
+}
+
+fn detect_single_ungapped(p1: &Profile, out_syms: &mut Vec<u8>) -> bool {
+    if p1.n_seqs != 1 {
+        return false;
+    }
+    let w1 = p1.width;
+    out_syms.clear();
+    out_syms.reserve(w1);
+    for i in 1..=w1 {
+        let c = &p1.counters[i];
+        if (c[GAP_OPEN] | c[GAP_EXT] | c[GAP_TERM_OPEN] | c[GAP_TERM_EXT]) != 0 {
+            return false;
+        }
+        let mut found = u8::MAX;
+        for (k, &v) in c.iter().enumerate().take(NO_AMINOACIDS) {
+            if v != 0 {
+                if v != 1 || found != u8::MAX {
+                    return false;
+                }
+                found = k as u8;
+            }
+        }
+        if found == u8::MAX {
+            return false;
+        }
+        out_syms.push(found);
+    }
+    true
+}
+
 fn align_prof_prof_ordered(
     p1: &Profile,
     p2: &Profile,
@@ -348,6 +428,30 @@ fn align_prof_prof_ordered(
     col_map2: Option<&[i32]>,
     scratch: &mut DpScratch,
 ) -> (Profile, Vec<u8>) {
+    let (path, total_score) = align_prof_prof_path(p1, p2, params, col_map1, col_map2, scratch);
+    let merged = construct_merged_profile(p1, p2, &path, total_score, params);
+    (merged, path)
+}
+
+fn align_prof_prof_owned(
+    p1: Profile,
+    p2: Profile,
+    params: &Params,
+    scratch: &mut DpScratch,
+) -> (Profile, Vec<u8>) {
+    let (path, total_score) = align_prof_prof_path(&p1, &p2, params, None, None, scratch);
+    let merged = construct_merged_profile_in_place(&p1, p2, &path, total_score, params);
+    (merged, path)
+}
+
+fn align_prof_prof_path(
+    p1: &Profile,
+    p2: &Profile,
+    params: &Params,
+    col_map1: Option<&[i32]>,
+    col_map2: Option<&[i32]>,
+    scratch: &mut DpScratch,
+) -> (Vec<u8>, i64) {
     let w1 = p1.width;
     let w2 = p2.width;
     let card1 = p1.n_seqs as i64;
@@ -360,13 +464,213 @@ fn align_prof_prof_ordered(
     let stride = w2 + 1;
     let mat_len = (w1 + 1) * stride;
     scratch.dp_mat.resize(mat_len, 0);
-    // Boundary rows/cols are written explicitly; interior cells are overwritten completely
-    scratch.prev_row.resize(stride, DpElem::default());
-    scratch.curr_row.resize(stride, DpElem::default());
+    scratch.prev_d.resize(stride, 0);
+    scratch.prev_h.resize(stride, 0);
+    scratch.prev_v.resize(stride, 0);
+    scratch.curr_d.resize(stride, 0);
+    scratch.curr_h.resize(stride, 0);
+    scratch.curr_v.resize(stride, 0);
 
-    // Pre-transpose p2.scores into unit-stride SoA [30][w2+1] for AVX-512/AVX2 row dot products
-    let use_soa = w2 >= 32;
-    if use_soa {
+    let is_guided = col_map1.is_some() && col_map2.is_some();
+    if is_guided {
+        scratch.row_ranges =
+            find_row_ranges(col_map1.unwrap(), col_map2.unwrap(), params.guided_alignment_radius);
+    }
+
+    let p1_ungapped = detect_single_ungapped(p1, &mut scratch.seq1_syms);
+    let is_seq_seq = p1_ungapped && detect_single_ungapped(p2, &mut scratch.seq2_syms);
+    let is_seq_prof = !is_guided && p1_ungapped;
+
+    if is_seq_seq {
+        let sm = params.matrix_type.table();
+        let dp_mat = &mut scratch.dp_mat;
+        let prev_d = &mut scratch.prev_d;
+        let prev_h = &mut scratch.prev_h;
+        let prev_v = &mut scratch.prev_v;
+        let curr_d = &mut scratch.curr_d;
+        let curr_h = &mut scratch.curr_h;
+        let curr_v = &mut scratch.curr_v;
+        let seq1_syms = &scratch.seq1_syms;
+        let seq2_syms = &scratch.seq2_syms;
+
+        prev_d[0] = 0;
+        prev_h[0] = -SCORE_INF;
+        prev_v[0] = -SCORE_INF;
+        dp_mat[0] = 0;
+        if w2 >= 1 {
+            prev_d[1] = -SCORE_INF;
+            prev_h[1] = gap_term_open;
+            prev_v[1] = -SCORE_INF;
+            dp_mat[1] = DIR_H | (DIR_H << 2) | (DIR_H << 4);
+        }
+        for j in 2..=w2 {
+            prev_d[j] = -SCORE_INF;
+            prev_h[j] = prev_h[j - 1] + gap_term_ext;
+            prev_v[j] = -SCORE_INF;
+            dp_mat[j] = DIR_H | (DIR_H << 2) | (DIR_H << 4);
+        }
+        if w2 >= 1 {
+            prev_h[w2] = -SCORE_INF;
+        }
+
+        for i in 1..=w1 {
+            curr_d[0] = -SCORE_INF;
+            curr_h[0] = -SCORE_INF;
+            let row_off = i * stride;
+            let dp_row = &mut dp_mat[row_off..row_off + stride];
+            dp_row[0] = DIR_V | (DIR_V << 2) | (DIR_V << 4);
+            curr_v[0] = if i < w1 {
+                prev_d[0].max(prev_v[0]) + if i == 1 { gap_term_open } else { gap_term_ext }
+            } else {
+                -SCORE_INF
+            };
+
+            let score_row = &sm[seq1_syms[i - 1] as usize];
+            let (h_go, h_ge) = if i < w1 {
+                (gap_open, gap_ext)
+            } else {
+                (gap_term_open, gap_term_ext)
+            };
+
+            if w2 >= 2 {
+                unsafe {
+                    famsa_cpu_dp_row_seqseq(
+                        prev_d.as_ptr(),
+                        prev_h.as_ptr(),
+                        prev_v.as_ptr(),
+                        curr_d.as_mut_ptr(),
+                        curr_h.as_mut_ptr(),
+                        curr_v.as_mut_ptr(),
+                        score_row.as_ptr(),
+                        seq2_syms.as_ptr(),
+                        h_go,
+                        h_ge,
+                        gap_open,
+                        gap_ext,
+                        1,
+                        (w2 - 1) as u32,
+                        dp_row.as_mut_ptr(),
+                    );
+                }
+            }
+            if w2 >= 1 {
+                // Terminal column j == w2 uses terminal V gap penalties.
+                unsafe {
+                    famsa_cpu_dp_row_seqseq(
+                        prev_d.as_ptr(),
+                        prev_h.as_ptr(),
+                        prev_v.as_ptr(),
+                        curr_d.as_mut_ptr(),
+                        curr_h.as_mut_ptr(),
+                        curr_v.as_mut_ptr(),
+                        score_row.as_ptr(),
+                        seq2_syms.as_ptr(),
+                        h_go,
+                        h_ge,
+                        gap_term_open,
+                        gap_term_ext,
+                        w2 as u32,
+                        w2 as u32,
+                        dp_row.as_mut_ptr(),
+                    );
+                }
+            }
+
+            std::mem::swap(prev_d, curr_d);
+            std::mem::swap(prev_h, curr_h);
+            std::mem::swap(prev_v, curr_v);
+        }
+
+        let (last_d, last_h, last_v) = (prev_d[w2], prev_h[w2], prev_v[w2]);
+        let (mut dir, total_score) = if last_d >= last_h && last_d >= last_v {
+            (DIR_D, last_d)
+        } else if last_h > last_v {
+            (DIR_H, last_h)
+        } else {
+            (DIR_V, last_v)
+        };
+
+        let mut rev_path: Vec<u8> = Vec::with_capacity(w1 + w2);
+        let mut ii = w1;
+        let mut jj = w2;
+        while ii > 0 || jj > 0 {
+            rev_path.push(dir);
+            let cell = dp_mat[ii * stride + jj];
+            match dir {
+                DIR_D => {
+                    dir = cell & 0x03;
+                    ii -= 1;
+                    jj -= 1;
+                }
+                DIR_H => {
+                    dir = (cell >> 2) & 0x03;
+                    jj -= 1;
+                }
+                DIR_V => {
+                    dir = (cell >> 4) & 0x03;
+                    ii -= 1;
+                }
+                _ => unreachable!(),
+            }
+        }
+        rev_path.reverse();
+        return (rev_path, total_score);
+    }
+
+    // Precompute factorized column-2 gap costs once for the whole DP
+    scratch.p2_n_sym.resize(stride, 0);
+    scratch.v_gap_start.resize(stride, 0);
+    scratch.v_gap_cont.resize(stride, 0);
+    scratch.gaps_p2_change.resize(stride, 0);
+    if is_seq_prof {
+        scratch.p2_gap_open.resize(stride, 0);
+        scratch.p2_gap_ext.resize(stride, 0);
+        scratch.p2_gap_term_open.resize(stride, 0);
+        scratch.p2_gap_term_ext.resize(stride, 0);
+        for j in 0..=w2 {
+            scratch.p2_gap_open[j] = p2.scores[j][GAP_OPEN];
+            scratch.p2_gap_ext[j] = p2.scores[j][GAP_EXT];
+            scratch.p2_gap_term_open[j] = p2.scores[j][GAP_TERM_OPEN];
+            scratch.p2_gap_term_ext[j] = p2.scores[j][GAP_TERM_EXT];
+        }
+    }
+
+    for j in 1..=w2 {
+        let c2 = &p2.counters[j];
+        let mut n_sym = 0i64;
+        for &v in c2.iter().take(NO_AMINOACIDS) {
+            n_sym += v as i64;
+        }
+        scratch.p2_n_sym[j] = n_sym;
+        let (so, se, sto, ste) = dp_gap_start(j, w2, p2.n_seqs, p2);
+        let (ce, cte) = dp_gap_cont(j, w2, p2.n_seqs, p2);
+        scratch.v_gap_start[j] =
+            gap_open * so + gap_ext * se + gap_term_open * sto + gap_term_ext * ste;
+        scratch.v_gap_cont[j] = gap_ext * ce + gap_term_ext * cte;
+        let n_chg = c2[GAP_OPEN] as i64;
+        let n_tchg = c2[GAP_TERM_OPEN] as i64;
+        scratch.gaps_p2_change[j] =
+            n_chg * (gap_ext - gap_open) + n_tchg * (gap_term_ext - gap_term_open);
+    }
+
+    // Pre-transpose p2.scores into unit-stride SoA for SIMD dot products / direct seq-prof loads
+    let use_soa = is_seq_prof || w2 >= 8;
+    if is_seq_prof {
+        let mut used_mask = 0u32;
+        for &sym in &scratch.seq1_syms {
+            used_mask |= 1u32 << sym;
+        }
+        scratch.s2_soa.resize(NO_AMINOACIDS * stride, 0);
+        let mut m = used_mask;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let dst = &mut scratch.s2_soa[k * stride..k * stride + stride];
+            for j in 1..=w2 {
+                dst[j] = p2.scores[j][k];
+            }
+        }
+    } else if use_soa {
         scratch.s2_soa.resize(NO_AMINOACIDS_AND_GAPS * stride, 0);
         scratch.t_row.resize(stride, 0);
         for j in 1..=w2 {
@@ -375,267 +679,274 @@ fn align_prof_prof_ordered(
                 scratch.s2_soa[k * stride + j] = val;
             }
         }
-    }
-
-    let is_guided = col_map1.is_some() && col_map2.is_some();
-    if is_guided {
-        scratch.row_ranges =
-            find_row_ranges(col_map1.unwrap(), col_map2.unwrap(), params.guided_alignment_radius);
-    }
-
-    // Reuse profile2 gap score and correction buffers across merges
-    scratch.p2_gap_open.resize(w2 + 1, 0);
-    scratch.p2_gap_ext.resize(w2 + 1, 0);
-    scratch.p2_gap_term_open.resize(w2 + 1, 0);
-    scratch.p2_gap_term_ext.resize(w2 + 1, 0);
-    scratch.gap_corr2.resize(w2 + 1, GapCorr::default());
-    scratch.gaps_p2_change.resize(w2 + 1, 0);
-
-    for j in 0..=w2 {
-        scratch.p2_gap_open[j] = p2.scores[j][GAP_OPEN];
-        scratch.p2_gap_ext[j] = p2.scores[j][GAP_EXT];
-        scratch.p2_gap_term_open[j] = p2.scores[j][GAP_TERM_OPEN];
-        scratch.p2_gap_term_ext[j] = p2.scores[j][GAP_TERM_EXT];
-    }
-
-    for j in 1..=w2 {
-        let (so, se, sto, ste) = dp_gap_start(j, w2, p2.n_seqs, p2);
-        let (ce, cte) = dp_gap_cont(j, w2, p2.n_seqs, p2);
-        scratch.gap_corr2[j] = GapCorr {
-            start_open: so,
-            start_ext: se,
-            start_term_open: sto,
-            start_term_ext: ste,
-            cont_ext: ce,
-            cont_term_ext: cte,
-        };
-        let n_chg = p2.counters[j][GAP_OPEN] as i64;
-        let n_tchg = p2.counters[j][GAP_TERM_OPEN] as i64;
-        scratch.gaps_p2_change[j] =
-            n_chg * (gap_ext - gap_open) + n_tchg * (gap_term_ext - gap_term_open);
+    } else {
+        scratch.t_row.resize(stride, 0);
     }
 
     let dp_mat = &mut scratch.dp_mat;
-    let prev_row = &mut scratch.prev_row;
-    let curr_row = &mut scratch.curr_row;
+    let prev_d = &mut scratch.prev_d;
+    let prev_h = &mut scratch.prev_h;
+    let prev_v = &mut scratch.prev_v;
+    let curr_d = &mut scratch.curr_d;
+    let curr_h = &mut scratch.curr_h;
+    let curr_v = &mut scratch.curr_v;
     let s2_soa = &scratch.s2_soa;
     let t_row = &mut scratch.t_row;
     let row_ranges = &scratch.row_ranges;
+    let p2_n_sym = &scratch.p2_n_sym;
     let p2_gap_open = &scratch.p2_gap_open;
     let p2_gap_ext = &scratch.p2_gap_ext;
     let p2_gap_term_open = &scratch.p2_gap_term_open;
     let p2_gap_term_ext = &scratch.p2_gap_term_ext;
-    let gap_corr2 = &scratch.gap_corr2;
+    let v_gap_start = &scratch.v_gap_start;
+    let v_gap_cont = &scratch.v_gap_cont;
     let gaps_p2_change = &scratch.gaps_p2_change;
+    let seq1_syms = &scratch.seq1_syms;
 
     // Row 0 boundary
-    prev_row[0] = DpElem { d: 0, h: -SCORE_INF, v: -SCORE_INF };
+    prev_d[0] = 0;
+    prev_h[0] = -SCORE_INF;
+    prev_v[0] = -SCORE_INF;
     dp_mat[0] = 0;
     if w2 >= 1 {
-        prev_row[1] = DpElem {
-            d: -SCORE_INF,
-            h: p2_gap_term_open[1] * card1,
-            v: -SCORE_INF,
-        };
+        prev_d[1] = -SCORE_INF;
+        prev_h[1] = p2.scores[1][GAP_TERM_OPEN] * card1;
+        prev_v[1] = -SCORE_INF;
         dp_mat[1] = DIR_H | (DIR_H << 2) | (DIR_H << 4);
     }
     for j in 2..=w2 {
-        prev_row[j] = DpElem {
-            d: -SCORE_INF,
-            h: prev_row[j - 1].h + p2_gap_term_ext[j] * card1,
-            v: -SCORE_INF,
-        };
+        prev_d[j] = -SCORE_INF;
+        prev_h[j] = prev_h[j - 1] + p2.scores[j][GAP_TERM_EXT] * card1;
+        prev_v[j] = -SCORE_INF;
         dp_mat[j] = DIR_H | (DIR_H << 2) | (DIR_H << 4);
     }
     if w2 >= 1 {
-        prev_row[w2].h = -SCORE_INF;
+        prev_h[w2] = -SCORE_INF;
     }
 
-    let mut col1_syms = [0u32; 32];
-    let mut col1_cnts = [0i64; 32];
+    if is_seq_prof {
+        let p1_gto_card2 = gap_term_open * card2;
+        let p1_gte_card2 = gap_term_ext * card2;
+        for i in 1..=w1 {
+            curr_d[0] = -SCORE_INF;
+            curr_h[0] = -SCORE_INF;
+            let row_off = i * stride;
+            let dp_row = &mut dp_mat[row_off..row_off + stride];
+            dp_row[0] = DIR_V | (DIR_V << 2) | (DIR_V << 4);
+            curr_v[0] = if i < w1 {
+                prev_d[0].max(prev_v[0]) + if i == 1 { p1_gto_card2 } else { p1_gte_card2 }
+            } else {
+                -SCORE_INF
+            };
 
-    for i in 1..=w1 {
-        let p1_go = p1.scores[i][GAP_OPEN];
-        let p1_gto = p1.scores[i][GAP_TERM_OPEN];
-        let p1_ge = p1.scores[i][GAP_EXT];
-        let p1_gte = p1.scores[i][GAP_TERM_EXT];
+            let sym = seq1_syms[i - 1] as usize;
+            let t_slice = &s2_soa[sym * stride..sym * stride + stride];
+            let (h_start_slice, h_cont_slice): (&[i64], &[i64]) = if i < w1 {
+                (p2_gap_open, p2_gap_ext)
+            } else {
+                (p2_gap_term_open, p2_gap_term_ext)
+            };
 
-        curr_row[0].d = -SCORE_INF;
-        curr_row[0].h = -SCORE_INF;
-        let row_off = i * stride;
-        dp_mat[row_off] = DIR_V | (DIR_V << 2) | (DIR_V << 4);
-
-        let (r_lo, r_hi_raw) = if is_guided { row_ranges[i] } else { (0, w2) };
-        let r_hi = r_hi_raw.min(w2);
-        if r_lo > 0 {
-            curr_row[r_lo - 1] = DpElem { d: -SCORE_INF, h: -SCORE_INF, v: -SCORE_INF };
-        }
-
-        if i < w1 {
-            let prev0 = prev_row[0].d.max(prev_row[0].v);
-            curr_row[0].v = prev0 + if i == 1 { p1_gto } else { p1_gte } * card2;
-            if is_guided {
-                let next_hi = row_ranges[i + 1].1.min(w2);
-                for cell in curr_row.iter_mut().take(next_hi + 1).skip(r_hi + 1) {
-                    *cell = DpElem { d: -SCORE_INF, h: -SCORE_INF, v: -SCORE_INF };
+            if i == 1 {
+                for j in 1..=w2 {
+                    dp_cell_edge(
+                        prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+                        j, t_slice[j], 0, gaps_p2_change[j],
+                        h_start_slice[j], h_cont_slice[j],
+                        v_gap_start[j], v_gap_cont[j],
+                        &mut dp_row[j],
+                    );
+                }
+            } else if w2 >= 1 {
+                dp_cell_edge(
+                    prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+                    1, t_slice[1], 0, gaps_p2_change[1],
+                    h_start_slice[1], h_cont_slice[1],
+                    v_gap_start[1], v_gap_cont[1],
+                    &mut dp_row[1],
+                );
+                if w2 >= 2 {
+                    unsafe {
+                        famsa_cpu_dp_row_seqprof(
+                            prev_d.as_ptr(),
+                            prev_h.as_ptr(),
+                            prev_v.as_ptr(),
+                            curr_d.as_mut_ptr(),
+                            curr_h.as_mut_ptr(),
+                            curr_v.as_mut_ptr(),
+                            t_slice.as_ptr(),
+                            gaps_p2_change.as_ptr(),
+                            h_start_slice.as_ptr(),
+                            h_cont_slice.as_ptr(),
+                            v_gap_start.as_ptr(),
+                            v_gap_cont.as_ptr(),
+                            2,
+                            w2 as u32,
+                            dp_row.as_mut_ptr(),
+                        );
+                    }
                 }
             }
-        } else {
-            curr_row[0].v = -SCORE_INF;
+
+            std::mem::swap(prev_d, curr_d);
+            std::mem::swap(prev_h, curr_h);
+            std::mem::swap(prev_v, curr_v);
         }
-
-        // Sparse non-zeros in column i of profile1
-        let mut col1_size = 0usize;
-        let mut col1_n_non_gaps = 0i64;
-        let c1 = &p1.counters[i];
-        for (k, &raw_cnt) in c1.iter().enumerate().take(NO_AMINOACIDS_AND_GAPS) {
-            let cnt = raw_cnt as i64;
-            if cnt != 0 {
-                col1_syms[col1_size] = k as u32;
-                col1_cnts[col1_size] = cnt;
-                col1_size += 1;
-                if k < NO_AMINOACIDS {
-                    col1_n_non_gaps += cnt;
-                }
-            }
-        }
-
-        let (p1_so, p1_se, p1_sto, p1_ste) = dp_gap_start(i, w1, p1.n_seqs, p1);
-        let (p1_ce, p1_cte) = dp_gap_cont(i, w1, p1.n_seqs, p1);
-        let n_chg1 = c1[GAP_OPEN] as i64;
-        let n_tchg1 = c1[GAP_TERM_OPEN] as i64;
-        let has_chg1 = (n_chg1 | n_tchg1) != 0;
-
-        let j_start = r_lo.max(1);
+    } else {
+        let mut col1_syms = [0u32; 32];
+        let mut col1_cnts = [0i64; 32];
         let p2_scores = &p2.scores;
 
-        if use_soa && j_start <= r_hi {
-            unsafe {
-                famsa_cpu_dp_dot_row(
-                    s2_soa.as_ptr(),
-                    stride as u32,
-                    col1_syms.as_ptr(),
-                    col1_cnts.as_ptr(),
-                    col1_size as u32,
-                    j_start as u32,
-                    r_hi as u32,
-                    t_row.as_mut_ptr(),
-                );
+        for i in 1..=w1 {
+            let p1_gto = p1.scores[i][GAP_TERM_OPEN];
+            let p1_gte = p1.scores[i][GAP_TERM_EXT];
+
+            curr_d[0] = -SCORE_INF;
+            curr_h[0] = -SCORE_INF;
+            let row_off = i * stride;
+            let dp_row = &mut dp_mat[row_off..row_off + stride];
+            dp_row[0] = DIR_V | (DIR_V << 2) | (DIR_V << 4);
+
+            let (r_lo, r_hi_raw) = if is_guided { row_ranges[i] } else { (0, w2) };
+            let r_hi = r_hi_raw.min(w2);
+            if r_lo > 0 {
+                curr_d[r_lo - 1] = -SCORE_INF;
+                curr_h[r_lo - 1] = -SCORE_INF;
+                curr_v[r_lo - 1] = -SCORE_INF;
             }
-        }
 
-        for j in j_start..=r_hi {
-            let s2 = &p2_scores[j];
-
-            let t: i64 = if use_soa {
-                t_row[j]
+            if i < w1 {
+                let prev0 = prev_d[0].max(prev_v[0]);
+                curr_v[0] = prev0 + if i == 1 { p1_gto } else { p1_gte } * card2;
+                if is_guided {
+                    let next_hi = row_ranges[i + 1].1.min(w2);
+                    for j in (r_hi + 1)..=next_hi {
+                        curr_d[j] = -SCORE_INF;
+                        curr_h[j] = -SCORE_INF;
+                        curr_v[j] = -SCORE_INF;
+                    }
+                }
             } else {
-                match col1_size {
-                    1 => col1_cnts[0] * s2[col1_syms[0] as usize],
-                    2 => {
-                        col1_cnts[0] * s2[col1_syms[0] as usize]
-                            + col1_cnts[1] * s2[col1_syms[1] as usize]
+                curr_v[0] = -SCORE_INF;
+            }
+
+            // Sparse non-zeros in column i of profile1
+            let mut col1_size = 0usize;
+            let mut col1_n_non_gaps = 0i64;
+            let c1 = &p1.counters[i];
+            for (k, &raw_cnt) in c1.iter().enumerate().take(NO_AMINOACIDS_AND_GAPS) {
+                let cnt = raw_cnt as i64;
+                if cnt != 0 {
+                    col1_syms[col1_size] = k as u32;
+                    col1_cnts[col1_size] = cnt;
+                    col1_size += 1;
+                    if k < NO_AMINOACIDS {
+                        col1_n_non_gaps += cnt;
                     }
-                    3 => {
-                        col1_cnts[0] * s2[col1_syms[0] as usize]
-                            + col1_cnts[1] * s2[col1_syms[1] as usize]
-                            + col1_cnts[2] * s2[col1_syms[2] as usize]
+                }
+            }
+
+            let (p1_so, p1_se, p1_sto, p1_ste) = dp_gap_start(i, w1, p1.n_seqs, p1);
+            let (p1_ce, p1_cte) = dp_gap_cont(i, w1, p1.n_seqs, p1);
+            let n_chg1 = c1[GAP_OPEN] as i64;
+            let n_tchg1 = c1[GAP_TERM_OPEN] as i64;
+            let row_delta_t =
+                n_chg1 * (gap_ext - gap_open) + n_tchg1 * (gap_term_ext - gap_term_open);
+            let row_h_start =
+                gap_open * p1_so + gap_ext * p1_se + gap_term_open * p1_sto + gap_term_ext * p1_ste;
+            let row_h_cont = gap_ext * p1_ce + gap_term_ext * p1_cte;
+
+            let j_start = r_lo.max(1);
+            if j_start <= r_hi {
+                if use_soa {
+                    unsafe {
+                        famsa_cpu_dp_dot_row(
+                            s2_soa.as_ptr(),
+                            stride as u32,
+                            col1_syms.as_ptr(),
+                            col1_cnts.as_ptr(),
+                            col1_size as u32,
+                            j_start as u32,
+                            r_hi as u32,
+                            t_row.as_mut_ptr(),
+                        );
                     }
-                    0 => 0,
-                    _ => {
+                } else {
+                    for (j, slot) in t_row.iter_mut().enumerate().take(r_hi + 1).skip(j_start) {
+                        let s2 = &p2_scores[j];
                         let mut acc = 0i64;
                         for k in 0..col1_size {
                             acc += col1_cnts[k] * s2[col1_syms[k] as usize];
                         }
-                        acc
+                        *slot = acc;
                     }
                 }
-            };
 
-            // D state
-            let pv = prev_row[j - 1];
-            let td = pv.d + t;
-            let th = if has_chg1 {
-                let delta_t = n_chg1 * (s2[GAP_EXT] - s2[GAP_OPEN])
-                    + n_tchg1 * (s2[GAP_TERM_EXT] - s2[GAP_TERM_OPEN]);
-                pv.h + t + delta_t
-            } else {
-                pv.h + t
-            };
-            let tv = pv.v + t + gaps_p2_change[j] * col1_n_non_gaps;
-
-            let (best_d, dir_d) = if td > th && td > tv {
-                (td, DIR_D)
-            } else if th > tv {
-                (th, DIR_H)
-            } else {
-                (tv, DIR_V)
-            };
-            curr_row[j].d = best_d;
-
-            // H state (gap in profile 1)
-            let left = curr_row[j - 1];
-            let gap_corr_h = p2_gap_open[j] * p1_so
-                + p2_gap_ext[j] * p1_se
-                + p2_gap_term_open[j] * p1_sto
-                + p2_gap_term_ext[j] * p1_ste;
-            let hd = left.d + gap_corr_h;
-            let hh = left.h + p2_gap_ext[j] * p1_ce + p2_gap_term_ext[j] * p1_cte;
-            let (best_h, dir_h) = if i > 1 && j > 1 {
-                let hv = left.v + gap_corr_h;
-                if hd > hh && hd > hv {
-                    (hd, DIR_D)
-                } else if hv > hh {
-                    (hv, DIR_V)
+                if i == 1 {
+                    for j in j_start..=r_hi {
+                        let n2 = p2_n_sym[j];
+                        dp_cell_edge(
+                            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+                            j, t_row[j], n2 * row_delta_t, gaps_p2_change[j] * col1_n_non_gaps,
+                            n2 * row_h_start, n2 * row_h_cont,
+                            v_gap_start[j] * col1_n_non_gaps, v_gap_cont[j] * col1_n_non_gaps,
+                            &mut dp_row[j],
+                        );
+                    }
                 } else {
-                    (hh, DIR_H)
+                    let mut simd_start = j_start;
+                    if j_start == 1 {
+                        let n2 = p2_n_sym[1];
+                        dp_cell_edge(
+                            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+                            1, t_row[1], n2 * row_delta_t, gaps_p2_change[1] * col1_n_non_gaps,
+                            n2 * row_h_start, n2 * row_h_cont,
+                            v_gap_start[1] * col1_n_non_gaps, v_gap_cont[1] * col1_n_non_gaps,
+                            &mut dp_row[1],
+                        );
+                        simd_start = 2;
+                    }
+                    if simd_start <= r_hi {
+                        unsafe {
+                            famsa_cpu_dp_row_profprof(
+                                prev_d.as_ptr(),
+                                prev_h.as_ptr(),
+                                prev_v.as_ptr(),
+                                curr_d.as_mut_ptr(),
+                                curr_h.as_mut_ptr(),
+                                curr_v.as_mut_ptr(),
+                                t_row.as_ptr(),
+                                gaps_p2_change.as_ptr(),
+                                p2_n_sym.as_ptr(),
+                                v_gap_start.as_ptr(),
+                                v_gap_cont.as_ptr(),
+                                col1_n_non_gaps,
+                                row_delta_t,
+                                row_h_start,
+                                row_h_cont,
+                                simd_start as u32,
+                                r_hi as u32,
+                                dp_row.as_mut_ptr(),
+                            );
+                        }
+                    }
                 }
-            } else if hd > hh {
-                (hd, DIR_D)
-            } else {
-                (hh, DIR_H)
-            };
-            curr_row[j].h = best_h;
+            }
 
-            // V state (gap in profile 2)
-            let up = prev_row[j];
-            let gc2 = gap_corr2[j];
-            let gap_corr_v = p1_go * gc2.start_open
-                + p1_ge * gc2.start_ext
-                + p1_gto * gc2.start_term_open
-                + p1_gte * gc2.start_term_ext;
-            let vd = up.d + gap_corr_v;
-            let vv = up.v + p1_ge * gc2.cont_ext + p1_gte * gc2.cont_term_ext;
-            let (best_v, dir_v) = if i > 1 && j > 1 {
-                let vh = up.h + gap_corr_v;
-                if vd > vh && vd > vv {
-                    (vd, DIR_D)
-                } else if vh > vv {
-                    (vh, DIR_H)
-                } else {
-                    (vv, DIR_V)
-                }
-            } else if vd > vv {
-                (vd, DIR_D)
-            } else {
-                (vv, DIR_V)
-            };
-            curr_row[j].v = best_v;
-
-            dp_mat[row_off + j] = dir_d | (dir_h << 2) | (dir_v << 4);
+            std::mem::swap(prev_d, curr_d);
+            std::mem::swap(prev_h, curr_h);
+            std::mem::swap(prev_v, curr_v);
         }
-
-        std::mem::swap(prev_row, curr_row);
     }
 
     // Traceback
-    let last = prev_row[w2];
-    let (mut dir, total_score) = if last.d >= last.h && last.d >= last.v {
-        (DIR_D, last.d)
-    } else if last.h > last.v {
-        (DIR_H, last.h)
+    let (last_d, last_h, last_v) = (prev_d[w2], prev_h[w2], prev_v[w2]);
+    let (mut dir, total_score) = if last_d >= last_h && last_d >= last_v {
+        (DIR_D, last_d)
+    } else if last_h > last_v {
+        (DIR_H, last_h)
     } else {
-        (DIR_V, last.v)
+        (DIR_V, last_v)
     };
 
     let mut rev_path: Vec<u8> = Vec::with_capacity(w1 + w2);
@@ -662,11 +973,7 @@ fn align_prof_prof_ordered(
         }
     }
     rev_path.reverse();
-    let path = rev_path;
-
-    // Construct merged profile counters & scores cleanly without mutating p1 or p2
-    let merged = construct_merged_profile(p1, p2, &path, total_score, params);
-    (merged, path)
+    (rev_path, total_score)
 }
 
 fn solve_gaps_starting(
@@ -728,57 +1035,18 @@ fn construct_merged_profile(
     let gap_term_open = params.gap_term_open;
     let gap_term_ext = params.gap_term_ext;
 
-    let mut counters = vec![[0i32; NO_SYMBOLS]; new_w + 1];
-    let mut scores = vec![[0i64; NO_SYMBOLS]; new_w + 1];
+    let mut counters = Vec::with_capacity(new_w + 1);
+    let mut scores = Vec::with_capacity(new_w + 1);
+    counters.push([0i32; NO_SYMBOLS]);
+    let mut s0 = [0i64; NO_SYMBOLS];
+    s0[GAP_OPEN] = gap_open * n_seqs as i64;
+    s0[GAP_EXT] = gap_ext * n_seqs as i64;
+    s0[GAP_TERM_OPEN] = gap_term_open * n_seqs as i64;
+    s0[GAP_TERM_EXT] = gap_term_ext * n_seqs as i64;
+    scores.push(s0);
 
-    scores[0][GAP_OPEN] = gap_open * n_seqs as i64;
-    scores[0][GAP_EXT] = gap_ext * n_seqs as i64;
-    scores[0][GAP_TERM_OPEN] = gap_term_open * n_seqs as i64;
-    scores[0][GAP_TERM_EXT] = gap_term_ext * n_seqs as i64;
-
-    let add_col_with_transfer = |dst_c: &mut [i32; NO_SYMBOLS],
-                                 dst_s: &mut [i64; NO_SYMBOLS],
-                                 src_c: &[i32; NO_SYMBOLS],
-                                 src_s: &[i64; NO_SYMBOLS],
-                                 t_gap: i32,
-                                 t_term: i32| {
-        for k in 0..NO_SYMBOLS {
-            dst_c[k] += src_c[k];
-            dst_s[k] += src_s[k];
-        }
-        if t_gap != 0 || t_term != 0 {
-            dst_c[GAP_EXT] += t_gap;
-            dst_c[GAP_OPEN] -= t_gap;
-            dst_c[GAP_TERM_EXT] += t_term;
-            dst_c[GAP_TERM_OPEN] -= t_term;
-            let gc = t_gap as i64 * (gap_ext - gap_open)
-                + t_term as i64 * (gap_term_ext - gap_term_open);
-            for s in dst_s.iter_mut().take(NO_AMINOACIDS) {
-                *s += gc;
-            }
-        }
-    };
-
-    let add_gap_col = |dst_c: &mut [i32; NO_SYMBOLS],
-                       dst_s: &mut [i64; NO_SYMBOLS],
-                       prof_size: i32,
-                       no: i32,
-                       ne: i32,
-                       nto: i32,
-                       nte: i32| {
-        dst_c[GAP_OPEN] += no;
-        dst_c[GAP_EXT] += ne;
-        dst_c[GAP_TERM_OPEN] += nto;
-        dst_c[GAP_TERM_EXT] += nte;
-        dst_c[GAP_SYM as usize] += prof_size;
-        let gc = no as i64 * gap_open
-            + ne as i64 * gap_ext
-            + nto as i64 * gap_term_open
-            + nte as i64 * gap_term_ext;
-        for s in dst_s.iter_mut().take(NO_AMINOACIDS) {
-            *s += gc;
-        }
-    };
+    let d_gap = gap_ext - gap_open;
+    let d_term = gap_term_ext - gap_term_open;
 
     let mut i = 0usize;
     let mut j = 0usize;
@@ -790,18 +1058,37 @@ fn construct_merged_profile(
     let mut left1 = (0i32, 0i32, 0i32, 0i32);
     let mut left2 = (0i32, 0i32, 0i32, 0i32);
 
-    for (idx, &dir) in path.iter().enumerate() {
-        let col = idx + 1;
-        let dst_c = &mut counters[col];
-        let dst_s = &mut scores[col];
+    for &dir in path {
         match dir {
             DIR_D => {
                 i += 1;
                 j += 1;
-                add_col_with_transfer(dst_c, dst_s, &p1.counters[i], &p1.scores[i], t_gap1, t_term1);
+                let p1c = &p1.counters[i];
+                let p1s = &p1.scores[i];
+                let p2c = &p2.counters[j];
+                let p2s = &p2.scores[j];
+                let mut c = [0i32; NO_SYMBOLS];
+                let mut s = [0i64; NO_SYMBOLS];
+                for k in 0..NO_SYMBOLS {
+                    c[k] = p1c[k] + p2c[k];
+                    s[k] = p1s[k] + p2s[k];
+                }
+                let tg = t_gap1 + t_gap2;
+                let tt = t_term1 + t_term2;
+                if (tg | tt) != 0 {
+                    c[GAP_EXT] += tg;
+                    c[GAP_OPEN] -= tg;
+                    c[GAP_TERM_EXT] += tt;
+                    c[GAP_TERM_OPEN] -= tt;
+                    let gc = tg as i64 * d_gap + tt as i64 * d_term;
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+                counters.push(c);
+                scores.push(s);
                 t_gap1 = 0;
                 t_term1 = 0;
-                add_col_with_transfer(dst_c, dst_s, &p2.counters[j], &p2.scores[j], t_gap2, t_term2);
                 t_gap2 = 0;
                 t_term2 = 0;
                 left1 = (0, 0, 0, 0);
@@ -817,9 +1104,27 @@ fn construct_merged_profile(
                     (no, ne, nto, nte)
                 };
                 left1 = (no, ne, nto, nte);
-                add_gap_col(dst_c, dst_s, p1.n_seqs as i32, no, ne, nto, nte);
                 j += 1;
-                add_col_with_transfer(dst_c, dst_s, &p2.counters[j], &p2.scores[j], t_gap2, t_term2);
+                let mut c = p2.counters[j];
+                let mut s = p2.scores[j];
+                c[GAP_OPEN] += no - t_gap2;
+                c[GAP_EXT] += ne + t_gap2;
+                c[GAP_TERM_OPEN] += nto - t_term2;
+                c[GAP_TERM_EXT] += nte + t_term2;
+                c[GAP_SYM as usize] += p1.n_seqs as i32;
+                let gc = no as i64 * gap_open
+                    + ne as i64 * gap_ext
+                    + nto as i64 * gap_term_open
+                    + nte as i64 * gap_term_ext
+                    + t_gap2 as i64 * d_gap
+                    + t_term2 as i64 * d_term;
+                if gc != 0 {
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+                counters.push(c);
+                scores.push(s);
                 t_gap2 = 0;
                 t_term2 = 0;
             }
@@ -834,10 +1139,28 @@ fn construct_merged_profile(
                 };
                 left2 = (no, ne, nto, nte);
                 i += 1;
-                add_col_with_transfer(dst_c, dst_s, &p1.counters[i], &p1.scores[i], t_gap1, t_term1);
+                let mut c = p1.counters[i];
+                let mut s = p1.scores[i];
+                c[GAP_OPEN] += no - t_gap1;
+                c[GAP_EXT] += ne + t_gap1;
+                c[GAP_TERM_OPEN] += nto - t_term1;
+                c[GAP_TERM_EXT] += nte + t_term1;
+                c[GAP_SYM as usize] += p2.n_seqs as i32;
+                let gc = no as i64 * gap_open
+                    + ne as i64 * gap_ext
+                    + nto as i64 * gap_term_open
+                    + nte as i64 * gap_term_ext
+                    + t_gap1 as i64 * d_gap
+                    + t_term1 as i64 * d_term;
+                if gc != 0 {
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+                counters.push(c);
+                scores.push(s);
                 t_gap1 = 0;
                 t_term1 = 0;
-                add_gap_col(dst_c, dst_s, p2.n_seqs as i32, no, ne, nto, nte);
             }
             _ => unreachable!(),
         }
@@ -851,6 +1174,113 @@ fn construct_merged_profile(
         scores,
         total_score,
     }
+}
+
+/// Fast zero-allocation merge when `path` inserts no new columns into `p2` (`path.len() == p2.width`,
+/// i.e., zero `DIR_V` steps); mutates owned `p2` in place with bit-identical counters and scores.
+fn construct_merged_profile_in_place(
+    p1: &Profile,
+    mut p2: Profile,
+    path: &[u8],
+    total_score: i64,
+    params: &Params,
+) -> Profile {
+    if path.len() != p2.width {
+        return construct_merged_profile(p1, &p2, path, total_score, params);
+    }
+
+    let n_seqs = p1.n_seqs + p2.n_seqs;
+    let gap_open = params.gap_open;
+    let gap_ext = params.gap_ext;
+    let gap_term_open = params.gap_term_open;
+    let gap_term_ext = params.gap_term_ext;
+    let d_gap = gap_ext - gap_open;
+    let d_term = gap_term_ext - gap_term_open;
+
+    p2.n_seqs = n_seqs;
+    p2.total_score = total_score;
+    p2.scores[0][GAP_OPEN] = gap_open * n_seqs as i64;
+    p2.scores[0][GAP_EXT] = gap_ext * n_seqs as i64;
+    p2.scores[0][GAP_TERM_OPEN] = gap_term_open * n_seqs as i64;
+    p2.scores[0][GAP_TERM_EXT] = gap_term_ext * n_seqs as i64;
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut prev_dir = DIR_D;
+    let mut t_gap1 = 0i32;
+    let mut t_term1 = 0i32;
+    let mut left1 = (0i32, 0i32, 0i32, 0i32);
+
+    for &dir in path {
+        match dir {
+            DIR_D => {
+                i += 1;
+                j += 1;
+                let p1c = &p1.counters[i];
+                let p1s = &p1.scores[i];
+                let c = &mut p2.counters[j];
+                let s = &mut p2.scores[j];
+                for k in 0..NO_SYMBOLS {
+                    c[k] += p1c[k];
+                    s[k] += p1s[k];
+                }
+                if (t_gap1 | t_term1) != 0 {
+                    c[GAP_EXT] += t_gap1;
+                    c[GAP_OPEN] -= t_gap1;
+                    c[GAP_TERM_EXT] += t_term1;
+                    c[GAP_TERM_OPEN] -= t_term1;
+                    let gc = t_gap1 as i64 * d_gap + t_term1 as i64 * d_term;
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+                t_gap1 = 0;
+                t_term1 = 0;
+                left1 = (0, 0, 0, 0);
+            }
+            DIR_H => {
+                let (no, ne, nto, nte) = if prev_dir == DIR_H {
+                    solve_gaps_continuing(
+                        i,
+                        p1.width,
+                        p1.n_seqs as i32,
+                        left1.0,
+                        left1.1,
+                        left1.2,
+                        left1.3,
+                    )
+                } else {
+                    let (tg, tt, no, ne, nto, nte) =
+                        solve_gaps_starting(i, p1.width, p1.n_seqs as i32, p1);
+                    t_gap1 += tg;
+                    t_term1 = tt;
+                    (no, ne, nto, nte)
+                };
+                left1 = (no, ne, nto, nte);
+                j += 1;
+                let c = &mut p2.counters[j];
+                let s = &mut p2.scores[j];
+                c[GAP_OPEN] += no;
+                c[GAP_EXT] += ne;
+                c[GAP_TERM_OPEN] += nto;
+                c[GAP_TERM_EXT] += nte;
+                c[GAP_SYM as usize] += p1.n_seqs as i32;
+                let gc = no as i64 * gap_open
+                    + ne as i64 * gap_ext
+                    + nto as i64 * gap_term_open
+                    + nte as i64 * gap_term_ext;
+                if gc != 0 {
+                    for v in s.iter_mut().take(NO_AMINOACIDS) {
+                        *v += gc;
+                    }
+                }
+            }
+            _ => unreachable!("path.len() == p2.width forbids DIR_V"),
+        }
+        prev_dir = dir;
+    }
+
+    p2
 }
 
 /// Apply a traceback path to materialize gapped sequences from two child GappedSeq slices (used in refinement & 2-profile mode).
@@ -916,7 +1346,51 @@ pub fn apply_path_to_gapped_seqs(
     out
 }
 
-/// Progressive alignment with Wave-Parallel GPU/CPU Scheduling + Lazy Tree-Op Gap Materialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage2ExecInfo {
+    pub backend: String,
+    pub gpu_waves: usize,
+    pub cpu_waves: usize,
+    pub gpu_fallbacks: usize,
+}
+
+fn want_gpu_wave_dp(cuda: Option<&CudaBackend>) -> bool {
+    if cuda.is_none() {
+        return false;
+    }
+    std::env::var("FAMSA_GPU_WAVE_DP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Progressive alignment returning `(root_width, leaf_col_maps, root_profile, actual_stage2_exec_info)`.
+/// Always reports the ACTUAL executed backend after alignment completes (never claiming `cuda_wave_dp`
+/// when waves fell below the 32,768-cell threshold or fell back to CPU).
+pub fn run_progressive_alignment_with_info(
+    unique_seqs: &[&Sequence],
+    tree: &TreeStructure,
+    params: &Params,
+    cuda: Option<&CudaBackend>,
+) -> (usize, Vec<Vec<u32>>, Profile, Stage2ExecInfo) {
+    if !want_gpu_wave_dp(cuda) {
+        let (w, cm, p) = wavefront::run_progressive_cpu_dynamic(unique_seqs, tree, params);
+        return (
+            w,
+            cm,
+            p,
+            Stage2ExecInfo {
+                backend: "cpu_simd_wavefront".to_string(),
+                gpu_waves: 0,
+                cpu_waves: 0,
+                gpu_fallbacks: 0,
+            },
+        );
+    }
+    run_progressive_impl(unique_seqs, tree, params, cuda, None)
+}
+
+/// Progressive alignment with Dynamic Critical-Path + Wavefront CPU SIMD Scheduling by default
+/// (or opt-in legacy Wave-Parallel GPU DP via `FAMSA_GPU_WAVE_DP=1`) and Lazy Tree-Op Gap Materialization.
 /// Returns (root_width, unique_leaf_col_maps[0..n_unique-1], root_profile).
 pub fn run_progressive_alignment(
     unique_seqs: &[&Sequence],
@@ -924,11 +1398,32 @@ pub fn run_progressive_alignment(
     params: &Params,
     cuda: Option<&CudaBackend>,
 ) -> (usize, Vec<Vec<u32>>, Profile) {
+    let (w, cm, p, _) = run_progressive_alignment_with_info(unique_seqs, tree, params, cuda);
+    (w, cm, p)
+}
+
+fn run_progressive_impl(
+    unique_seqs: &[&Sequence],
+    tree: &TreeStructure,
+    params: &Params,
+    cuda: Option<&CudaBackend>,
+    batch_width: Option<usize>,
+) -> (usize, Vec<Vec<u32>>, Profile, Stage2ExecInfo) {
     let n = unique_seqs.len();
     if n == 1 {
         let p = Profile::from_single_seq(unique_seqs[0], params);
         let cmap: Vec<u32> = (0..unique_seqs[0].data.len() as u32).collect();
-        return (unique_seqs[0].data.len(), vec![cmap], p);
+        return (
+            unique_seqs[0].data.len(),
+            vec![cmap],
+            p,
+            Stage2ExecInfo {
+                backend: "trivial".to_string(),
+                gpu_waves: 0,
+                cpu_waves: 0,
+                gpu_fallbacks: 0,
+            },
+        );
     }
 
     let n_nodes = tree.len(); // 2*n - 1
@@ -955,10 +1450,19 @@ pub fn run_progressive_alignment(
 
     let mut profiles: Vec<Option<Profile>> = (0..n_nodes).map(|_| None).collect();
     let mut node_ops: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), false); n_nodes];
+    let mut gpu_waves = 0usize;
+    let mut cpu_waves = 0usize;
+    let mut gpu_fallbacks = 0usize;
 
-    // Wave-by-wave bottom-up parallel progressive alignment
-    while !ready.is_empty() {
-        // Take inputs for all ready nodes so they can be processed completely in parallel
+    let mut batches = batch_width.map(|width| batches::CriticalBatches::new(tree, n, width));
+    loop {
+        if let Some(queue) = &mut batches {
+            queue.select(&mut ready);
+        }
+        if ready.is_empty() {
+            break;
+        }
+        // Materialize the selected inputs only after scheduling.
         let tasks: Vec<(usize, Profile, Profile)> = ready
             .iter()
             .map(|&u| {
@@ -1072,8 +1576,10 @@ pub fn run_progressive_alignment(
                             (u, merged, path, swap_order)
                         })
                         .collect();
+                    gpu_waves += 1;
                     Some(res)
                 } else {
+                    gpu_fallbacks += 1;
                     None
                 }
             } else {
@@ -1085,25 +1591,28 @@ pub fn run_progressive_alignment(
 
         let results: Vec<(usize, Profile, Vec<u8>, bool)> = if let Some(gr) = gpu_results {
             gr
-        } else if tasks.len() >= 2 {
-            tasks
-                .into_par_iter()
-                .map_init(DpScratch::default, |scratch, (u, p1, p2)| {
-                    let (merged, path, swapped) =
-                        align_two_profiles(&p1, &p2, params, None, None, scratch);
-                    (u, merged, path, swapped)
-                })
-                .collect()
         } else {
-            let mut scratch = DpScratch::default();
-            tasks
-                .into_iter()
-                .map(|(u, p1, p2)| {
-                    let (merged, path, swapped) =
-                        align_two_profiles(&p1, &p2, params, None, None, &mut scratch);
-                    (u, merged, path, swapped)
-                })
-                .collect()
+            cpu_waves += 1;
+            if tasks.len() >= 2 {
+                tasks
+                    .into_par_iter()
+                    .map_init(DpScratch::default, |scratch, (u, p1, p2)| {
+                        let (merged, path, swapped) =
+                            align_two_profiles(&p1, &p2, params, None, None, scratch);
+                        (u, merged, path, swapped)
+                    })
+                    .collect()
+            } else {
+                let mut scratch = DpScratch::default();
+                tasks
+                    .into_iter()
+                    .map(|(u, p1, p2)| {
+                        let (merged, path, swapped) =
+                            align_two_profiles(&p1, &p2, params, None, None, &mut scratch);
+                        (u, merged, path, swapped)
+                    })
+                    .collect()
+            }
         };
 
         let mut next_ready: Vec<usize> = Vec::new();
@@ -1159,5 +1668,24 @@ pub fn run_progressive_alignment(
         stack.push((c2, map_c2));
     }
 
-    (root_width, leaf_col_maps, root_profile)
+    let backend = if gpu_waves > 0 && cpu_waves == 0 {
+        "cuda_wave_dp"
+    } else if gpu_waves > 0 {
+        "cuda_wave_dp_hybrid"
+    } else {
+        "cpu_wave_fallback"
+    }
+    .to_string();
+
+    (
+        root_width,
+        leaf_col_maps,
+        root_profile,
+        Stage2ExecInfo {
+            backend,
+            gpu_waves,
+            cpu_waves,
+            gpu_fallbacks,
+        },
+    )
 }

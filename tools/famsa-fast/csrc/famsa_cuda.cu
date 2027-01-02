@@ -1,4 +1,5 @@
 #include "famsa_cuda.h"
+#include "famsa_prim_cuda.cuh"
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdio.h>
@@ -17,6 +18,22 @@ struct FamsaCudaCtx {
     void*  dp_slab;
     size_t dp_slab_bytes;
 };
+
+static void write_diag(char* dst, size_t cap, const char* msg) {
+    if (dst && cap > 0) {
+        snprintf(dst, cap, "%s", msg ? msg : "");
+    }
+}
+
+static const char* prim_rc_reason(int rc) {
+    switch (rc) {
+        case famsa_prim::kRcUnsupported: return "prim_unsupported_shape";
+        case famsa_prim::kRcOom:         return "prim_vram_oom";
+        case famsa_prim::kRcInvariant:   return "prim_invariant_violation";
+        case famsa_prim::kRcRuntime:     return "prim_cuda_runtime_error";
+        default:                         return "prim_error";
+    }
+}
 
 static void* ensure_dp_slab(FamsaCudaCtx* ctx, size_t need) {
     if (need <= ctx->dp_slab_bytes && ctx->dp_slab) return ctx->dp_slab;
@@ -324,10 +341,11 @@ __device__ __forceinline__ double min_possible_dist_lut_f64(
     }
 }
 
-__device__ __forceinline__ uint64_t pack_pair_key(uint32_t u, uint32_t v) {
+__host__ __device__ __forceinline__ uint64_t pack_pair_key(uint32_t u, uint32_t v) {
     uint32_t a = (u < v) ? u : v;
     uint32_t b = (u < v) ? v : u;
-    return ((uint64_t)a << 32) | (uint64_t)b;
+    // Larger canonical IDs win distance ties, matching the Rust tree builder.
+    return ~(((uint64_t)a << 32) | (uint64_t)b);
 }
 
 // ============================================================================
@@ -1337,7 +1355,7 @@ extern "C" void famsa_cuda_destroy(FamsaCudaCtx* ctx) {
     delete ctx;
 }
 
-extern "C" int famsa_cuda_boruvka_mst(
+extern "C" int famsa_cuda_mst_ex(
     FamsaCudaCtx* ctx,
     uint32_t n_seqs,
     const uint8_t* seqs_flat,
@@ -1346,10 +1364,59 @@ extern "C" int famsa_cuda_boruvka_mst(
     int dist_mode,
     uint32_t* out_u,
     uint32_t* out_v,
-    double* out_dist)
+    double* out_dist,
+    char* out_backend,
+    size_t out_backend_cap,
+    char* out_reason,
+    size_t out_reason_cap)
 {
+    write_diag(out_backend, out_backend_cap, "none");
+    write_diag(out_reason, out_reason_cap, "");
     if (!ctx || n_seqs < 2) return -1;
-    if (cudaSetDevice(ctx->gpu_id) != cudaSuccess) return -1;
+    if (cudaSetDevice(ctx->gpu_id) != cudaSuccess) {
+        write_diag(out_reason, out_reason_cap, "cuda_set_device_failed");
+        return -1;
+    }
+
+    // Parse FAMSA_CUDA_MST: unset/empty/"auto" (try Prim, fall back to Boruvka only on
+    // unsupported shape or VRAM pressure), "prim" (fail closed), or "boruvka" (fail closed).
+    const char* mst_env = std::getenv("FAMSA_CUDA_MST");
+    int mode = 0; // 0 = auto, 1 = forced prim, 2 = forced boruvka
+    if (mst_env && mst_env[0] != '\0') {
+        if (std::strcmp(mst_env, "auto") == 0) {
+            mode = 0;
+        } else if (std::strcmp(mst_env, "prim") == 0) {
+            mode = 1;
+        } else if (std::strcmp(mst_env, "boruvka") == 0) {
+            mode = 2;
+        } else {
+            write_diag(out_reason, out_reason_cap, "invalid_FAMSA_CUDA_MST");
+            return -23;
+        }
+    }
+
+    const char* boruvka_reason = (mode == 2) ? "forced_boruvka" : "";
+    if (mode != 2) {
+        int prc = famsa_prim::run_prim_mst(
+            ctx->gpu_id, n_seqs, seqs_flat, offsets, lens, dist_mode, out_u, out_v, out_dist);
+        if (prc == famsa_prim::kRcOk) {
+            write_diag(out_backend, out_backend_cap, "cuda_prim");
+            write_diag(out_reason, out_reason_cap, "");
+            return 0;
+        }
+        const char* preason = prim_rc_reason(prc);
+        if (mode == 1) {
+            // Forced Prim: fail closed, never silently switch to Boruvka.
+            write_diag(out_reason, out_reason_cap, preason);
+            return prc;
+        }
+        if (prc == famsa_prim::kRcInvariant) {
+            // Invariant violation in Prim kernel: fail closed, never mask with fallback.
+            write_diag(out_reason, out_reason_cap, preason);
+            return prc;
+        }
+        boruvka_reason = preason;
+    }
 
     uint32_t N_pad = 0, P = 0, max_len = 0;
     std::vector<uint32_t> h_packed;
@@ -1494,7 +1561,7 @@ extern "C" int famsa_cuda_boruvka_mst(
             uint32_t c = h_comp[u];
             uint32_t a = (u < v) ? u : v;
             uint32_t b = (u < v) ? v : u;
-            uint64_t key = ((uint64_t)a << 32) | (uint64_t)b;
+            uint64_t key = pack_pair_key(a, b);
             if (d < comp_best[c].d || (d == comp_best[c].d && key < comp_best[c].key)) {
                 comp_best[c] = {d, a, b, key};
             }
@@ -1512,12 +1579,34 @@ extern "C" int famsa_cuda_boruvka_mst(
                 ++n_edges; ++added;
             }
         }
-        if (added == 0) { cleanup(); return -6; }
+        if (added == 0) {
+            cleanup();
+            write_diag(out_reason, out_reason_cap, "boruvka_no_progress");
+            return -6;
+        }
         ++round;
     }
 
     cleanup();
+    write_diag(out_backend, out_backend_cap, "cuda_boruvka");
+    write_diag(out_reason, out_reason_cap, boruvka_reason);
     return 0;
+}
+
+extern "C" int famsa_cuda_boruvka_mst(
+    FamsaCudaCtx* ctx,
+    uint32_t n_seqs,
+    const uint8_t* seqs_flat,
+    const uint64_t* offsets,
+    const uint32_t* lens,
+    int dist_mode,
+    uint32_t* out_u,
+    uint32_t* out_v,
+    double* out_dist)
+{
+    return famsa_cuda_mst_ex(
+        ctx, n_seqs, seqs_flat, offsets, lens, dist_mode, out_u, out_v, out_dist,
+        nullptr, 0, nullptr, 0);
 }
 
 #define DISPATCH_DISTMAT(W_VAL) \

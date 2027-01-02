@@ -25,7 +25,9 @@ pub struct MstEdge {
 fn pack_pair_key(u: u32, v: u32) -> u64 {
     let a = u.min(v);
     let b = u.max(v);
-    ((a as u64) << 32) | (b as u64)
+    // FAMSA 2.5.2 prefers the larger canonical pair at equal distance.
+    // Invert the packed ID so every CPU and GPU minimum uses the same order.
+    !(((a as u64) << 32) | (b as u64))
 }
 
 #[inline]
@@ -73,7 +75,43 @@ impl Dsu {
 }
 
 /// Convert N-1 MST edges into exact Kruskal single-linkage binary guide tree of length 2N-1.
-pub fn mst_edges_to_tree(n_seqs: usize, mut edges: Vec<MstEdge>) -> TreeStructure {
+pub fn mst_edges_to_tree(n_seqs: usize, edges: Vec<MstEdge>) -> TreeStructure {
+    linkage_tree(n_seqs, edges, false)
+}
+
+// Root the unoriented MST at Prim's starting leaf (0). This works for
+// unordered GPU edges too. Peel non-root leaves in O(n) time and space:
+// the XOR of a leaf's remaining neighbours is its single parent.
+fn rooted_parents(n: usize, edges: &[MstEdge]) -> Vec<u32> {
+    let mut degree = vec![0u32; n];
+    let mut neighbour = vec![0u32; n];
+    for e in edges {
+        degree[e.u as usize] += 1;
+        degree[e.v as usize] += 1;
+        neighbour[e.u as usize] ^= e.v;
+        neighbour[e.v as usize] ^= e.u;
+    }
+    let mut leaves: Vec<_> = (1..n).filter(|&i| degree[i] == 1).collect();
+    while let Some(i) = leaves.pop() {
+        let p = neighbour[i] as usize;
+        neighbour[p] ^= i as u32;
+        degree[p] -= 1;
+        if p != 0 && degree[p] == 1 {
+            leaves.push(p);
+        }
+    }
+    neighbour
+}
+
+fn linkage_tree(n_seqs: usize, mut edges: Vec<MstEdge>, slink: bool) -> TreeStructure {
+    // The undirected hierarchy agrees, but progressive DP can distinguish
+    // left from right. Prim enters a component through its root-facing edge.
+    // SLINK retains the largest sorted leaf ID as the surviving pointer.
+    let mut order = if slink {
+        (0..n_seqs as u32).collect::<Vec<_>>()
+    } else {
+        rooted_parents(n_seqs, &edges)
+    };
     edges.sort_by(|a, b| {
         a.dist
             .total_cmp(&b.dist)
@@ -94,9 +132,17 @@ pub fn mst_edges_to_tree(n_seqs: usize, mut edges: Vec<MstEdge>) -> TreeStructur
         let na = comp_node[ra as usize];
         let nb = comp_node[rb as usize];
         let new_id = tree.len() as i32;
-        tree.push((na, nb));
+        let reverse = if slink {
+            order[ra as usize] > order[rb as usize]
+        } else {
+            order[e.u as usize] == e.v
+        };
+        tree.push(if reverse { (nb, na) } else { (na, nb) });
         dsu.unite(ra, rb);
         let new_r = dsu.find(ra);
+        if slink {
+            order[new_r as usize] = order[ra as usize].max(order[rb as usize]);
+        }
         comp_node[new_r as usize] = new_id;
     }
     tree
@@ -146,86 +192,187 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         }
     }
 
-    let mut rem_u: Vec<u32> = (1..n as u32).collect();
-    let mut rem_d: Vec<f64> = vec![f64::MAX; n - 1];
-    let mut rem_k: Vec<u64> = vec![u64::MAX; n - 1];
-    let mut rem_p: Vec<u32> = vec![0u32; n - 1];
+    // Group adjacent identical sequences (seqs is sorted by length desc, then lexicographically).
+    // Duplicate-skip theorem: if x > cur has identical data and was already relaxed, then for
+    // every remaining u, dist(x, u) == dist(cur, u) and pack_pair_key(x, u) < pack_pair_key(cur, u),
+    // so relaxing cur cannot update any distance or tie-break key.
+    let mut dup_group = vec![0u32; n];
+    let mut n_groups = 1usize;
+    for i in 1..n {
+        if seqs[i].data != seqs[i - 1].data {
+            n_groups += 1;
+        }
+        dup_group[i] = (n_groups - 1) as u32;
+    }
+    let mut group_max_visited = vec![-1i32; n_groups];
+
     let mut edges: Vec<MstEdge> = Vec::with_capacity(n - 1);
 
     let avail_cpus = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1);
     let n_threads = rayon::current_num_threads().min(avail_cpus).max(1);
     let max_w = max_len.div_ceil(64).max(1);
     let work_est = (n as u64) * (n as u64) * (max_w as u64);
+    // 128-bit pair masks fit in L1/L2 for W<=4 and amortize over large remaining target sets.
+    let use_pm_isa = unsafe { crate::lcs::famsa_cpu_detect_isa() == 1 };
+    let pm_max_w: usize = if use_pm_isa { 4 } else { 0 };
+
+    #[inline(always)]
+    fn compact_partition(
+        my_u: &mut Vec<u32>,
+        my_len: &mut Vec<u32>,
+        my_ptr: &mut Vec<*const u8>,
+        my_d: &mut Vec<f64>,
+        my_k: &mut Vec<u64>,
+        my_p: &mut Vec<u32>,
+        removed: &mut usize,
+    ) {
+        if *removed * 4 < my_len.len() || *removed < 32 {
+            return;
+        }
+        let mut dst = 0usize;
+        for src in 0..my_len.len() {
+            if my_len[src] != u32::MAX {
+                my_u[dst] = my_u[src];
+                my_len[dst] = my_len[src];
+                my_ptr[dst] = my_ptr[src];
+                my_d[dst] = my_d[src];
+                my_k[dst] = my_k[src];
+                my_p[dst] = my_p[src];
+                dst += 1;
+            }
+        }
+        my_u.truncate(dst);
+        my_len.truncate(dst);
+        my_ptr.truncate(dst);
+        my_d.truncate(dst);
+        my_k.truncate(dst);
+        my_p.truncate(dst);
+        *removed = 0;
+    }
+
+    #[inline(always)]
+    fn rescan_best(
+        my_u: &[u32],
+        my_d: &[f64],
+        my_k: &[u64],
+        my_p: &[u32],
+    ) -> (f64, u64, usize, u32, u32) {
+        let mut best_d = f64::MAX;
+        let mut best_k = u64::MAX;
+        let mut best_pos = 0usize;
+        let mut found = false;
+        for (pos, &du) in my_d.iter().enumerate() {
+            if du <= best_d && (du < best_d || my_k[pos] < best_k) {
+                best_d = du;
+                best_k = my_k[pos];
+                best_pos = pos;
+                found = true;
+            }
+        }
+        if found {
+            (best_d, best_k, best_pos, my_u[best_pos], my_p[best_pos])
+        } else {
+            (f64::MAX, u64::MAX, 0, 0, 0)
+        }
+    }
 
     // Single-threaded fast path (skip thread-spawn overhead on tiny work)
     if n_threads == 1 || n < 256 || work_est < 4_000_000 {
+        let mut rem_u: Vec<u32> = (1..n as u32).collect();
+        let mut rem_len: Vec<u32> = (1..n).map(|i| lens[i]).collect();
+        let mut rem_ptr: Vec<*const u8> = (1..n).map(|i| seqs[i].data.as_ptr()).collect();
+        let mut rem_d: Vec<f64> = vec![f64::MAX; n - 1];
+        let mut rem_k: Vec<u64> = vec![u64::MAX; n - 1];
+        let mut rem_p: Vec<u32> = vec![0u32; n - 1];
+        let mut removed = 0usize;
+
         let mut cur: usize = 0;
         let mut u_buf = Vec::<u64>::new();
+        let mut pair_buf = Vec::<u64>::new();
         let mut ptrs_buf = Vec::<*const u8>::new();
         let mut lens_buf = Vec::<u32>::new();
         let mut lcs_buf = Vec::<u32>::new();
         let mut idx_buf = Vec::<usize>::new();
 
         for _step in 0..(n - 1) {
-            let q_seq = seqs[cur].data.as_slice();
-            let q_len = lens[cur];
-            let w = q_len.div_ceil(64).max(1);
-            u_buf.resize(25 * w as usize, 0);
-            unsafe {
-                crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
-            }
-
-            ptrs_buf.clear();
-            lens_buf.clear();
-            idx_buf.clear();
-            for (pos, (&u32_id, &cur_best)) in rem_u.iter().zip(rem_d.iter()).enumerate() {
-                let u = u32_id as usize;
-                if min_dist_lut(q_len, lens[u], measure, &pow075_lut) <= cur_best {
-                    idx_buf.push(pos);
-                    ptrs_buf.push(seqs[u].data.as_ptr());
-                    lens_buf.push(lens[u]);
-                }
-            }
-            if !idx_buf.is_empty() {
-                lcs_buf.resize(idx_buf.len(), 0);
+            let gid = dup_group[cur] as usize;
+            let is_noop = group_max_visited[gid] > cur as i32;
+            if !is_noop {
+                group_max_visited[gid] = cur as i32;
+                let q_seq = seqs[cur].data.as_slice();
+                let q_len = lens[cur];
+                let w = q_len.div_ceil(64).max(1);
+                u_buf.resize(25 * w as usize, 0);
                 unsafe {
-                    crate::lcs::famsa_cpu_lcs_one_vs_many(
-                        u_buf.as_ptr(),
-                        w,
-                        ptrs_buf.as_ptr(),
-                        lens_buf.as_ptr(),
-                        idx_buf.len() as u32,
-                        lcs_buf.as_mut_ptr(),
-                    );
+                    crate::lcs::famsa_cpu_build_bitmasks_u64(q_seq.as_ptr(), q_len, u_buf.as_mut_ptr(), w);
                 }
-                for k in 0..idx_buf.len() {
-                    let pos = idx_buf[k];
-                    let u = rem_u[pos];
-                    let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, &pow075_lut);
-                    let key = pack_pair_key(cur as u32, u);
-                    if d < rem_d[pos] || (d == rem_d[pos] && key < rem_k[pos]) {
-                        rem_d[pos] = d;
-                        rem_k[pos] = key;
-                        rem_p[pos] = cur as u32;
+
+                ptrs_buf.clear();
+                lens_buf.clear();
+                idx_buf.clear();
+                // rem_len is monotonically non-increasing: cache min_dist_lut across equal-length runs.
+                let mut prev_l = u32::MAX;
+                let mut lb = 0.0f64;
+                for pos in 0..rem_len.len() {
+                    let l_u = rem_len[pos];
+                    if l_u == u32::MAX {
+                        continue;
+                    }
+                    if l_u != prev_l {
+                        prev_l = l_u;
+                        lb = min_dist_lut(q_len, l_u, measure, &pow075_lut);
+                    }
+                    if lb <= rem_d[pos] {
+                        idx_buf.push(pos);
+                        ptrs_buf.push(rem_ptr[pos]);
+                        lens_buf.push(l_u);
+                    }
+                }
+                if !idx_buf.is_empty() {
+                    let pm_ptr = if (w as usize) <= pm_max_w && idx_buf.len() >= 512 {
+                        pair_buf.resize(24 * 24 * (w as usize) * 2, 0);
+                        unsafe {
+                            crate::lcs::famsa_cpu_build_pair_masks_u128(
+                                u_buf.as_ptr(),
+                                w,
+                                pair_buf.as_mut_ptr(),
+                            );
+                        }
+                        pair_buf.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    };
+                    lcs_buf.resize(idx_buf.len(), 0);
+                    unsafe {
+                        crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
+                            u_buf.as_ptr(),
+                            pm_ptr,
+                            w,
+                            ptrs_buf.as_ptr(),
+                            lens_buf.as_ptr(),
+                            idx_buf.len() as u32,
+                            lcs_buf.as_mut_ptr(),
+                        );
+                    }
+                    for k in 0..idx_buf.len() {
+                        let pos = idx_buf[k];
+                        let u = rem_u[pos];
+                        let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, &pow075_lut);
+                        let key = pack_pair_key(cur as u32, u);
+                        if d < rem_d[pos] || (d == rem_d[pos] && key < rem_k[pos]) {
+                            rem_d[pos] = d;
+                            rem_k[pos] = key;
+                            rem_p[pos] = cur as u32;
+                        }
                     }
                 }
             }
 
-            let mut best_d = f64::MAX;
-            let mut best_k = u64::MAX;
-            let mut best_pos = 0usize;
-            for (pos, (&du, &ku)) in rem_d.iter().zip(rem_k.iter()).enumerate() {
-                if du < best_d || (du == best_d && ku < best_k) {
-                    best_d = du;
-                    best_k = ku;
-                    best_pos = pos;
-                }
-            }
-
-            let next_u = rem_u.swap_remove(best_pos);
-            let d_edge = rem_d.swap_remove(best_pos);
-            let _ = rem_k.swap_remove(best_pos);
-            let par = rem_p.swap_remove(best_pos);
+            let (d_edge, _, best_pos, next_u, par) = rescan_best(&rem_u, &rem_d, &rem_k, &rem_p);
+            rem_len[best_pos] = u32::MAX;
+            rem_d[best_pos] = f64::INFINITY;
+            removed += 1;
+            compact_partition(&mut rem_u, &mut rem_len, &mut rem_ptr, &mut rem_d, &mut rem_k, &mut rem_p, &mut removed);
             edges.push(MstEdge { u: par.min(next_u), v: par.max(next_u), dist: d_edge });
             cur = next_u as usize;
         }
@@ -235,36 +382,42 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
     // Hybrid spin-yield persistent parallel Prim MST:
     // Main thread owns partition 0 and (n_workers - 1) helper threads own partitions 1..n_workers,
     // so total active threads <= n_workers <= available_parallelism (never oversubscribed).
-    // Hybrid 256-spin + yield_now() backoff keeps zero-futex latency on dedicated CPUs while
-    // preventing livelock under cgroup limits or shared-node contention.
+    // Preserves descending length order via tombstone compaction so SIMD blocks have uniform lengths
+    // and length-pruning lower bounds can be cached across equal-length runs with zero serial work.
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let n_workers = n_threads.min(n / 64).max(1);
-    let n_helpers = n_workers - 1;
     let mut part_u: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
+    let mut part_len: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     let mut part_d: Vec<Vec<f64>> = vec![Vec::new(); n_workers];
     let mut part_k: Vec<Vec<u64>> = vec![Vec::new(); n_workers];
     let mut part_p: Vec<Vec<u32>> = vec![Vec::new(); n_workers];
     for i in 1..n {
         let w_id = (i - 1) % n_workers;
         part_u[w_id].push(i as u32);
+        part_len[w_id].push(lens[i]);
         part_d[w_id].push(f64::MAX);
         part_k[w_id].push(u64::MAX);
         part_p[w_id].push(0u32);
     }
 
     let shared_u_buf = vec![0u64; 25 * max_w];
+    let pm_words = max_w.min(pm_max_w);
+    let shared_pm_buf = vec![0u64; 24 * 24 * pm_words * 2];
     let shared_cur = AtomicUsize::new(0);
     let shared_w = AtomicUsize::new(1);
+    let shared_has_pm = AtomicBool::new(false);
+    let shared_noop = AtomicBool::new(false);
     let shared_epoch = AtomicUsize::new(0);
-    let shared_done_cnt = AtomicUsize::new(0);
     let shared_stop = AtomicBool::new(false);
     let shared_remove_worker = AtomicUsize::new(usize::MAX);
     let shared_remove_pos = AtomicUsize::new(0);
 
-    // Per-worker best candidate slot (64-byte padded to prevent false sharing)
+    // Per-worker completion flag + best candidate in one private 64-byte cache line
+    // (eliminates multi-socket atomic fetch_add contention on every Prim iteration).
     #[repr(align(64))]
     struct WorkerBest {
+        done_epoch: AtomicUsize,
         d: f64,
         k: u64,
         pos: usize,
@@ -272,39 +425,55 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         par: u32,
     }
     let mut worker_bests: Vec<WorkerBest> = (0..n_workers)
-        .map(|_| WorkerBest { d: f64::MAX, k: u64::MAX, pos: 0, u: 0, par: 0 })
+        .map(|_| WorkerBest {
+            done_epoch: AtomicUsize::new(0),
+            d: f64::MAX,
+            k: u64::MAX,
+            pos: 0,
+            u: 0,
+            par: 0,
+        })
         .collect();
 
     let u_buf_ptr = shared_u_buf.as_ptr() as usize;
+    let pm_buf_ptr = shared_pm_buf.as_ptr() as usize;
     let bests_ptr = worker_bests.as_mut_ptr() as usize;
     let lut_ref = pow075_lut.as_slice();
     let lens_ref = lens.as_slice();
 
     let mut main_u = std::mem::take(&mut part_u[0]);
+    let mut main_len = std::mem::take(&mut part_len[0]);
+    let mut main_ptr: Vec<*const u8> = main_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
     let mut main_d = std::mem::take(&mut part_d[0]);
     let mut main_k = std::mem::take(&mut part_k[0]);
     let mut main_p = std::mem::take(&mut part_p[0]);
+    let mut main_removed = 0usize;
 
     std::thread::scope(|s| {
         for wid in 1..n_workers {
             let mut my_u = std::mem::take(&mut part_u[wid]);
+            let mut my_len = std::mem::take(&mut part_len[wid]);
             let mut my_d = std::mem::take(&mut part_d[wid]);
             let mut my_k = std::mem::take(&mut part_k[wid]);
             let mut my_p = std::mem::take(&mut part_p[wid]);
             let shared_cur = &shared_cur;
             let shared_w = &shared_w;
+            let shared_has_pm = &shared_has_pm;
+            let shared_noop = &shared_noop;
             let shared_epoch = &shared_epoch;
-            let shared_done_cnt = &shared_done_cnt;
             let shared_stop = &shared_stop;
             let shared_remove_worker = &shared_remove_worker;
             let shared_remove_pos = &shared_remove_pos;
 
             s.spawn(move || {
+                let mut my_ptr: Vec<*const u8> = my_u.iter().map(|&u| seqs[u as usize].data.as_ptr()).collect();
+                let mut removed = 0usize;
                 let mut ptrs_buf = Vec::<*const u8>::with_capacity(my_u.len());
                 let mut lens_buf = Vec::<u32>::with_capacity(my_u.len());
                 let mut lcs_buf = Vec::<u32>::with_capacity(my_u.len());
                 let mut idx_buf = Vec::<usize>::with_capacity(my_u.len());
                 let mut local_epoch = 0usize;
+                let mut cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
 
                 loop {
                     let mut spins = 0u32;
@@ -321,36 +490,72 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                     }
                     local_epoch += 1;
 
-                    if shared_remove_worker.load(Ordering::Relaxed) == wid {
+                    let is_remove_me = shared_remove_worker.load(Ordering::Relaxed) == wid;
+                    if is_remove_me {
                         let rpos = shared_remove_pos.load(Ordering::Relaxed);
-                        my_u.swap_remove(rpos);
-                        my_d.swap_remove(rpos);
-                        my_k.swap_remove(rpos);
-                        my_p.swap_remove(rpos);
+                        my_len[rpos] = u32::MAX;
+                        my_d[rpos] = f64::INFINITY;
+                        removed += 1;
+                        compact_partition(&mut my_u, &mut my_len, &mut my_ptr, &mut my_d, &mut my_k, &mut my_p, &mut removed);
+                    }
+
+                    if shared_noop.load(Ordering::Relaxed) {
+                        if is_remove_me {
+                            cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
+                            unsafe {
+                                let slot = (bests_ptr as *mut WorkerBest).add(wid);
+                                (*slot).d = cached_best.0;
+                                (*slot).k = cached_best.1;
+                                (*slot).pos = cached_best.2;
+                                (*slot).u = cached_best.3;
+                                (*slot).par = cached_best.4;
+                            }
+                        }
+                        unsafe {
+                            let slot = (bests_ptr as *const WorkerBest).add(wid);
+                            (*slot).done_epoch.store(local_epoch, Ordering::Release);
+                        }
+                        continue;
                     }
 
                     let cur = shared_cur.load(Ordering::Relaxed);
                     let w = shared_w.load(Ordering::Relaxed) as u32;
                     let q_len = lens_ref[cur];
                     let u_ptr = u_buf_ptr as *const u64;
+                    let pm_ptr = if shared_has_pm.load(Ordering::Relaxed) {
+                        pm_buf_ptr as *const u64
+                    } else {
+                        std::ptr::null()
+                    };
 
                     ptrs_buf.clear();
                     lens_buf.clear();
                     idx_buf.clear();
-                    for (pos, (&u32_id, &cur_best)) in my_u.iter().zip(my_d.iter()).enumerate() {
-                        let u = u32_id as usize;
-                        if min_dist_lut(q_len, lens_ref[u], measure, lut_ref) <= cur_best {
+                    let mut prev_l = u32::MAX;
+                    let mut lb = 0.0f64;
+                    for pos in 0..my_len.len() {
+                        let l_u = my_len[pos];
+                        if l_u == u32::MAX {
+                            continue;
+                        }
+                        if l_u != prev_l {
+                            prev_l = l_u;
+                            lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                        }
+                        if lb <= my_d[pos] {
                             idx_buf.push(pos);
-                            ptrs_buf.push(seqs[u].data.as_ptr());
-                            lens_buf.push(lens_ref[u]);
+                            ptrs_buf.push(my_ptr[pos]);
+                            lens_buf.push(l_u);
                         }
                     }
 
+                    let mut best_dirty = false;
                     if !idx_buf.is_empty() {
                         lcs_buf.resize(idx_buf.len(), 0);
                         unsafe {
-                            crate::lcs::famsa_cpu_lcs_one_vs_many(
+                            crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
                                 u_ptr,
+                                pm_ptr,
                                 w,
                                 ptrs_buf.as_ptr(),
                                 lens_buf.as_ptr(),
@@ -358,44 +563,52 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                                 lcs_buf.as_mut_ptr(),
                             );
                         }
-                        for k in 0..idx_buf.len() {
-                            let pos = idx_buf[k];
-                            let u = my_u[pos];
-                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
-                            let key = pack_pair_key(cur as u32, u);
-                            if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
-                                my_d[pos] = d;
-                                my_k[pos] = key;
-                                my_p[pos] = cur as u32;
+                        if !is_remove_me {
+                            for k in 0..idx_buf.len() {
+                                let pos = idx_buf[k];
+                                let u = my_u[pos];
+                                let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                                let key = pack_pair_key(cur as u32, u);
+                                if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
+                                    my_d[pos] = d;
+                                    my_k[pos] = key;
+                                    my_p[pos] = cur as u32;
+                                    if d < cached_best.0 || (d == cached_best.0 && key < cached_best.1) {
+                                        cached_best = (d, key, pos, u, cur as u32);
+                                        best_dirty = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            for k in 0..idx_buf.len() {
+                                let pos = idx_buf[k];
+                                let u = my_u[pos];
+                                let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                                let key = pack_pair_key(cur as u32, u);
+                                if d < my_d[pos] || (d == my_d[pos] && key < my_k[pos]) {
+                                    my_d[pos] = d;
+                                    my_k[pos] = key;
+                                    my_p[pos] = cur as u32;
+                                }
                             }
                         }
                     }
 
-                    let mut best_d = f64::MAX;
-                    let mut best_k = u64::MAX;
-                    let mut best_pos = 0usize;
-                    let mut best_u = 0u32;
-                    let mut best_par = 0u32;
-                    for (pos, (&du, &ku)) in my_d.iter().zip(my_k.iter()).enumerate() {
-                        if du < best_d || (du == best_d && ku < best_k) {
-                            best_d = du;
-                            best_k = ku;
-                            best_pos = pos;
-                            best_u = my_u[pos];
-                            best_par = my_p[pos];
-                        }
+                    if is_remove_me {
+                        cached_best = rescan_best(&my_u, &my_d, &my_k, &my_p);
+                        best_dirty = true;
                     }
-
                     unsafe {
                         let slot = (bests_ptr as *mut WorkerBest).add(wid);
-                        (*slot).d = best_d;
-                        (*slot).k = best_k;
-                        (*slot).pos = best_pos;
-                        (*slot).u = best_u;
-                        (*slot).par = best_par;
+                        if best_dirty {
+                            (*slot).d = cached_best.0;
+                            (*slot).k = cached_best.1;
+                            (*slot).pos = cached_best.2;
+                            (*slot).u = cached_best.3;
+                            (*slot).par = cached_best.4;
+                        }
+                        (*slot).done_epoch.store(local_epoch, Ordering::Release);
                     }
-
-                    shared_done_cnt.fetch_add(1, Ordering::Release);
                 }
             });
         }
@@ -405,98 +618,195 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
         let mut lens_buf = Vec::<u32>::with_capacity(main_u.len());
         let mut lcs_buf = Vec::<u32>::with_capacity(main_u.len());
         let mut idx_buf = Vec::<usize>::with_capacity(main_u.len());
+        let mut main_cached_best = (f64::MAX, u64::MAX, 0usize, 0u32, 0u32);
 
         let mut cur: usize = 0;
-        for step in 0..(n - 1) {
-            let q_seq = seqs[cur].data.as_slice();
-            let q_len = lens_ref[cur];
-            let w = q_len.div_ceil(64).max(1);
-            unsafe {
-                crate::lcs::famsa_cpu_build_bitmasks_u64(
-                    q_seq.as_ptr(),
-                    q_len,
-                    u_buf_ptr as *mut u64,
-                    w,
-                );
-            }
-            shared_cur.store(cur, Ordering::Relaxed);
-            shared_w.store(w as usize, Ordering::Relaxed);
-            shared_done_cnt.store(0, Ordering::Relaxed);
-            shared_epoch.store(step + 1, Ordering::Release);
+        let mut epoch: usize = 0;
+        let mut prev_best_w: usize = usize::MAX;
+        let mut prev_best_pos: usize = 0;
 
-            // Process partition 0 on the main thread while helpers process 1..n_workers
-            if shared_remove_worker.load(Ordering::Relaxed) == 0 {
-                let rpos = shared_remove_pos.load(Ordering::Relaxed);
-                main_u.swap_remove(rpos);
-                main_d.swap_remove(rpos);
-                main_k.swap_remove(rpos);
-                main_p.swap_remove(rpos);
-            }
-            ptrs_buf.clear();
-            lens_buf.clear();
-            idx_buf.clear();
-            for (pos, (&u32_id, &cur_best)) in main_u.iter().zip(main_d.iter()).enumerate() {
-                let u = u32_id as usize;
-                if min_dist_lut(q_len, lens_ref[u], measure, lut_ref) <= cur_best {
-                    idx_buf.push(pos);
-                    ptrs_buf.push(seqs[u].data.as_ptr());
-                    lens_buf.push(lens_ref[u]);
-                }
-            }
-            if !idx_buf.is_empty() {
-                lcs_buf.resize(idx_buf.len(), 0);
-                unsafe {
-                    crate::lcs::famsa_cpu_lcs_one_vs_many(
-                        u_buf_ptr as *const u64,
-                        w,
-                        ptrs_buf.as_ptr(),
-                        lens_buf.as_ptr(),
-                        idx_buf.len() as u32,
-                        lcs_buf.as_mut_ptr(),
+        for step in 0..(n - 1) {
+            let gid = dup_group[cur] as usize;
+            let is_noop = group_max_visited[gid] > cur as i32;
+
+            if is_noop {
+                if prev_best_w == 0 {
+                    main_len[prev_best_pos] = u32::MAX;
+                    main_d[prev_best_pos] = f64::INFINITY;
+                    main_removed += 1;
+                    compact_partition(
+                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
                     );
-                }
-                for k in 0..idx_buf.len() {
-                    let pos = idx_buf[k];
-                    let u = main_u[pos];
-                    let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
-                    let key = pack_pair_key(cur as u32, u);
-                    if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
-                        main_d[pos] = d;
-                        main_k[pos] = key;
-                        main_p[pos] = cur as u32;
+                    main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
+                    unsafe {
+                        let slot = bests_ptr as *mut WorkerBest;
+                        (*slot).d = main_cached_best.0;
+                        (*slot).k = main_cached_best.1;
+                        (*slot).pos = main_cached_best.2;
+                        (*slot).u = main_cached_best.3;
+                        (*slot).par = main_cached_best.4;
+                    }
+                } else {
+                    shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
+                    shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
+                    shared_noop.store(true, Ordering::Relaxed);
+                    epoch += 1;
+                    shared_epoch.store(epoch, Ordering::Release);
+
+                    for wid in 1..n_workers {
+                        let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
+                        let mut spins = 0u32;
+                        while wb.done_epoch.load(Ordering::Acquire) != epoch {
+                            spins = spins.wrapping_add(1);
+                            if (spins & 255) == 0 {
+                                std::thread::yield_now();
+                            } else {
+                                std::hint::spin_loop();
+                            }
+                        }
                     }
                 }
-            }
-            let mut m_best_d = f64::MAX;
-            let mut m_best_k = u64::MAX;
-            let mut m_best_pos = 0usize;
-            let mut m_best_u = 0u32;
-            let mut m_best_par = 0u32;
-            for (pos, (&du, &ku)) in main_d.iter().zip(main_k.iter()).enumerate() {
-                if du < m_best_d || (du == m_best_d && ku < m_best_k) {
-                    m_best_d = du;
-                    m_best_k = ku;
-                    m_best_pos = pos;
-                    m_best_u = main_u[pos];
-                    m_best_par = main_p[pos];
+            } else {
+                group_max_visited[gid] = cur as i32;
+                let q_seq = seqs[cur].data.as_slice();
+                let q_len = lens_ref[cur];
+                let w = q_len.div_ceil(64).max(1);
+                unsafe {
+                    crate::lcs::famsa_cpu_build_bitmasks_u64(
+                        q_seq.as_ptr(),
+                        q_len,
+                        u_buf_ptr as *mut u64,
+                        w,
+                    );
                 }
-            }
-            unsafe {
-                let slot = bests_ptr as *mut WorkerBest;
-                (*slot).d = m_best_d;
-                (*slot).k = m_best_k;
-                (*slot).pos = m_best_pos;
-                (*slot).u = m_best_u;
-                (*slot).par = m_best_par;
-            }
+                let rem_active = (n - 1).saturating_sub(step);
+                let has_pm = (w as usize) <= pm_words && rem_active >= 8192;
+                if has_pm {
+                    unsafe {
+                        crate::lcs::famsa_cpu_build_pair_masks_u128(
+                            u_buf_ptr as *const u64,
+                            w,
+                            pm_buf_ptr as *mut u64,
+                        );
+                    }
+                }
 
-            let mut spins = 0u32;
-            while shared_done_cnt.load(Ordering::Acquire) < n_helpers {
-                spins = spins.wrapping_add(1);
-                if (spins & 255) == 0 {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
+                shared_remove_worker.store(prev_best_w, Ordering::Relaxed);
+                shared_remove_pos.store(prev_best_pos, Ordering::Relaxed);
+                shared_noop.store(false, Ordering::Relaxed);
+                shared_cur.store(cur, Ordering::Relaxed);
+                shared_w.store(w as usize, Ordering::Relaxed);
+                shared_has_pm.store(has_pm, Ordering::Relaxed);
+                epoch += 1;
+                shared_epoch.store(epoch, Ordering::Release);
+
+                // Process partition 0 on the main thread while helpers process 1..n_workers
+                let is_remove_me = prev_best_w == 0;
+                if is_remove_me {
+                    main_len[prev_best_pos] = u32::MAX;
+                    main_d[prev_best_pos] = f64::INFINITY;
+                    main_removed += 1;
+                    compact_partition(
+                        &mut main_u, &mut main_len, &mut main_ptr,
+                        &mut main_d, &mut main_k, &mut main_p, &mut main_removed,
+                    );
+                }
+                ptrs_buf.clear();
+                lens_buf.clear();
+                idx_buf.clear();
+                let mut prev_l = u32::MAX;
+                let mut lb = 0.0f64;
+                for pos in 0..main_len.len() {
+                    let l_u = main_len[pos];
+                    if l_u == u32::MAX {
+                        continue;
+                    }
+                    if l_u != prev_l {
+                        prev_l = l_u;
+                        lb = min_dist_lut(q_len, l_u, measure, lut_ref);
+                    }
+                    if lb <= main_d[pos] {
+                        idx_buf.push(pos);
+                        ptrs_buf.push(main_ptr[pos]);
+                        lens_buf.push(l_u);
+                    }
+                }
+                let mut main_dirty = false;
+                if !idx_buf.is_empty() {
+                    let pm_ptr = if has_pm {
+                        pm_buf_ptr as *const u64
+                    } else {
+                        std::ptr::null()
+                    };
+                    lcs_buf.resize(idx_buf.len(), 0);
+                    unsafe {
+                        crate::lcs::famsa_cpu_lcs_one_vs_many_pm(
+                            u_buf_ptr as *const u64,
+                            pm_ptr,
+                            w,
+                            ptrs_buf.as_ptr(),
+                            lens_buf.as_ptr(),
+                            idx_buf.len() as u32,
+                            lcs_buf.as_mut_ptr(),
+                        );
+                    }
+                    if !is_remove_me {
+                        for k in 0..idx_buf.len() {
+                            let pos = idx_buf[k];
+                            let u = main_u[pos];
+                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                            let key = pack_pair_key(cur as u32, u);
+                            if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
+                                main_d[pos] = d;
+                                main_k[pos] = key;
+                                main_p[pos] = cur as u32;
+                                if d < main_cached_best.0 || (d == main_cached_best.0 && key < main_cached_best.1) {
+                                    main_cached_best = (d, key, pos, u, cur as u32);
+                                    main_dirty = true;
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..idx_buf.len() {
+                            let pos = idx_buf[k];
+                            let u = main_u[pos];
+                            let d = dist_lut(lcs_buf[k], q_len, lens_buf[k], measure, lut_ref);
+                            let key = pack_pair_key(cur as u32, u);
+                            if d < main_d[pos] || (d == main_d[pos] && key < main_k[pos]) {
+                                main_d[pos] = d;
+                                main_k[pos] = key;
+                                main_p[pos] = cur as u32;
+                            }
+                        }
+                    }
+                }
+                if is_remove_me {
+                    main_cached_best = rescan_best(&main_u, &main_d, &main_k, &main_p);
+                    main_dirty = true;
+                }
+                if main_dirty {
+                    unsafe {
+                        let slot = bests_ptr as *mut WorkerBest;
+                        (*slot).d = main_cached_best.0;
+                        (*slot).k = main_cached_best.1;
+                        (*slot).pos = main_cached_best.2;
+                        (*slot).u = main_cached_best.3;
+                        (*slot).par = main_cached_best.4;
+                    }
+                }
+
+                for wid in 1..n_workers {
+                    let wb = unsafe { &*(bests_ptr as *const WorkerBest).add(wid) };
+                    let mut spins = 0u32;
+                    while wb.done_epoch.load(Ordering::Acquire) != epoch {
+                        spins = spins.wrapping_add(1);
+                        if (spins & 255) == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    }
                 }
             }
 
@@ -523,8 +833,8 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
                 v: best_par.max(best_u),
                 dist: best_d,
             });
-            shared_remove_worker.store(best_w, Ordering::Relaxed);
-            shared_remove_pos.store(best_pos, Ordering::Relaxed);
+            prev_best_w = best_w;
+            prev_best_pos = best_pos;
             cur = best_u as usize;
         }
 
@@ -535,16 +845,16 @@ pub fn cpu_boruvka_mst(seqs: &[&Sequence], measure: DistanceMeasure) -> Vec<MstE
 }
 
 /// Compute pairwise distance / PID matrix (f32), using GPU when available and profitable, else CPU SIMD.
-pub fn compute_dist_matrix_f32(
+pub fn compute_dist_matrix_f32_with_backend(
     seqs: &[&Sequence],
     measure: DistanceMeasure,
     pid: bool,
     square: bool,
     cuda: Option<&CudaBackend>,
-) -> Vec<f32> {
+) -> (Vec<f32>, bool) {
     let n = seqs.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let max_len = seqs.iter().map(|s| s.data.len()).max().unwrap_or(0);
     if let Some(gpu) = cuda {
@@ -552,7 +862,7 @@ pub fn compute_dist_matrix_f32(
             let (flat, offsets, lens) = pack_seqs_flat(seqs);
             let mode = if pid { 2 } else { measure.c_mode() };
             if let Ok(mat) = gpu.dist_matrix_f32(n as u32, &flat, &offsets, &lens, mode, square) {
-                return mat;
+                return (mat, true);
             }
         }
     }
@@ -602,7 +912,7 @@ pub fn compute_dist_matrix_f32(
                     }
                 },
             );
-        mat
+        (mat, false)
     } else {
         let rows: Vec<Vec<f32>> = (0..n)
             .into_par_iter()
@@ -639,8 +949,18 @@ pub fn compute_dist_matrix_f32(
         for r in rows {
             mat.extend_from_slice(&r);
         }
-        mat
+        (mat, false)
     }
+}
+
+fn compute_dist_matrix_f32(
+    seqs: &[&Sequence],
+    measure: DistanceMeasure,
+    pid: bool,
+    square: bool,
+    cuda: Option<&CudaBackend>,
+) -> Vec<f32> {
+    compute_dist_matrix_f32_with_backend(seqs, measure, pid, square, cuda).0
 }
 
 /// Export distance / PID matrix in exact FAMSA2 CSV format.
@@ -862,53 +1182,143 @@ pub fn build_nj_tree_from_dist(mut dist: Vec<f32>, n_seq: usize) -> TreeStructur
 }
 
 /// Build a partial guide tree for a subset of sequences (returns only the internal nodes, 0-based relative to `sub`).
+fn run_sl_mst_checked(
+    seqs: &[&Sequence],
+    measure: DistanceMeasure,
+    cuda: Option<&CudaBackend>,
+    allow_small_cpu: bool,
+) -> Result<(Vec<MstEdge>, MstBackendInfo), String> {
+    let n = seqs.len();
+    let pref = parse_mst_preference()?;
+    if cuda.is_none() && pref != MstPreference::Auto {
+        return Err(
+            "FAMSA_CUDA_MST=prim|boruvka was explicitly requested, but CUDA backend is unavailable"
+                .to_string(),
+        );
+    }
+    if let Some(gpu) = cuda {
+        if allow_small_cpu && n < 512 && pref == MstPreference::Auto {
+            return Ok((
+                cpu_boruvka_mst(seqs, measure),
+                MstBackendInfo {
+                    backend: "cpu".to_string(),
+                    fallback_reason: None,
+                },
+            ));
+        }
+        let (flat, offsets, lens) = pack_seqs_flat(seqs);
+        match gpu.mst_with_info(n as u32, &flat, &offsets, &lens, measure.c_mode()) {
+            Ok(((us, vs, ds), actual_backend, reason)) => {
+                if pref == MstPreference::ForcedPrim && actual_backend != "cuda_prim" {
+                    return Err(format!(
+                        "FAMSA_CUDA_MST=prim was forced, but executed backend reported '{actual_backend}' (reason='{reason}')"
+                    ));
+                }
+                if pref == MstPreference::ForcedBoruvka && actual_backend != "cuda_boruvka" {
+                    return Err(format!(
+                        "FAMSA_CUDA_MST=boruvka was forced, but executed backend reported '{actual_backend}' (reason='{reason}')"
+                    ));
+                }
+                let edges = us
+                    .into_iter()
+                    .zip(vs)
+                    .zip(ds)
+                    .map(|((u, v), dist)| MstEdge { u, v, dist })
+                    .collect();
+                let fallback_reason = if reason.is_empty() || reason == "forced_boruvka" {
+                    None
+                } else {
+                    Some(reason)
+                };
+                Ok((
+                    edges,
+                    MstBackendInfo {
+                        backend: actual_backend,
+                        fallback_reason,
+                    },
+                ))
+            }
+            Err((rc, reason)) => {
+                if pref != MstPreference::Auto || rc == -11 || rc == -23 {
+                    return Err(format!(
+                        "CUDA MST failed (rc={rc}, reason='{reason}'); refusing silent CPU fallback"
+                    ));
+                }
+                let edges = cpu_boruvka_mst(seqs, measure);
+                let fb = if reason.is_empty() {
+                    format!("cuda_mst_rc={rc}")
+                } else {
+                    format!("cuda_mst_rc={rc} ({reason})")
+                };
+                Ok((
+                    edges,
+                    MstBackendInfo {
+                        backend: "cpu".to_string(),
+                        fallback_reason: Some(fb),
+                    },
+                ))
+            }
+        }
+    } else {
+        Ok((
+            cpu_boruvka_mst(seqs, measure),
+            MstBackendInfo {
+                backend: "cpu".to_string(),
+                fallback_reason: None,
+            },
+        ))
+    }
+}
+
 fn build_partial_tree(
     sub: &[&Sequence],
     method: GuideTreeMethod,
     measure: DistanceMeasure,
     cuda: Option<&CudaBackend>,
-) -> Vec<TreeNode> {
+) -> Result<(Vec<TreeNode>, MstBackendInfo), String> {
     let n = sub.len();
     if n < 2 {
-        return Vec::new();
+        return Ok((
+            Vec::new(),
+            MstBackendInfo {
+                backend: "trivial".to_string(),
+                fallback_reason: None,
+            },
+        ));
     }
-    let full = match method {
+    let (full, info) = match method {
         GuideTreeMethod::Sl | GuideTreeMethod::Slink => {
-            let edges = if let Some(gpu) = cuda {
-                if n >= 512 {
-                    let (flat, offsets, lens) = pack_seqs_flat(sub);
-                    gpu.boruvka_mst(n as u32, &flat, &offsets, &lens, measure.c_mode())
-                        .map(|(us, vs, ds)| {
-                            us.into_iter()
-                                .zip(vs)
-                                .zip(ds)
-                                .map(|((u, v), dist)| MstEdge { u, v, dist })
-                                .collect()
-                        })
-                        .unwrap_or_else(|_| cpu_boruvka_mst(sub, measure))
-                } else {
-                    cpu_boruvka_mst(sub, measure)
-                }
-            } else {
-                cpu_boruvka_mst(sub, measure)
-            };
-            mst_edges_to_tree(n, edges)
+            let (edges, info) = run_sl_mst_checked(sub, measure, cuda, true)?;
+            // FAMSA uses SLINK as the partial generator even for -gt sl.
+            (linkage_tree(n, edges, true), info)
         }
         GuideTreeMethod::Upgma => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            build_upgma_tree_from_dist(d, n, false)
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma" } else { "cpu_upgma" }.to_string();
+            (
+                build_upgma_tree_from_dist(d, n, false),
+                MstBackendInfo { backend, fallback_reason: None },
+            )
         }
         GuideTreeMethod::UpgmaModified => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            build_upgma_tree_from_dist(d, n, true)
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
+            (
+                build_upgma_tree_from_dist(d, n, true),
+                MstBackendInfo { backend, fallback_reason: None },
+            )
         }
         GuideTreeMethod::Nj => {
-            let d = compute_dist_matrix_f32(sub, measure, false, false, cuda);
-            build_nj_tree_from_dist(d, n)
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(sub, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_nj" } else { "cpu_nj" }.to_string();
+            (
+                build_nj_tree_from_dist(d, n),
+                MstBackendInfo { backend, fallback_reason: None },
+            )
         }
         GuideTreeMethod::Imported => unreachable!(),
     };
-    full[n..].to_vec()
+    Ok((full[n..].to_vec(), info))
 }
 
 /// FastCLARANS medoid clustering on lower-triangle f32 distance matrix.
@@ -1073,11 +1483,11 @@ fn build_medoid_step(
     mp: &MedoidParams,
     previous_top: usize,
     cuda: Option<&CudaBackend>,
-) -> Vec<TreeNode> {
+) -> Result<(Vec<TreeNode>, MstBackendInfo), String> {
     let n = seqs.len();
     let thresh = mp.threshold.max(mp.num_seeds);
     if (!use_clarans && n <= mp.num_seeds) || (use_clarans && n <= thresh) {
-        let mut local = build_partial_tree(seqs, method, measure, cuda);
+        let (mut local, info) = build_partial_tree(seqs, method, measure, cuda)?;
         for node in &mut local {
             node.0 = if (node.0 as usize) < n {
                 seqs[node.0 as usize].sequence_no as i32
@@ -1090,7 +1500,7 @@ fn build_medoid_step(
                 node.1 + previous_top as i32 - n as i32
             };
         }
-        return local;
+        return Ok((local, info));
     }
 
     let k = mp.num_seeds.min(n);
@@ -1202,24 +1612,49 @@ fn build_medoid_step(
         }
     }
 
-    let sub_trees: Vec<Vec<TreeNode>> = (0..k)
+    let sub_results: Vec<(Vec<TreeNode>, Option<MstBackendInfo>)> = (0..k)
         .into_par_iter()
-        .map(|s_idx| {
+        .map(|s_idx| -> Result<(Vec<TreeNode>, Option<MstBackendInfo>), String> {
             if subgroups[s_idx].len() > 1 {
-                build_medoid_step(&subgroups[s_idx], method, measure, use_clarans, mp, sub_tops[s_idx], cuda)
+                let (st, info) = build_medoid_step(
+                    &subgroups[s_idx],
+                    method,
+                    measure,
+                    use_clarans,
+                    mp,
+                    sub_tops[s_idx],
+                    cuda,
+                )?;
+                Ok((st, Some(info)))
             } else {
-                Vec::new()
+                Ok((Vec::new(), None))
             }
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     let mut result = Vec::with_capacity(n - 1);
-    for st in sub_trees {
+    let mut observed_fb: Option<String> = None;
+    let mut used_cuda_sub = false;
+    for (st, maybe_info) in sub_results {
         result.extend(st);
+        if let Some(info) = maybe_info {
+            if info.backend.starts_with("cuda") {
+                used_cuda_sub = true;
+            }
+            if observed_fb.is_none() && info.fallback_reason.is_some() {
+                observed_fb = info.fallback_reason;
+            }
+        }
     }
 
     let seed_seqs: Vec<&Sequence> = seed_ids.iter().map(|&sid| seqs[sid]).collect();
-    let mut top_tree = build_partial_tree(&seed_seqs, method, measure, cuda);
+    let (mut top_tree, top_info) = build_partial_tree(&seed_seqs, method, measure, cuda)?;
+    if top_info.backend.starts_with("cuda") {
+        used_cuda_sub = true;
+    }
+    if observed_fb.is_none() && top_info.fallback_reason.is_some() {
+        observed_fb = top_info.fallback_reason;
+    }
     for node in &mut top_tree {
         node.0 = if (node.0 as usize) < k {
             let s_idx = node.0 as usize;
@@ -1243,7 +1678,137 @@ fn build_medoid_step(
         };
     }
     result.extend(top_tree);
-    result
+    let backend = if cuda.is_some() && used_cuda_sub {
+        "cuda_medoid"
+    } else if cuda.is_some() {
+        "cuda_medoid_cpu_leaves"
+    } else {
+        "cpu_medoid"
+    }
+    .to_string();
+    Ok((
+        result,
+        MstBackendInfo {
+            backend,
+            fallback_reason: observed_fb,
+        },
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MstBackendInfo {
+    pub backend: String,
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MstPreference {
+    Auto,
+    ForcedPrim,
+    ForcedBoruvka,
+}
+
+fn parse_mst_preference() -> Result<MstPreference, String> {
+    match std::env::var("FAMSA_CUDA_MST") {
+        Err(_) => Ok(MstPreference::Auto),
+        Ok(val) => {
+            let v = val.trim();
+            if v.is_empty() || v == "auto" {
+                Ok(MstPreference::Auto)
+            } else if v == "prim" {
+                Ok(MstPreference::ForcedPrim)
+            } else if v == "boruvka" {
+                Ok(MstPreference::ForcedBoruvka)
+            } else {
+                Err(format!(
+                    "Invalid FAMSA_CUDA_MST='{v}' (expected auto, prim, or boruvka)"
+                ))
+            }
+        }
+    }
+}
+
+/// Top-level guide tree builder for unique sequences (returns tree of length 2*n_unique - 1),
+/// optional MST total weight, and actual executed Stage 1 backend + fallback reason.
+/// Fails closed if `FAMSA_CUDA_MST=prim|boruvka` is explicitly forced and cannot run, or if
+/// the GPU Prim kernel reports an invariant violation (`rc == -11`).
+pub fn build_guide_tree_checked(
+    unique_seqs: &[&Sequence],
+    method: GuideTreeMethod,
+    heuristic: GuideTreeHeuristic,
+    measure: DistanceMeasure,
+    medoid: &MedoidParams,
+    cuda: Option<&CudaBackend>,
+) -> Result<(TreeStructure, Option<f64>, MstBackendInfo), String> {
+    let n = unique_seqs.len();
+    if n < 2 {
+        return Ok((
+            vec![(-1, -1); n],
+            Some(0.0),
+            MstBackendInfo {
+                backend: "trivial".to_string(),
+                fallback_reason: None,
+            },
+        ));
+    }
+
+    if heuristic != GuideTreeHeuristic::None && n >= medoid.threshold {
+        if matches!(method, GuideTreeMethod::Sl | GuideTreeMethod::Slink) {
+            let pref = parse_mst_preference()?;
+            if cuda.is_none() && pref != MstPreference::Auto {
+                return Err(
+                    "FAMSA_CUDA_MST=prim|boruvka was explicitly requested, but CUDA backend is unavailable"
+                        .to_string(),
+                );
+            }
+        }
+        let use_clarans = heuristic == GuideTreeHeuristic::MedoidTree;
+        let (internal, info) =
+            build_medoid_step(unique_seqs, method, measure, use_clarans, medoid, n, cuda)?;
+        let mut tree = vec![(-1, -1); n];
+        tree.extend(internal);
+        return Ok((tree, None, info));
+    }
+
+    match method {
+        GuideTreeMethod::Sl | GuideTreeMethod::Slink => {
+            let (edges, info) = run_sl_mst_checked(unique_seqs, measure, cuda, false)?;
+            let total_w: f64 = edges.iter().map(|e| e.dist).sum();
+            Ok((
+                linkage_tree(n, edges, method == GuideTreeMethod::Slink),
+                Some(total_w),
+                info,
+            ))
+        }
+        GuideTreeMethod::Upgma => {
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma" } else { "cpu_upgma" }.to_string();
+            Ok((
+                build_upgma_tree_from_dist(d, n, false),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::UpgmaModified => {
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_upgma_mod" } else { "cpu_upgma_mod" }.to_string();
+            Ok((
+                build_upgma_tree_from_dist(d, n, true),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::Nj => {
+            let (d, used_cuda) = compute_dist_matrix_f32_with_backend(unique_seqs, measure, false, false, cuda);
+            let backend = if used_cuda { "cuda_nj" } else { "cpu_nj" }.to_string();
+            Ok((
+                build_nj_tree_from_dist(d, n),
+                None,
+                MstBackendInfo { backend, fallback_reason: None },
+            ))
+        }
+        GuideTreeMethod::Imported => unreachable!(),
+    }
 }
 
 /// Top-level guide tree builder for unique sequences (returns tree of length 2*n_unique - 1).
@@ -1256,52 +1821,10 @@ pub fn build_guide_tree(
     medoid: &MedoidParams,
     cuda: Option<&CudaBackend>,
 ) -> (TreeStructure, Option<f64>) {
-    let n = unique_seqs.len();
-    if n < 2 {
-        return (vec![(-1, -1); n], Some(0.0));
-    }
-
-    if heuristic != GuideTreeHeuristic::None && n >= medoid.threshold {
-        let use_clarans = heuristic == GuideTreeHeuristic::MedoidTree;
-        let internal = build_medoid_step(unique_seqs, method, measure, use_clarans, medoid, n, cuda);
-        let mut tree = vec![(-1, -1); n];
-        tree.extend(internal);
-        return (tree, None);
-    }
-
-    match method {
-        GuideTreeMethod::Sl | GuideTreeMethod::Slink => {
-            let edges = if let Some(gpu) = cuda {
-                let (flat, offsets, lens) = pack_seqs_flat(unique_seqs);
-                gpu.boruvka_mst(n as u32, &flat, &offsets, &lens, measure.c_mode())
-                    .map(|(us, vs, ds)| {
-                        us.into_iter()
-                            .zip(vs)
-                            .zip(ds)
-                            .map(|((u, v), dist)| MstEdge { u, v, dist })
-                            .collect()
-                    })
-                    .unwrap_or_else(|_| cpu_boruvka_mst(unique_seqs, measure))
-            } else {
-                cpu_boruvka_mst(unique_seqs, measure)
-            };
-            let total_w: f64 = edges.iter().map(|e| e.dist).sum();
-            (mst_edges_to_tree(n, edges), Some(total_w))
-        }
-        GuideTreeMethod::Upgma => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_upgma_tree_from_dist(d, n, false), None)
-        }
-        GuideTreeMethod::UpgmaModified => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_upgma_tree_from_dist(d, n, true), None)
-        }
-        GuideTreeMethod::Nj => {
-            let d = compute_dist_matrix_f32(unique_seqs, measure, false, false, cuda);
-            (build_nj_tree_from_dist(d, n), None)
-        }
-        GuideTreeMethod::Imported => unreachable!(),
-    }
+    let (tree, w, _) =
+        build_guide_tree_checked(unique_seqs, method, heuristic, measure, medoid, cuda)
+            .expect("guide tree build failed");
+    (tree, w)
 }
 
 /// Parse Newick tree file into TreeStructure indexed by `sorted_seqs`.

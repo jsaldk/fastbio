@@ -63,6 +63,28 @@ void famsa_cpu_build_bitmasks_u64(
     }
 }
 
+void famsa_cpu_build_pair_masks_u128(
+    const uint64_t* U,
+    uint32_t W,
+    uint64_t* out_pair_u)
+{
+    if (W <= 4 && famsa_cpu_detect_isa() >= FAMSA_ISA_AVX2) {
+        famsa_cpu_build_pair_masks_u128_avx2(U, W, out_pair_u);
+        return;
+    }
+    for (uint32_t c0 = 0; c0 < 24; ++c0) {
+        const uint64_t* u0 = U + (size_t)c0 * W;
+        for (uint32_t c1 = 0; c1 < 24; ++c1) {
+            const uint64_t* u1 = U + (size_t)c1 * W;
+            uint64_t* dst = out_pair_u + ((size_t)(c0 * 24 + c1) * W) * 2;
+            for (uint32_t w = 0; w < W; ++w) {
+                dst[2 * w]     = u0[w];
+                dst[2 * w + 1] = u1[w];
+            }
+        }
+    }
+}
+
 void famsa_cpu_lcs_scalar(
     const uint64_t* U,
     uint32_t W,
@@ -126,6 +148,29 @@ void famsa_cpu_lcs_one_vs_many(
     }
 }
 
+void famsa_cpu_lcs_one_vs_many_pm(
+    const uint64_t* U,
+    const uint64_t* pair_u,
+    uint32_t W,
+    const uint8_t* const* target_seqs,
+    const uint32_t* target_lens,
+    uint32_t n_targets,
+    uint32_t* out_lcs)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_lcs_avx512(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        if (pair_u != NULL) {
+            famsa_cpu_lcs_avx2_pm(U, pair_u, W, target_seqs, target_lens, n_targets, out_lcs);
+        } else {
+            famsa_cpu_lcs_avx2(U, W, target_seqs, target_lens, n_targets, out_lcs);
+        }
+    } else {
+        famsa_cpu_lcs_scalar(U, W, target_seqs, target_lens, n_targets, out_lcs);
+    }
+}
+
 void famsa_cpu_dp_dot_row_scalar(
     const int64_t* s2_soa, uint32_t stride_j,
     const uint32_t* col1_syms, const int64_t* col1_cnts, uint32_t col1_size,
@@ -166,5 +211,340 @@ void famsa_cpu_dp_dot_row(
         famsa_cpu_dp_dot_row_avx2(s2_soa, stride_j, col1_syms, col1_cnts, col1_size, j_start, j_end, out_t);
     } else {
         famsa_cpu_dp_dot_row_scalar(s2_soa, stride_j, col1_syms, col1_cnts, col1_size, j_start, j_end, out_t);
+    }
+}
+
+void famsa_cpu_dp_row_seqseq_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row)
+{
+    if (j_start > j_end) return;
+    int64_t ld = curr_d[j_start - 1];
+    int64_t lh = curr_h[j_start - 1];
+    int64_t pd = prev_d[j_start - 1];
+    int64_t ph = prev_h[j_start - 1];
+    int64_t pv = prev_v[j_start - 1];
+
+    for (uint32_t j = j_start; j <= j_end; ++j) {
+        int64_t t = score_row[seq2_syms[j - 1]];
+        int64_t best_d;
+        uint8_t dir_d;
+        if (pd > ph && pd > pv) {
+            best_d = pd + t;
+            dir_d = 0;
+        } else if (ph >= pv) {
+            best_d = ph + t;
+            dir_d = 1;
+        } else {
+            best_d = pv + t;
+            dir_d = 2;
+        }
+
+        int64_t hd = ld + h_go;
+        int64_t hh = lh + h_ge;
+        int64_t best_h;
+        uint8_t dir_h;
+        if (hd > hh) {
+            best_h = hd;
+            dir_h = 0;
+        } else {
+            best_h = hh;
+            dir_h = 1;
+        }
+
+        int64_t ud = prev_d[j];
+        int64_t uh = prev_h[j];
+        int64_t uv = prev_v[j];
+        int64_t vd = ud + v_go;
+        int64_t vv = uv + v_ge;
+        int64_t best_v;
+        uint8_t dir_v;
+        if (vd > vv) {
+            best_v = vd;
+            dir_v = 0;
+        } else {
+            best_v = vv;
+            dir_v = 2;
+        }
+
+        curr_d[j] = best_d;
+        curr_h[j] = best_h;
+        curr_v[j] = best_v;
+        dp_row[j] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+
+        ld = best_d;
+        lh = best_h;
+        pd = ud;
+        ph = uh;
+        pv = uv;
+    }
+}
+
+void famsa_cpu_dp_row_seqseq(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* score_row,
+    const uint8_t* seq2_syms,
+    int64_t h_go, int64_t h_ge,
+    int64_t v_go, int64_t v_ge,
+    uint32_t j_start, uint32_t j_end,
+    uint8_t* dp_row)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_dp_row_seqseq_avx512(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            score_row, seq2_syms, h_go, h_ge, v_go, v_ge, j_start, j_end, dp_row);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        famsa_cpu_dp_row_seqseq_avx2(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            score_row, seq2_syms, h_go, h_ge, v_go, v_ge, j_start, j_end, dp_row);
+    } else {
+        famsa_cpu_dp_row_seqseq_scalar(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            score_row, seq2_syms, h_go, h_ge, v_go, v_ge, j_start, j_end, dp_row);
+    }
+}
+
+void famsa_cpu_dp_row_seqprof_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row)
+{
+    if (j_start > j_end) return;
+    int64_t ld = curr_d[j_start - 1];
+    int64_t lh = curr_h[j_start - 1];
+    int64_t lv = curr_v[j_start - 1];
+    int64_t pd = prev_d[j_start - 1];
+    int64_t ph = prev_h[j_start - 1];
+    int64_t pv = prev_v[j_start - 1];
+
+    for (uint32_t j = j_start; j <= j_end; ++j) {
+        int64_t tv = pv + gaps_p2_change[j];
+        int64_t best_d;
+        uint8_t dir_d;
+        if (pd > ph && pd > tv) {
+            best_d = pd;
+            dir_d = 0;
+        } else if (ph > tv) {
+            best_d = ph;
+            dir_d = 1;
+        } else {
+            best_d = tv;
+            dir_d = 2;
+        }
+        best_d += t_row[j];
+
+        int64_t gh = h_start[j];
+        int64_t h_dv = (ld > lv ? ld : lv) + gh;
+        uint8_t h_dv_dir = (ld > lv) ? 0 : 2;
+        int64_t hh = lh + h_cont[j];
+        int64_t best_h;
+        uint8_t dir_h;
+        if (h_dv > hh) {
+            best_h = h_dv;
+            dir_h = h_dv_dir;
+        } else {
+            best_h = hh;
+            dir_h = 1;
+        }
+
+        int64_t ud = prev_d[j];
+        int64_t uh = prev_h[j];
+        int64_t uv = prev_v[j];
+        int64_t v_dh = (ud > uh ? ud : uh) + v_start[j];
+        uint8_t v_dh_dir = (ud > uh) ? 0 : 1;
+        int64_t vv = uv + v_cont[j];
+        int64_t best_v;
+        uint8_t dir_v;
+        if (v_dh > vv) {
+            best_v = v_dh;
+            dir_v = v_dh_dir;
+        } else {
+            best_v = vv;
+            dir_v = 2;
+        }
+
+        curr_d[j] = best_d;
+        curr_h[j] = best_h;
+        curr_v[j] = best_v;
+        dp_row[j] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+
+        ld = best_d;
+        lh = best_h;
+        lv = best_v;
+        pd = ud;
+        ph = uh;
+        pv = uv;
+    }
+}
+
+void famsa_cpu_dp_row_profprof_scalar(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row)
+{
+    if (j_start > j_end) return;
+    int64_t ld = curr_d[j_start - 1];
+    int64_t lh = curr_h[j_start - 1];
+    int64_t lv = curr_v[j_start - 1];
+    int64_t pd = prev_d[j_start - 1];
+    int64_t ph = prev_h[j_start - 1];
+    int64_t pv = prev_v[j_start - 1];
+
+    for (uint32_t j = j_start; j <= j_end; ++j) {
+        int64_t n2 = p2_n_sym[j];
+        int64_t th = ph + n2 * row_delta_t;
+        int64_t tv = pv + gaps_p2_change[j] * col1_n_non_gaps;
+        int64_t best_d;
+        uint8_t dir_d;
+        if (pd > th && pd > tv) {
+            best_d = pd;
+            dir_d = 0;
+        } else if (th > tv) {
+            best_d = th;
+            dir_d = 1;
+        } else {
+            best_d = tv;
+            dir_d = 2;
+        }
+        best_d += t_row[j];
+
+        int64_t gh = n2 * row_h_start;
+        int64_t h_dv = (ld > lv ? ld : lv) + gh;
+        uint8_t h_dv_dir = (ld > lv) ? 0 : 2;
+        int64_t hh = lh + n2 * row_h_cont;
+        int64_t best_h;
+        uint8_t dir_h;
+        if (h_dv > hh) {
+            best_h = h_dv;
+            dir_h = h_dv_dir;
+        } else {
+            best_h = hh;
+            dir_h = 1;
+        }
+
+        int64_t ud = prev_d[j];
+        int64_t uh = prev_h[j];
+        int64_t uv = prev_v[j];
+        int64_t v_dh = (ud > uh ? ud : uh) + v_gap_start[j] * col1_n_non_gaps;
+        uint8_t v_dh_dir = (ud > uh) ? 0 : 1;
+        int64_t vv = uv + v_gap_cont[j] * col1_n_non_gaps;
+        int64_t best_v;
+        uint8_t dir_v;
+        if (v_dh > vv) {
+            best_v = v_dh;
+            dir_v = v_dh_dir;
+        } else {
+            best_v = vv;
+            dir_v = 2;
+        }
+
+        curr_d[j] = best_d;
+        curr_h[j] = best_h;
+        curr_v[j] = best_v;
+        dp_row[j] = (uint8_t)(dir_d | (dir_h << 2) | (dir_v << 4));
+
+        ld = best_d;
+        lh = best_h;
+        lv = best_v;
+        pd = ud;
+        ph = uh;
+        pv = uv;
+    }
+}
+
+void famsa_cpu_dp_row_seqprof(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* h_start,
+    const int64_t* h_cont,
+    const int64_t* v_start,
+    const int64_t* v_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_dp_row_seqprof_avx512(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, h_start, h_cont, v_start, v_cont,
+            j_start, j_end, dp_row);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        famsa_cpu_dp_row_seqprof_avx2(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, h_start, h_cont, v_start, v_cont,
+            j_start, j_end, dp_row);
+    } else {
+        famsa_cpu_dp_row_seqprof_scalar(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, h_start, h_cont, v_start, v_cont,
+            j_start, j_end, dp_row);
+    }
+}
+
+void famsa_cpu_dp_row_profprof(
+    const int64_t* prev_d, const int64_t* prev_h, const int64_t* prev_v,
+    int64_t* curr_d, int64_t* curr_h, int64_t* curr_v,
+    const int64_t* t_row,
+    const int64_t* gaps_p2_change,
+    const int64_t* p2_n_sym,
+    const int64_t* v_gap_start,
+    const int64_t* v_gap_cont,
+    int64_t col1_n_non_gaps,
+    int64_t row_delta_t,
+    int64_t row_h_start,
+    int64_t row_h_cont,
+    uint32_t j_start,
+    uint32_t j_end,
+    uint8_t* dp_row)
+{
+    int isa = famsa_cpu_detect_isa();
+    if (isa == FAMSA_ISA_AVX512) {
+        famsa_cpu_dp_row_profprof_avx512(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, p2_n_sym, v_gap_start, v_gap_cont,
+            col1_n_non_gaps, row_delta_t, row_h_start, row_h_cont,
+            j_start, j_end, dp_row);
+    } else if (isa == FAMSA_ISA_AVX2) {
+        famsa_cpu_dp_row_profprof_avx2(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, p2_n_sym, v_gap_start, v_gap_cont,
+            col1_n_non_gaps, row_delta_t, row_h_start, row_h_cont,
+            j_start, j_end, dp_row);
+    } else {
+        famsa_cpu_dp_row_profprof_scalar(
+            prev_d, prev_h, prev_v, curr_d, curr_h, curr_v,
+            t_row, gaps_p2_change, p2_n_sym, v_gap_start, v_gap_cont,
+            col1_n_non_gaps, row_delta_t, row_h_start, row_h_cont,
+            j_start, j_end, dp_row);
     }
 }
