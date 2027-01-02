@@ -6,6 +6,9 @@ license = "MIT"
 description = "Clean-room Rust + C11 SIMD multi-threaded drop-in accelerated replacement for SeqKit 2.8.0"
 build = "build.rs"
 
+[features]
+blood-backport = []
+
 [[bin]]
 name = "seqkit-fast"
 path = "src/main.rs"

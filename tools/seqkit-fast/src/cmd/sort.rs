@@ -485,13 +485,65 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 }
 
                 if ok {
+                    #[cfg(feature = "blood-backport")]
+                    let (key, skip) = {
+                        let key = |it: &SpanItem| {
+                            let start = it.key_off as usize;
+                            &buf[start..start + it.key_len as usize]
+                        };
+                        // Skip common bytes only at a token boundary. In particular,
+                        // skipping the "1" in "10"/"100" would change numeric order
+                        // for some suffixes with different leading-zero counts.
+                        // A monotonic sample makes a full key pass unlikely to pay.
+                        // Always sort. Sampling only decides whether to cache ranks.
+                        let ranked = natural && matches!(mode, SortMode::Id | SortMode::Name)
+                            && usize::BITS == 64 && items.len() >= 2048 && {
+                                let (mut up, mut down) = (false, false);
+                                items.windows(2).take(64).any(|pair| {
+                                    match natural_cmp(key(&pair[0]), key(&pair[1])) {
+                                        Ordering::Less => up = true,
+                                        Ordering::Greater => down = true,
+                                        Ordering::Equal => {}
+                                    }
+                                    up && down
+                                })
+                            };
+                        let mut skip = 0;
+                        if ranked {
+                            let first = key(&items[0]);
+                            skip = first.len();
+                            for it in &items[1..] {
+                                let other = key(it);
+                                skip = skip.min(other.len());
+                                let mut i = 0;
+                                while i < skip && first[i] == other[i] {
+                                    i += 1;
+                                }
+                                skip = i;
+                                if skip == 0 {
+                                    break;
+                                }
+                            }
+                            while skip > 0 && first[skip - 1].is_ascii_digit() {
+                                skip -= 1;
+                            }
+                            for item in &mut items {
+                                item.num_key = natural_rank(&key(item)[skip..]) as usize;
+                            }
+                        }
+                        (key, skip)
+                    };
                     let cmp = |a: &SpanItem, b: &SpanItem| -> Ordering {
                         let ord = match mode {
                             SortMode::Length | SortMode::Bases => a.num_key.cmp(&b.num_key),
+                            #[cfg(not(feature = "blood-backport"))]
                             SortMode::Id | SortMode::Name if natural => natural_cmp(
                                 &buf[a.key_off as usize..a.key_off as usize + a.key_len as usize],
                                 &buf[b.key_off as usize..b.key_off as usize + b.key_len as usize],
                             ),
+                            #[cfg(feature = "blood-backport")]
+                            SortMode::Id | SortMode::Name if natural => a.num_key.cmp(&b.num_key)
+                                .then_with(|| natural_cmp(&key(a)[skip..], &key(b)[skip..])),
                             _ => buf[a.key_off as usize..a.key_off as usize + a.key_len as usize]
                                 .cmp(&buf[b.key_off as usize..b.key_off as usize + b.key_len as usize]),
                         };
@@ -617,4 +669,99 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     out.finish()?;
     Ok(())
+}
+
+#[cfg(feature = "blood-backport")]
+/// First eight bytes of a key ordered like natural_cmp. Non-digits map
+/// to themselves. A digit run maps to a marker in '0'..='9' encoding
+/// significant length, the significant digits and the zero-padding count.
+/// Large counts saturate and end the key. Always resolve ties with natural_cmp.
+fn natural_rank(a: &[u8]) -> u64 {
+    let (mut p, mut bits, mut key) = (0usize, 64u32, 0u64);
+    while p < a.len() && bits > 0 {
+        bits -= 8;
+        if !a[p].is_ascii_digit() {
+            key |= (a[p] as u64) << bits;
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < a.len() && a[p] == b'0' {
+            p += 1;
+        }
+        let zeros = p - start;
+        let first = p;
+        while p < a.len() && a[p].is_ascii_digit() {
+            p += 1;
+        }
+        let n = p - first;
+        if n < 9 {
+            key |= (48 + n as u64) << bits;
+        } else {
+            key |= 57 << bits;
+            if bits == 0 {
+                break;
+            }
+            bits -= 8;
+            if n >= 264 {
+                return key | (255 << bits);
+            }
+            key |= ((n - 9) as u64) << bits;
+        }
+        for &c in &a[first..p] {
+            if bits == 0 {
+                return key;
+            }
+            bits -= 8;
+            key |= (c as u64) << bits;
+        }
+        if bits == 0 {
+            break;
+        }
+        bits -= 8;
+        if zeros >= 255 {
+            return key | (255 << bits);
+        }
+        key |= (zeros as u64) << bits;
+    }
+    key
+}
+
+#[cfg(all(test, feature = "blood-backport"))]
+mod natural_order_tests {
+    use super::{natural_cmp, natural_rank};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn decimal_ties_and_runs() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"0", b"00"), (b"x9", b"x10"), (b"A02", b"A010"),
+            (b"x1b", b"x10"), (b"009", b"10"), (b"x109", b"x1000"),
+            (b"x1z", b"x01a"), (b"z", b"z\x00"), (b"/", b"0"), (b"9", b":"),
+            (b"abcdefgh999", b"abcdefgh1000"), (b"\x80", b"\xff"),
+        ];
+        for &(a, b) in cases {
+            assert_eq!(natural_cmp(a, b), Ordering::Less);
+            assert_eq!(natural_cmp(b, a), Ordering::Greater);
+            assert!(natural_rank(a) <= natural_rank(b));
+        }
+    }
+
+    #[test]
+    fn truncated_ranks_never_reverse_numeric_order() {
+        let mut keys = Vec::new();
+        for n in [7, 8, 9, 10, 254, 255, 256, 263, 264, 265, 1000] {
+            for digit in [b'0', b'9'] {
+                let mut key = vec![digit; n];
+                key.extend_from_slice(b"1z");
+                keys.push(key);
+            }
+        }
+        for a in &keys {
+            for b in &keys {
+                let order = natural_cmp(a, b);
+                assert_eq!(natural_rank(a).cmp(&natural_rank(b)).then(order), order);
+            }
+        }
+    }
 }

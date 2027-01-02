@@ -153,3 +153,7 @@ cargo test
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Experimental natural ordering
+
+Build with `cargo build --release --features blood-backport` to try cached numeric keys for `sort -N`. Eligible 64-bit mapped inputs with at least 2,048 records use the existing numeric field for each key. Exact comparisons resolve every tie. A monotonic sample skips key construction. The alternative comparator also handles streaming and two-pass natural sorts. The default build keeps the original logic. Blood is only used for prototyping.
