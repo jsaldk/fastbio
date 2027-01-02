@@ -16,10 +16,11 @@ Composes with `nextlib.pdb` without altering existing defaults or requiring any 
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import islice
 import math
 import os
@@ -73,8 +74,9 @@ class FastPdbFallbackRequired(ValueError):
 class DecompressionBudget:
     """Thread-safe, deadlock-free per-file and overall live decoded-byte budget.
 
-    Defaults (`16 MiB` per-file, `512 MiB` aggregate) allow up to 32 concurrent workers
-    without artificial serialization while strictly bounding decoded peak memory.
+    Defaults (`16 MiB` per file, `512 MiB` aggregate) can admit 32 full-sized
+    reservations. This covers live payloads owned by the loader. Decoder scratch,
+    allocator capacity and data retained by callers are outside the budget.
     """
 
     def __init__(self, max_file_bytes: int = 16 * 1024 * 1024, max_total_bytes: int = 512 * 1024 * 1024):
@@ -89,6 +91,7 @@ class DecompressionBudget:
         self._peak_used = 0
         self._waiters = 0
         self._cv = threading.Condition()
+        self._atomic_batch_lock = threading.Lock()
 
     @property
     def used(self) -> int:
@@ -352,8 +355,9 @@ def _decompress_gz_stdlib_bounded(path: Path, max_bytes: int) -> bytes:
     if comp_size < 18:
         raise ValueError(f"{path}: truncated gzip stream")
 
-    out = bytearray()
-    with path.open("rb", buffering=32768) as raw:
+    # Close the output buffer even when a caller keeps the exception traceback.
+    # getvalue() also avoids an explicit full bytearray-to-bytes conversion.
+    with path.open("rb", buffering=32768) as raw, BytesIO() as out:
         in_buf = b""
         pos = 0
         eof = False
@@ -405,7 +409,7 @@ def _decompress_gz_stdlib_bounded(path: Path, max_bytes: int) -> bytes:
             if pos >= len(in_buf) and not _refill():
                 if members == 0:
                     raise ValueError(f"{path}: empty gzip file")
-                return bytes(out)
+                return out.getvalue()
 
             hdr, hcrc = _read_exact(10, 0)
             if hdr[0] != 0x1F or hdr[1] != 0x8B or hdr[2] != 0x08:
@@ -441,15 +445,16 @@ def _decompress_gz_stdlib_bounded(path: Path, max_bytes: int) -> bytes:
                             raise ValueError(f"{path}: truncated deflate stream")
                         src = in_buf[pos:]
                         pos = len(in_buf)
-                    remaining = max_bytes - len(out)
+                    remaining = max_bytes - out.tell()
                     limit = min(32768, remaining + 1)
                     piece = dec.decompress(src, limit)
                     if piece:
-                        if len(out) + len(piece) > max_bytes:
+                        if out.tell() + len(piece) > max_bytes:
                             raise ValueError(f"{path}: decompressed gzip exceeds max_file_bytes {max_bytes}")
-                        out.extend(piece)
+                        out.write(piece)
                         crc = zlib.crc32(piece, crc)
                         member_out = (member_out + len(piece)) & 0xFFFFFFFF
+                        del piece
             except zlib.error as exc:
                 raise ValueError(f"{path}: corrupt gzip stream: {exc}") from exc
 
@@ -472,12 +477,19 @@ def _decode_spec_bytes(
     handle: _FastGzHandle | None,
 ) -> bytes:
     if not spec.is_gz:
-        size = spec.path.stat().st_size
-        if size > max_bytes:
-            raise ValueError(f"{spec.path}: exceeds max_file_bytes {max_bytes}")
-        data = spec.path.read_bytes()
-        if len(data) > max_bytes:
-            raise ValueError(f"{spec.path}: file grew past max_file_bytes {max_bytes}")
+        # The path may have grown or been replaced since the reservation.
+        # Read at most the bytes paid for, then check EOF on the same descriptor.
+        try:
+            with spec.path.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size > max_bytes:
+                    raise ValueError(f"{spec.path}: exceeds reserved byte limit {max_bytes}")
+                data = stream.read(max_bytes)
+                if stream.read(1):
+                    raise ValueError(f"{spec.path}: file grew past reserved byte limit {max_bytes}")
+        except BaseException:
+            # A caller retaining an EOF or close error must not retain the payload.
+            data = b""
+            raise
         if not data:
             raise ValueError(f"{spec.path}: empty PDB")
         return data
@@ -518,7 +530,7 @@ def read_pdb_bytes_bounded(
     b.reserve(held)
     try:
         handle = load_fastgz_handle(fastgz_lib) if (spec.is_gz and use_fastgz) else None
-        data = _decode_spec_bytes(spec, limit, handle)
+        data = _decode_spec_bytes(spec, held, handle)
         held = b.shrink(held, len(data))
         return data
     finally:
@@ -546,9 +558,12 @@ def read_pdb_bytes_leased(
     b.reserve(held)
     try:
         handle = load_fastgz_handle(fastgz_lib) if (spec.is_gz and use_fastgz) else None
-        data = _decode_spec_bytes(spec, limit, handle)
+        data = _decode_spec_bytes(spec, held, handle)
         held = b.shrink(held, len(data))
-        yield data
+        try:
+            yield data
+        finally:
+            del data
     finally:
         b.release(held)
 
@@ -637,6 +652,9 @@ def iter_pdb_batch_bytes(
 ) -> Iterator[tuple[str, bytes]]:
     """Stream `(stem, raw_bytes)` in canonical stem order with `O(workers)` bounded memory.
 
+    The budget covers iterator-owned payloads. Callers retaining yielded bytes after
+    advancing or closing the iterator manage that memory themselves.
+
     Note: streaming yields earlier valid items as they arrive; use `load_pdb_batch_bytes`
     or `load_family_chains` for all-or-nothing atomic publication.
     """
@@ -654,27 +672,24 @@ def iter_pdb_batch_bytes(
                 use_fastgz=(handle is not None),
                 fastgz_lib=fastgz_lib,
             ) as data:
-                yield (sp.stem, data)
+                try:
+                    yield (sp.stem, data)
+                finally:
+                    del data
         return
 
     limit = b.effective_max_file_bytes
     cancel_evt = threading.Event()
 
-    def _load_leased(sp: StructureSpec, lease: _BudgetLease) -> tuple[str, bytes]:
-        if cancel_evt.is_set():
-            lease.release()
-            return sp.stem, b""
-        try:
-            data = _decode_spec_bytes(sp, limit, handle)
+    def _load_leased(sp: StructureSpec, lease: _BudgetLease, payload: list[tuple[str, bytes]]) -> None:
+        if not cancel_evt.is_set():
+            data = _decode_spec_bytes(sp, lease.amount, handle)
             lease.shrink(len(data))
-            return sp.stem, data
-        except BaseException:
-            lease.release()
-            raise
+            payload.append((sp.stem, data))
 
     it = iter(specs)
     next_spec: list[StructureSpec] = []
-    pending: deque[tuple[object, _BudgetLease]] = deque()
+    pending: deque[tuple[Future[None], _BudgetLease, list[tuple[str, bytes]]]] = deque()
 
     def _fill_pending(pool: ThreadPoolExecutor) -> None:
         while len(pending) < workers:
@@ -691,35 +706,34 @@ def iter_pdb_batch_bytes(
                 return
             next_spec.pop()
             lease = _BudgetLease(b, need)
+            # Keep bytes in a slot the iterator owns, independent of the Future's lifetime.
+            payload: list[tuple[str, bytes]] = []
             try:
-                fut = pool.submit(_load_leased, sp, lease)
+                fut = pool.submit(_load_leased, sp, lease, payload)
             except BaseException:
                 lease.release()
                 raise
-            pending.append((fut, lease))
+            pending.append((fut, lease, payload))
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         try:
             _fill_pending(pool)
             while pending:
-                fut, lease = pending.popleft()
-                try:
-                    item = fut.result()
-                    yield item
-                finally:
-                    lease.release()
+                # Keep the active job in the cleanup queue until it finishes.
+                # If result() is interrupted, join its worker before releasing.
+                fut, lease, payload = pending[0]
+                fut.result()
+                yield payload.pop()
+                lease.release()
+                pending.popleft()
                 _fill_pending(pool)
-        except BaseException:
-            cancel_evt.set()
-            for fut, _lease in pending:
-                fut.cancel()
-            raise
         finally:
             cancel_evt.set()
-            for fut, _lease in pending:
+            for fut, _lease, _payload in pending:
                 fut.cancel()
             pool.shutdown(wait=True)
-            for _fut, lease in pending:
+            for _fut, lease, payload in pending:
+                payload.clear()
                 lease.release()
 
 
@@ -777,20 +791,39 @@ def load_pdb_batch_bytes(
     use_fastgz: bool = True,
     fastgz_lib: Path | str | None = None,
 ) -> list[tuple[str, bytes]]:
-    """Load an entire directory of `.pdb` (and opt-in `.pdb.gz`) atomically in stem order."""
+    """Load a directory of `.pdb` (and opt-in `.pdb.gz`) atomically in stem order.
+
+    Multi-file atomic loads sharing one budget take turns. Each load can use
+    multiple workers. Single-file and streaming reads still use the byte budget.
+    """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     specs = discover_family_pdbs(family_dir, allow_gz=allow_gz)
     b = budget or DecompressionBudget()
     handle = load_fastgz_handle(fastgz_lib) if use_fastgz else None
+    # Two multi-file batches can each retain enough bytes to block the other.
+    # Single reads and workers within a batch can still proceed concurrently.
+    guard = b._atomic_batch_lock if len(specs) > 1 else nullcontext()
+    with guard:
+        return _load_atomic_bytes(specs, b, handle, workers)
+
+
+def _load_atomic_bytes(
+    specs: list[StructureSpec],
+    b: DecompressionBudget,
+    handle: _FastGzHandle | None,
+    workers: int,
+) -> list[tuple[str, bytes]]:
     limit = b.effective_max_file_bytes
     retained_leases: list[_BudgetLease] = []
     retained_bytes = 0
+    # Workers write separate indices. Futures signal completion without holding
+    # extra references to payloads when an exception keeps the traceback alive.
+    results: list[tuple[str, bytes] | None] = [None] * len(specs)
 
     try:
         if workers == 1 or len(specs) <= 1:
-            out: list[tuple[str, bytes]] = []
-            for sp in specs:
+            for idx, sp in enumerate(specs):
                 rem = b.max_total_bytes - retained_bytes
                 if rem <= 0:
                     raise ValueError(f"{sp.path}: batch exceeds max_total_bytes {b.max_total_bytes}")
@@ -799,34 +832,32 @@ def load_pdb_batch_bytes(
                 b.reserve(need)
                 lease = _BudgetLease(b, need)
                 try:
-                    data = _decode_spec_bytes(sp, file_limit, handle)
+                    data = _decode_spec_bytes(sp, lease.amount, handle)
                     lease.shrink(len(data))
                 except BaseException:
                     lease.release()
                     raise
                 retained_leases.append(lease)
                 retained_bytes += lease.amount
-                out.append((sp.stem, data))
-            return out
+                results[idx] = (sp.stem, data)
+                del data
+            return results  # type: ignore[return-value]
 
-        results: list[tuple[str, bytes] | None] = [None] * len(specs)
         cancel_evt = threading.Event()
         indexed = iter(enumerate(specs))
         next_item: list[tuple[int, StructureSpec]] = []
-        pending: deque[tuple[object, _BudgetLease]] = deque()
+        pending: deque[tuple[Future[None], _BudgetLease]] = deque()
         window = max(workers, workers * 2)
 
-        def _load_atomic(idx: int, sp: StructureSpec, file_limit: int, lease: _BudgetLease) -> tuple[int, tuple[str, bytes]]:
+        def _load_atomic(idx: int, sp: StructureSpec, lease: _BudgetLease) -> None:
             if cancel_evt.is_set():
-                lease.release()
-                return idx, (sp.stem, b"")
+                return
             try:
-                data = _decode_spec_bytes(sp, file_limit, handle)
+                data = _decode_spec_bytes(sp, lease.amount, handle)
                 lease.shrink(len(data))
-                return idx, (sp.stem, data)
+                results[idx] = (sp.stem, data)
             except BaseException:
                 cancel_evt.set()
-                lease.release()
                 raise
 
         def _fill(pool: ThreadPoolExecutor) -> None:
@@ -849,7 +880,7 @@ def load_pdb_batch_bytes(
                 next_item.pop()
                 lease = _BudgetLease(b, need)
                 try:
-                    fut = pool.submit(_load_atomic, idx, sp, file_limit, lease)
+                    fut = pool.submit(_load_atomic, idx, sp, lease)
                 except BaseException:
                     lease.release()
                     raise
@@ -859,27 +890,27 @@ def load_pdb_batch_bytes(
             try:
                 _fill(pool)
                 while pending:
-                    fut, lease = pending.popleft()
-                    idx, val = fut.result()
-                    results[idx] = val
+                    fut, lease = pending[0]
+                    fut.result()
                     retained_leases.append(lease)
+                    pending.popleft()
                     retained_bytes += lease.amount
                     if not cancel_evt.is_set():
                         _fill(pool)
-            except BaseException:
-                cancel_evt.set()
-                for fut, _lease in pending:
-                    fut.cancel()
-                raise
             finally:
                 cancel_evt.set()
                 for fut, _lease in pending:
                     fut.cancel()
                 pool.shutdown(wait=True)
+                if pending:
+                    results.clear()
                 for _fut, lease in pending:
                     lease.release()
 
         return results  # type: ignore[return-value]
+    except BaseException:
+        results.clear()
+        raise
     finally:
         for lease in retained_leases:
             lease.release()
@@ -919,7 +950,7 @@ def load_family_chains(
             b.reserve(held)
             try:
                 try:
-                    chain, raw_len = handle.load_pdb_ca_file(sp.stem, sp.path, sp.is_gz, limit)
+                    chain, raw_len = handle.load_pdb_ca_file(sp.stem, sp.path, sp.is_gz, held)
                     held = b.shrink(held, raw_len)
                     return chain
                 except FastPdbFallbackRequired:
