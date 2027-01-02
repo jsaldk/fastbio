@@ -169,3 +169,253 @@ fn fail_closed_on_invalid_inputs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multislab_parity_across_threads_simd_and_components() {
+    let dir = temp_dir("multislab_parity");
+    let inp = dir.join("cluster240.xyzr");
+    let mut text = String::new();
+    // Component 1: dense 5x5x8 globular core with buried interior atoms (200 atoms)
+    let mut idx = 0usize;
+    for ix in 0..5 {
+        for iy in 0..5 {
+            for iz in 0..8 {
+                let jitter = ((idx * 37 % 17) as f64 - 8.0) * 0.03;
+                let x = ix as f64 * 2.1 + jitter;
+                let y = iy as f64 * 2.1 - jitter * 0.7;
+                let z = iz as f64 * 2.1 + jitter * 0.5;
+                let r = 1.55 + ((idx % 5) as f64) * 0.12;
+                text.push_str(&format!("{:.4} {:.4} {:.4} {:.3}\n", x, y, z, r));
+                idx += 1;
+            }
+        }
+    }
+    // Component 2: separated 40-atom cluster to exercise -all_components & component sorting
+    for ix in 0..4 {
+        for iy in 0..5 {
+            for iz in 0..2 {
+                let x = 25.0 + ix as f64 * 2.2;
+                let y = iy as f64 * 2.2;
+                let z = iz as f64 * 2.2;
+                text.push_str(&format!("{:.4} {:.4} {:.4} 1.750\n", x, y, z));
+            }
+        }
+    }
+    fs::write(&inp, text).unwrap();
+
+    let run_case = |tag: &str, extra: &[&str]| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let of = dir.join(tag);
+        let af = dir.join(tag);
+        let mut cmd = Command::new(bin());
+        cmd.args([
+            "-if", inp.to_str().unwrap(),
+            "-of", of.to_str().unwrap(),
+            "-af", af.to_str().unwrap(),
+            "-density", "2.0",
+        ]);
+        cmd.args(extra);
+        let st = cmd.output().unwrap();
+        assert!(st.status.success(), "case {} failed: {}", tag, String::from_utf8_lossy(&st.stderr));
+        (
+            fs::read(dir.join(format!("{}.vert", tag))).unwrap(),
+            fs::read(dir.join(format!("{}.face", tag))).unwrap(),
+            fs::read(dir.join(format!("{}.area", tag))).unwrap(),
+        )
+    };
+
+    let ref_1t_scalar = run_case("t1_scalar", &["-t", "1", "--simd", "scalar"]);
+    let t4_scalar = run_case("t4_scalar", &["-t", "4", "--simd", "scalar"]);
+    let t1_avx2 = run_case("t1_avx2", &["-t", "1", "--simd", "avx2"]);
+    let t4_avx2 = run_case("t4_avx2", &["-t", "4", "--simd", "avx2"]);
+    let t8_auto = run_case("t8_auto", &["-t", "8", "--simd", "auto"]);
+    assert_eq!(ref_1t_scalar, t4_scalar, "1t scalar != 4t scalar");
+    assert_eq!(ref_1t_scalar, t1_avx2, "1t scalar != 1t avx2");
+    assert_eq!(ref_1t_scalar, t4_avx2, "1t scalar != 4t avx2");
+    assert_eq!(ref_1t_scalar, t8_auto, "1t scalar != 8t auto");
+
+    // Multi-component (-all_components) exact parity
+    let ac_1t = run_case("ac_t1", &["-t", "1", "--simd", "scalar", "-all_components"]);
+    let ac_4t = run_case("ac_t4", &["-t", "4", "--simd", "auto", "-all_components"]);
+    assert_eq!(ac_1t, ac_4t, "-all_components 1t scalar != 4t auto");
+    // Component 1 files must exist
+    assert!(dir.join("ac_t4_1.vert").exists() && dir.join("ac_t4_1.face").exists());
+    assert_eq!(
+        fs::read(dir.join("ac_t1_1.vert")).unwrap(),
+        fs::read(dir.join("ac_t4_1.vert")).unwrap(),
+        "component 1 .vert mismatch"
+    );
+    assert_eq!(
+        fs::read(dir.join("ac_t1_1.face")).unwrap(),
+        fs::read(dir.join("ac_t4_1.face")).unwrap(),
+        "component 1 .face mismatch"
+    );
+
+    // Hidden-GPU --device auto must cleanly fall back to CPU and match byte-for-byte
+    let auto_nogpu = Command::new(bin())
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .args([
+            "-if", inp.to_str().unwrap(),
+            "-of", dir.join("auto_nogpu").to_str().unwrap(),
+            "-af", dir.join("auto_nogpu").to_str().unwrap(),
+            "-density", "2.0",
+            "-t", "4",
+            "--device", "auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        auto_nogpu.status.success(),
+        "--device auto with hidden GPU failed: {}",
+        String::from_utf8_lossy(&auto_nogpu.stderr)
+    );
+    assert_eq!(ref_1t_scalar.0, fs::read(dir.join("auto_nogpu.vert")).unwrap());
+    assert_eq!(ref_1t_scalar.1, fs::read(dir.join("auto_nogpu.face")).unwrap());
+    assert_eq!(ref_1t_scalar.2, fs::read(dir.join("auto_nogpu.area")).unwrap());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_parsers_utf8_and_error_lines() {
+    let dir = temp_dir("par_parsers");
+
+    // 1. >70 KiB .xyzrn with scientific notation, high-precision floats, comments, and CRLF
+    let big_xyzr = dir.join("big.xyzrn");
+    let mut s = String::from("# header comment\r\n");
+    for i in 0..2400 {
+        let x = (i % 20) as f64 * 2.5 + 1.2345678901234567e-2;
+        let y = ((i / 20) % 20) as f64 * 2.5;
+        let z = (i / 400) as f64 * 2.5;
+        if i % 3 == 0 {
+            s.push_str(&format!("{:.6e} {:.4} {:.12} 1.7000 ATOM_{}\r\n", x, y, z, i));
+        } else {
+            s.push_str(&format!("{:.4} {:.4} {:.4} 1.70 ATOM_{}\n", x, y, z, i));
+        }
+    }
+    assert!(s.len() > 70_000);
+    fs::write(&big_xyzr, &s).unwrap();
+
+    let run_area = |inp: &PathBuf, tag: &str, t: &str| -> Vec<u8> {
+        let af = dir.join(tag);
+        let st = Command::new(bin())
+            .args(["-if", inp.to_str().unwrap(), "-af", af.to_str().unwrap(), "-surface", "ases", "-t", t])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{} failed: {}", tag, String::from_utf8_lossy(&st.stderr));
+        fs::read(dir.join(format!("{}.area", tag))).unwrap()
+    };
+    assert_eq!(run_area(&big_xyzr, "xyzr_1t", "1"), run_area(&big_xyzr, "xyzr_4t", "4"));
+
+    // 2. Malformed line past 65 KiB boundary must fail closed with exact line number
+    let mut bad_s = s.clone();
+    let bad_line_num = bad_s.lines().count() + 1;
+    bad_s.push_str("1.0 2.0 bad_z 1.7\n");
+    let bad_xyzr = dir.join("bad_big.xyzr");
+    fs::write(&bad_xyzr, bad_s).unwrap();
+    let bad_out = Command::new(bin())
+        .args(["-if", bad_xyzr.to_str().unwrap(), "-surface", "ases", "-t", "4"])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let err_msg = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        err_msg.contains(&format!("line {}", bad_line_num)),
+        "expected line {} in error, got: {}",
+        bad_line_num,
+        err_msg
+    );
+
+    // 3. >70 KiB .pdb including a multibyte UTF-8 line splitting fixed columns 12..20
+    let big_pdb = dir.join("big.pdb");
+    let mut pdb = String::new();
+    // Multibyte UTF-8 inside atom/resname columns must be skipped safely without UB/panic
+    pdb.push_str("ATOM      0  µµµ ALA A   0       0.000   0.000   0.000  1.00 10.00           C\n");
+    for i in 0..1100 {
+        let x = (i % 15) as f64 * 2.4;
+        let y = ((i / 15) % 15) as f64 * 2.4;
+        let z = (i / 225) as f64 * 2.4;
+        pdb.push_str(&format!(
+            "ATOM  {:5}  CA  ALA A{:4}    {:8.3}{:8.3}{:8.3}  1.00 10.00           C\n",
+            i + 1,
+            (i % 999) + 1,
+            x,
+            y,
+            z
+        ));
+    }
+    assert!(pdb.len() > 70_000);
+    fs::write(&big_pdb, pdb).unwrap();
+    assert_eq!(run_area(&big_pdb, "pdb_1t", "1"), run_area(&big_pdb, "pdb_4t", "4"));
+
+    // 4. >70 KiB .cif file
+    let big_cif = dir.join("big.cif");
+    let mut cif = String::from(
+        "data_test\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n\
+         _atom_site.label_comp_id\n_atom_site.label_alt_id\n_atom_site.auth_seq_id\n\
+         _atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n",
+    );
+    for i in 0..2400 {
+        let x = (i % 18) as f64 * 2.4;
+        let y = ((i / 18) % 18) as f64 * 2.4;
+        let z = (i / 324) as f64 * 2.4;
+        cif.push_str(&format!("ATOM CA ALA . {} {:.3} {:.3} {:.3}\n", i + 1, x, y, z));
+    }
+    assert!(cif.len() > 70_000);
+    fs::write(&big_cif, cif).unwrap();
+    assert_eq!(run_area(&big_cif, "cif_1t", "1"), run_area(&big_cif, "cif_4t", "4"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pair_arc_equal_start_tiebreak_ses_parity() {
+    let dir = temp_dir("pair_tiebreak");
+    let inp = dir.join("tie4.xyzr");
+    fs::write(
+        &inp,
+        "-1.5 0.0 0.0 1.0\n1.5 0.0 0.0 1.0\n0.0 3.0 -2.0 1.5\n0.0 1.5 0.0 1.0\n",
+    )
+    .unwrap();
+
+    let run_mode = |tag: &str, simd: &str| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let of = dir.join(tag);
+        let af = dir.join(tag);
+        let out = Command::new(bin())
+            .args([
+                "-if",
+                inp.to_str().unwrap(),
+                "-of",
+                of.to_str().unwrap(),
+                "-af",
+                af.to_str().unwrap(),
+                "-density",
+                "3.0",
+                "-t",
+                "1",
+                "--simd",
+                simd,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "msms-fast --simd {simd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            fs::read(dir.join(format!("{tag}.vert"))).unwrap(),
+            fs::read(dir.join(format!("{tag}.face"))).unwrap(),
+            fs::read(dir.join(format!("{tag}.area"))).unwrap(),
+        )
+    };
+
+    let ref_scalar = run_mode("scalar", "scalar");
+    for simd in ["avx2", "avx512", "auto"] {
+        let got = run_mode(simd, simd);
+        assert_eq!(ref_scalar.2, got.2, "per-atom .area mismatch for --simd {simd}");
+        assert_eq!(ref_scalar.0, got.0, ".vert mismatch for --simd {simd}");
+        assert_eq!(ref_scalar.1, got.1, ".face mismatch for --simd {simd}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

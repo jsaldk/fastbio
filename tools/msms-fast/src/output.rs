@@ -150,146 +150,179 @@ pub fn write_mesh_files(
     let face_path = format!("{}.face", base);
     let nt = threads.max(1);
 
-    // Format and write .vert in parallel chunks.
-    {
-        let nv = mesh.vx.len();
-        let n_chunks = if nv < 4096 { 1 } else { nt.min(16) };
-        let chunk = (nv + n_chunks - 1) / n_chunks;
-        let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
-        std::thread::scope(|s| {
-            for (ci, bslot) in bufs.iter_mut().enumerate() {
-                let lo = ci * chunk;
-                let hi = (lo + chunk).min(nv);
-                if lo >= hi {
-                    continue;
+    // Format and write .vert and .face concurrently in bounded parallel waves
+    // (~20 MiB peak buffer vs ~190 MiB full-buffer, and only ~9 waves -> zero spawn overhead).
+    let nt_half = (nt / 2).max(1);
+    let mut r_vert: Result<(), String> = Ok(());
+    let mut r_face: Result<(), String> = Ok(());
+
+    std::thread::scope(|outer| {
+        outer.spawn(|| {
+            r_vert = (|| -> Result<(), String> {
+                let nv = mesh.vx.len();
+                let f = File::create(Path::new(&vert_path))
+                    .map_err(|e| format!("cannot create '{}': {}", vert_path, e))?;
+                let mut w = BufWriter::with_capacity(4 << 20, f);
+                if !no_header {
+                    writeln!(w, "# MSMS solvent excluded surface vertices for {}", input_label)
+                        .map_err(|e| e.to_string())?;
+                    writeln!(w, "#vertex #sphere density probe_r").map_err(|e| e.to_string())?;
+                    writeln!(
+                        w,
+                        "{:7} {:7} {:5.2} {:5.2}",
+                        nv,
+                        atoms.len(),
+                        density,
+                        probe_radius
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
-                s.spawn(move || {
-                    let mut b = Vec::with_capacity((hi - lo) * 84);
-                    let mut line = [0u8; 160];
-                    for i in lo..hi {
-                        let mut c = 0usize;
-                        c = fmt_f9_3(&mut line, c, mesh.vx[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_f9_3(&mut line, c, mesh.vy[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_f9_3(&mut line, c, mesh.vz[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_f9_3(&mut line, c, mesh.nx[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_f9_3(&mut line, c, mesh.ny[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_f9_3(&mut line, c, mesh.nz[i]);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.v_face_idx[i], 7);
-                        line[c] = b' '; c += 1;
-                        let sp = mesh.v_sphere[i];
-                        c = fmt_i_width(&mut line, c, sp, 7);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.v_type[i], 2);
-                        line[c] = b' '; c += 1;
-                        if atoms.has_names {
-                            if let Some(nm) = atoms.names.get((sp - 1).max(0) as usize) {
-                                let nb = nm.as_bytes();
-                                if c + nb.len() + 1 <= line.len() {
-                                    line[c..c + nb.len()].copy_from_slice(nb);
-                                    c += nb.len();
-                                } else {
-                                    b.extend_from_slice(&line[..c]);
-                                    b.extend_from_slice(nb);
-                                    b.push(b'\n');
-                                    continue;
-                                }
+                const VERT_WAVE: usize = 262_144;
+                let n_chunks = if nv < 4096 { 1 } else { nt_half.min(8) };
+                let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
+                let mut wave_lo = 0usize;
+                while wave_lo < nv {
+                    let wave_hi = (wave_lo + VERT_WAVE).min(nv);
+                    let wlen = wave_hi - wave_lo;
+                    let chunk = (wlen + n_chunks - 1) / n_chunks;
+                    std::thread::scope(|s| {
+                        for (ci, bslot) in bufs.iter_mut().enumerate() {
+                            let lo = wave_lo + ci * chunk;
+                            let hi = (lo + chunk).min(wave_hi);
+                            bslot.clear();
+                            if lo >= hi {
+                                continue;
                             }
+                            s.spawn(move || {
+                                let need = (hi - lo) * 84;
+                                if bslot.capacity() < need {
+                                    bslot.reserve(need - bslot.len());
+                                }
+                                let mut line = [0u8; 160];
+                                for i in lo..hi {
+                                    let mut c = 0usize;
+                                    c = fmt_f9_3(&mut line, c, mesh.vx[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_f9_3(&mut line, c, mesh.vy[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_f9_3(&mut line, c, mesh.vz[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_f9_3(&mut line, c, mesh.nx[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_f9_3(&mut line, c, mesh.ny[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_f9_3(&mut line, c, mesh.nz[i]);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.v_face_idx[i], 7);
+                                    line[c] = b' '; c += 1;
+                                    let sp = mesh.v_sphere[i];
+                                    c = fmt_i_width(&mut line, c, sp, 7);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.v_type[i], 2);
+                                    line[c] = b' '; c += 1;
+                                    if atoms.has_names {
+                                        let nb = atoms.name_bytes((sp - 1).max(0) as usize);
+                                        if !nb.is_empty() {
+                                            if c + nb.len() + 1 <= line.len() {
+                                                line[c..c + nb.len()].copy_from_slice(nb);
+                                                c += nb.len();
+                                            } else {
+                                                bslot.extend_from_slice(&line[..c]);
+                                                bslot.extend_from_slice(nb);
+                                                bslot.push(b'\n');
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    line[c] = b'\n'; c += 1;
+                                    bslot.extend_from_slice(&line[..c]);
+                                }
+                            });
                         }
-                        line[c] = b'\n'; c += 1;
-                        b.extend_from_slice(&line[..c]);
+                    });
+                    for b in &bufs {
+                        if !b.is_empty() {
+                            w.write_all(b).map_err(|e| e.to_string())?;
+                        }
                     }
-                    *bslot = b;
-                });
-            }
-        });
-
-        let f = File::create(Path::new(&vert_path))
-            .map_err(|e| format!("cannot create '{}': {}", vert_path, e))?;
-        let mut w = BufWriter::with_capacity(1 << 20, f);
-        if !no_header {
-            writeln!(w, "# MSMS solvent excluded surface vertices for {}", input_label)
-                .map_err(|e| e.to_string())?;
-            writeln!(w, "#vertex #sphere density probe_r").map_err(|e| e.to_string())?;
-            writeln!(
-                w,
-                "{:7} {:7} {:5.2} {:5.2}",
-                nv,
-                atoms.len(),
-                density,
-                probe_radius
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        for b in &bufs {
-            w.write_all(b).map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())?;
-    }
-
-    // Format and write .face in parallel chunks.
-    {
-        let nf = mesh.f_v1.len();
-        let n_chunks = if nf < 4096 { 1 } else { nt.min(16) };
-        let chunk = (nf + n_chunks - 1) / n_chunks;
-        let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
-        std::thread::scope(|s| {
-            for (ci, bslot) in bufs.iter_mut().enumerate() {
-                let lo = ci * chunk;
-                let hi = (lo + chunk).min(nf);
-                if lo >= hi {
-                    continue;
+                    wave_lo = wave_hi;
                 }
-                s.spawn(move || {
-                    let mut b = Vec::with_capacity((hi - lo) * 32);
-                    let mut line = [0u8; 64];
-                    for i in lo..hi {
-                        let mut c = 0usize;
-                        c = fmt_i_width(&mut line, c, mesh.f_v1[i], 6);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.f_v2[i], 6);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.f_v3[i], 6);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.f_type[i], 2);
-                        line[c] = b' '; c += 1;
-                        c = fmt_i_width(&mut line, c, mesh.f_ses_idx[i], 6);
-                        line[c] = b'\n'; c += 1;
-                        b.extend_from_slice(&line[..c]);
-                    }
-                    *bslot = b;
-                });
-            }
+                w.flush().map_err(|e| e.to_string())
+            })();
         });
 
-        let f = File::create(Path::new(&face_path))
-            .map_err(|e| format!("cannot create '{}': {}", face_path, e))?;
-        let mut w = BufWriter::with_capacity(1 << 20, f);
-        if !no_header {
-            writeln!(w, "# MSMS solvent excluded surface faces for {}", input_label)
-                .map_err(|e| e.to_string())?;
-            writeln!(w, "#faces  #sphere density probe_r").map_err(|e| e.to_string())?;
-            writeln!(
-                w,
-                "{:7} {:7} {:5.2} {:5.2}",
-                nf,
-                atoms.len(),
-                density,
-                probe_radius
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        for b in &bufs {
-            w.write_all(b).map_err(|e| e.to_string())?;
-        }
-        w.flush().map_err(|e| e.to_string())?;
-    }
-
+        outer.spawn(|| {
+            r_face = (|| -> Result<(), String> {
+                let nf = mesh.f_v1.len();
+                let f = File::create(Path::new(&face_path))
+                    .map_err(|e| format!("cannot create '{}': {}", face_path, e))?;
+                let mut w = BufWriter::with_capacity(4 << 20, f);
+                if !no_header {
+                    writeln!(w, "# MSMS solvent excluded surface faces for {}", input_label)
+                        .map_err(|e| e.to_string())?;
+                    writeln!(w, "#faces  #sphere density probe_r").map_err(|e| e.to_string())?;
+                    writeln!(
+                        w,
+                        "{:7} {:7} {:5.2} {:5.2}",
+                        nf,
+                        atoms.len(),
+                        density,
+                        probe_radius
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                const FACE_WAVE: usize = 524_288;
+                let n_chunks = if nf < 4096 { 1 } else { nt_half.min(8) };
+                let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
+                let mut wave_lo = 0usize;
+                while wave_lo < nf {
+                    let wave_hi = (wave_lo + FACE_WAVE).min(nf);
+                    let wlen = wave_hi - wave_lo;
+                    let chunk = (wlen + n_chunks - 1) / n_chunks;
+                    std::thread::scope(|s| {
+                        for (ci, bslot) in bufs.iter_mut().enumerate() {
+                            let lo = wave_lo + ci * chunk;
+                            let hi = (lo + chunk).min(wave_hi);
+                            bslot.clear();
+                            if lo >= hi {
+                                continue;
+                            }
+                            s.spawn(move || {
+                                let need = (hi - lo) * 32;
+                                if bslot.capacity() < need {
+                                    bslot.reserve(need - bslot.len());
+                                }
+                                let mut line = [0u8; 64];
+                                for i in lo..hi {
+                                    let mut c = 0usize;
+                                    c = fmt_i_width(&mut line, c, mesh.f_v1[i], 6);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.f_v2[i], 6);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.f_v3[i], 6);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.f_type[i], 2);
+                                    line[c] = b' '; c += 1;
+                                    c = fmt_i_width(&mut line, c, mesh.f_ses_idx[i], 6);
+                                    line[c] = b'\n'; c += 1;
+                                    bslot.extend_from_slice(&line[..c]);
+                                }
+                            });
+                        }
+                    });
+                    for b in &bufs {
+                        if !b.is_empty() {
+                            w.write_all(b).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    wave_lo = wave_hi;
+                }
+                w.flush().map_err(|e| e.to_string())
+            })();
+        });
+    });
+    r_vert?;
+    r_face?;
     Ok(())
 }
 
@@ -312,14 +345,13 @@ pub fn write_area_file(
     }
     writeln!(w, " ").map_err(|e| e.to_string())?;
 
-    let mut buf = Vec::with_capacity(atoms.len() * (16 + areas.len() * 18));
     let mut line = [0u8; 256];
     for i in 0..atoms.len() {
         let mut c = fmt_i_width(&mut line, 0, i as i32, 6);
         line[c] = b' '; c += 1;
         for a in areas {
             if c + 24 > line.len() {
-                buf.extend_from_slice(&line[..c]);
+                w.write_all(&line[..c]).map_err(|e| e.to_string())?;
                 c = 0;
             }
             c = fmt_f_w_4(&mut line, c, a.atom_ses[i], 8);
@@ -328,23 +360,22 @@ pub fn write_area_file(
             line[c] = b' '; c += 1;
         }
         if atoms.has_names {
-            let nb = atoms.names[i].as_bytes();
+            let nb = atoms.name_bytes(i);
             if c + nb.len() + 1 <= line.len() {
                 line[c..c + nb.len()].copy_from_slice(nb);
                 c += nb.len();
                 line[c] = b'\n'; c += 1;
-                buf.extend_from_slice(&line[..c]);
+                w.write_all(&line[..c]).map_err(|e| e.to_string())?;
             } else {
-                buf.extend_from_slice(&line[..c]);
-                buf.extend_from_slice(nb);
-                buf.push(b'\n');
+                w.write_all(&line[..c]).map_err(|e| e.to_string())?;
+                w.write_all(nb).map_err(|e| e.to_string())?;
+                w.write_all(b"\n").map_err(|e| e.to_string())?;
             }
         } else {
             line[c] = b'\n'; c += 1;
-            buf.extend_from_slice(&line[..c]);
+            w.write_all(&line[..c]).map_err(|e| e.to_string())?;
         }
     }
-    w.write_all(&buf).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

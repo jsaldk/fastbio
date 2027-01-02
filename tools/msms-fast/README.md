@@ -66,6 +66,29 @@ crn_2x2x2 (2,616 atoms, d=3.0 tses)           CPU 1t (AVX2)       1.2x    0.316s
 1crn (327 atoms, d=3.0 tses)                  CPU 8t (AVX2)       1.0x    0.027s -> 0.026s   12.0 MiB -> 12.0 MiB (0 VRAM) 100% bit-exact
 ```
 
+### 10WH CPU Speed & Memory Upgrade (v0.2.0 -> Current, CPU AVX2)
+
+Interleaved 3-repeat medians after warmup on real wwPDB structures (`100%` SHA-256 bit-exact `.vert`/`.face`/`.area` parity across `1t`/`8t`/`16t`, `--simd scalar`/`avx2`/`auto`, `-all_components`, `-surface ases`, cgroup-oversubscribed `taskset -c 0 -t 8`, and hidden-GPU `--device auto`; AMD EPYC AVX2 CPU, `0 MiB` VRAM). Adds slab-streamed Stage 5 Surface Nets with 1-bit `phi <= 0` planes and compact per-slice vertex indices (cutting peak RSS up to `3.39x`), full SoA SIMD SDF and vertex projection (`scalar`/`AVX2`/`AVX-512`), 1-cache-line packed `atom_xyzr`/`atom_xyzt` (`4x4`/`8x4` SIMD transpose) and `f32` arc bounding spheres, exact IEEE-754 SIMD `acos`/`atan2` pair-arc decomposition with large-coverage blocker partitioning, 64-bit word-packed exterior flood-fill, parallel `.xyzr`/`.pdb`/`.cif` parsers, parallel CSR arc tables, and dual-stream `.vert`/`.face` writers:
+
+```text
+Workload                                      Mode                Speedup   Before -> After    RSS Before -> After          Mem Cut   Parity
+---------------------------------------------------------------------------------------------------------------------------------------------------
+7ua3 (150,220 atoms, d=3.0 tses)              CPU 16t (AVX2)        1.71x   3.927s -> 2.300s   1492.4 -> 464.1 MiB (0 VRAM)   3.22x   100% bit-exact
+7ua3 (150,220 atoms, d=3.0 tses)              CPU 8t  (AVX2)        1.63x   6.066s -> 3.731s   1455.0 -> 429.5 MiB (0 VRAM)   3.39x   100% bit-exact
+7ua3 (150,220 atoms, d=1.0 tses)              CPU 16t (AVX2)        1.46x   1.892s -> 1.294s    607.7 -> 260.9 MiB (0 VRAM)   2.33x   100% bit-exact
+7ua3 (150,220 atoms, d=1.0 tses)              CPU 1t  (AVX2)        1.38x  11.585s -> 8.394s    588.0 -> 226.7 MiB (0 VRAM)   2.59x   100% bit-exact
+7ua3 (150,220 atoms, -surface ases)           CPU 16t (AVX2)        1.59x   0.969s -> 0.609s    362.5 -> 254.1 MiB (0 VRAM)   1.43x   100% bit-exact
+7ua3 (150,220 atoms, -surface ases)           CPU 1t  (AVX2)        1.41x   5.869s -> 4.161s    313.1 -> 195.5 MiB (0 VRAM)   1.60x   100% bit-exact
+1aon (58,870 atoms, d=3.0 tses)               CPU 16t (AVX2)        1.41x   1.252s -> 0.888s    438.1 -> 170.1 MiB (0 VRAM)   2.57x   100% bit-exact
+1aon (58,870 atoms, d=1.0 tses)               CPU 1t  (AVX2)        1.41x   4.533s -> 3.225s    225.1 -> 148.1 MiB (0 VRAM)   1.52x   100% bit-exact
+1aon (58,870 atoms, -surface ases)            CPU 16t (AVX2)        1.69x   0.449s -> 0.265s    140.4 ->  99.3 MiB (0 VRAM)   1.41x   100% bit-exact
+crn_5x5x4.xyzr.gz (32,700 atoms, d=1.0)       CPU 16t (AVX2)        1.59x   0.214s -> 0.135s     58.8 ->  41.1 MiB (0 VRAM)   1.43x   100% bit-exact
+1brs (5,151 atoms, d=3.0 tses)                CPU 16t (AVX2)        1.31x   0.133s -> 0.101s     40.7 ->  23.9 MiB (0 VRAM)   1.70x   100% bit-exact
+1brs (5,151 atoms, d=3.0 --simd scalar)       CPU 4t  (Scalar)      1.14x   0.254s -> 0.223s     39.3 ->  26.0 MiB (0 VRAM)   1.51x   100% bit-exact
+1brs (5,151 atoms, d=1.0 -all_components)     CPU 4t  (AVX2)        1.38x   0.149s -> 0.107s     19.1 ->  14.1 MiB (0 VRAM)   1.35x   100% bit-exact
+1aon (58,870 atoms, d=1.0 taskset -c 0 -t 8)  CPU 8t on 1 core      1.38x   4.502s -> 3.254s    213.7 -> 121.5 MiB (0 VRAM)   1.76x   100% bit-exact
+```
+
 ---
 
 ## Scientific Parity vs Stock MSMS v2.6.1
