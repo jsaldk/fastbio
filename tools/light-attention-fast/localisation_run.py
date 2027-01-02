@@ -12,10 +12,6 @@ import argparse
 import csv
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-from torch.nn.utils.rnn import pad_sequence
-
 from tmbed_run import cache_from_env, embed_all, encoder_input
 from tmbed_run import embed  # noqa: F401  re-exported: tests/test_tmbed_localisation_runners.py imports it from here
 
@@ -25,35 +21,70 @@ COMPARTMENTS = ("Cell membrane", "Cytoplasm", "Endoplasmic reticulum", "Golgi ap
 # Residues per Light Attention batch; long sequences go alone.
 BATCH_RESIDUES = 4000
 
+_LIGHT_ATTENTION_CLS: type | None = None
 
-class LightAttention(nn.Module):
-    """Inference-only copy of protein-localization models/light_attention.py (MIT), same parameter names."""
 
-    def __init__(self, embeddings_dim=1024, output_dim=10, kernel_size=9):
-        super().__init__()
-        self.feature_convolution = nn.Conv1d(embeddings_dim, embeddings_dim, kernel_size, padding=kernel_size // 2)
-        self.attention_convolution = nn.Conv1d(embeddings_dim, embeddings_dim, kernel_size, padding=kernel_size // 2)
-        self.linear = nn.Sequential(nn.Linear(2 * embeddings_dim, 32), nn.Dropout(), nn.ReLU(), nn.BatchNorm1d(32))
-        self.output = nn.Linear(32, output_dim)
+def _get_light_attention_cls() -> type:
+    global _LIGHT_ATTENTION_CLS
+    if _LIGHT_ATTENTION_CLS is not None:
+        return _LIGHT_ATTENTION_CLS
+    import torch
+    import torch.nn as nn
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        o = self.feature_convolution(x)
-        attention = self.attention_convolution(x).masked_fill(~mask[:, None, :], -1e9)
-        pooled = torch.sum(o * torch.softmax(attention, dim=-1), dim=-1)
-        # Padding must not win the max either.
-        peak, _ = torch.max(o.masked_fill(~mask[:, None, :], -1e9), dim=-1)
-        return self.output(self.linear(torch.cat([pooled, peak], dim=-1)))
+    class LightAttention(nn.Module):
+        """Inference-only copy of protein-localization models/light_attention.py (MIT), same parameter names."""
+
+        def __init__(self, embeddings_dim=1024, output_dim=10, kernel_size=9):
+            super().__init__()
+            self.feature_convolution = nn.Conv1d(embeddings_dim, embeddings_dim, kernel_size, padding=kernel_size // 2)
+            self.attention_convolution = nn.Conv1d(embeddings_dim, embeddings_dim, kernel_size, padding=kernel_size // 2)
+            self.linear = nn.Sequential(nn.Linear(2 * embeddings_dim, 32), nn.Dropout(), nn.ReLU(), nn.BatchNorm1d(32))
+            self.output = nn.Linear(32, output_dim)
+
+        def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            o = self.feature_convolution(x)
+            attention = self.attention_convolution(x).masked_fill(~mask[:, None, :], -1e9)
+            pooled = torch.sum(o * torch.softmax(attention, dim=-1), dim=-1)
+            # Padding must not win the max either.
+            peak, _ = torch.max(o.masked_fill(~mask[:, None, :], -1e9), dim=-1)
+            return self.output(self.linear(torch.cat([pooled, peak], dim=-1)))
+
+    _LIGHT_ATTENTION_CLS = LightAttention
+    return LightAttention
+
+
+def __getattr__(name: str):
+    if name == "LightAttention":
+        cls = _get_light_attention_cls()
+        globals()[name] = cls
+        return cls
+    if name == "torch":
+        import torch
+        globals()[name] = torch
+        return torch
+    if name == "nn":
+        import torch.nn as nn
+        globals()[name] = nn
+        return nn
+    if name == "pad_sequence":
+        from torch.nn.utils.rnn import pad_sequence
+        globals()[name] = pad_sequence
+        return pad_sequence
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
     records, key, chunks = [], None, []
-    for line in path.read_text().splitlines():
-        if line.startswith(">"):
-            if key is not None:
-                records.append((key, "".join(chunks)))
-            key, chunks = line[1:].split()[0], []
-        elif line.strip():
-            chunks.append(line.strip().upper())
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if key is not None:
+                    records.append((key, "".join(chunks)))
+                key, chunks = line[1:].split()[0], []
+            else:
+                s = line.strip()
+                if s:
+                    chunks.append(s.upper())
     if key is not None:
         records.append((key, "".join(chunks)))
     return records
@@ -84,6 +115,9 @@ def main() -> int:
     records = [(k, s) for k, s in all_records if s]
     probabilities: dict[str, list[float]] = {}
     if records:
+        import torch
+        from torch.nn.utils.rnn import pad_sequence
+
         use_cuda = (not args.cpu) and torch.cuda.is_available()
         device = torch.device("cuda" if use_cuda else "cpu")
         if device.type == "cpu" and args.threads > 0:
@@ -96,7 +130,7 @@ def main() -> int:
             threads=(args.threads or None),
         )
 
-        model = LightAttention()
+        model = _get_light_attention_cls()()
         state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["model_state_dict"]
         model.load_state_dict(state)
         model = model.to(device).eval()
