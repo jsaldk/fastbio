@@ -1,28 +1,119 @@
-#!/usr/bin/env python3
-"""Portable drop-in CataPro CLI wrapper backed by catapro-fast."""
-import argparse, os, shutil, sys
+#!/bin/sh
+# Portable drop-in CataPro CLI wrapper backed by catapro-fast.
+set -eu
 
-BIN = os.path.join(os.environ.get("FASTBIO_BIN_DIR", ""), "catapro-fast") if os.environ.get("FASTBIO_BIN_DIR") else (shutil.which("catapro-fast") or "catapro-fast")
+if [ -n "${FASTBIO_BIN_DIR:-}" ]; then
+    BIN="${FASTBIO_BIN_DIR}/catapro-fast"
+else
+    BIN="$(command -v catapro-fast 2>/dev/null || printf '%s' catapro-fast)"
+fi
 
-def main() -> None:
-    if not any(a in ("-inp_fpath", "-out_fpath", "-model_dpath", "-batch_size") for a in sys.argv[1:]):
-        os.execvp(BIN, [BIN] + sys.argv[1:])
-    p = argparse.ArgumentParser(prog="catapro", description="Drop-in CataPro CLI backed by catapro-fast")
-    p.add_argument("-inp_fpath", required=True)
-    p.add_argument("-model_dpath", default=os.environ.get("CATAPRO_FAST_WEIGHTS", os.path.expanduser("~/.cache/fastbio/catapro-fast")))
-    p.add_argument("-batch_size", type=int, default=64)
-    p.add_argument("-device", default="auto")
-    p.add_argument("-out_fpath", default="catapro_predict_score.csv")
-    args, extra = p.parse_known_args()
-    dev_raw = args.device.strip().lower()
-    gpu_id = dev_raw.split(":", 1)[1] if dev_raw.startswith("cuda:") else None
-    dev = "cuda" if dev_raw.startswith("cuda") else ("cpu" if dev_raw == "cpu" else "auto")
-    cmd = [BIN, "predict", "-i", args.inp_fpath, "-o", args.out_fpath, "--device", dev]
-    if os.path.isfile(os.path.join(args.model_dpath, "prot_t5_xl_u50.t5enc")):
-        cmd += ["--weights-dir", args.model_dpath]
-    if gpu_id is not None:
-        cmd += ["--gpu-id", gpu_id]
-    os.execvp(BIN, cmd + extra)
+HAS_LEGACY=0
+for a in "$@"; do
+    case "$a" in
+        -inp_fpath|-out_fpath|-model_dpath|-batch_size)
+            HAS_LEGACY=1; break ;;
+    esac
+done
 
-if __name__ == "__main__":
-    main()
+if [ "$HAS_LEGACY" -eq 0 ]; then
+    exec "$BIN" "$@"
+fi
+
+usage() {
+    cat <<'EOF'
+usage: catapro [-h] -inp_fpath INP_FPATH [-model_dpath MODEL_DPATH]
+               [-batch_size BATCH_SIZE] [-device DEVICE]
+               [-out_fpath OUT_FPATH]
+
+Drop-in CataPro CLI backed by catapro-fast
+EOF
+}
+
+INP_FPATH=""
+MODEL_DPATH="${CATAPRO_FAST_WEIGHTS:-${HOME}/.cache/fastbio/catapro-fast}"
+DEVICE="auto"
+OUT_FPATH="catapro_predict_score.csv"
+EXTRA_COUNT=0
+EXTRA_PREFIX="__FB_EXTRA_"
+
+need_val() {
+    if [ "$1" -lt 2 ]; then
+        printf 'catapro: error: argument %s: expected one argument\n' "$2" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    arg="$1"
+    case "$arg" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -inp_fpath)
+            need_val "$#" "$arg"; INP_FPATH="$2"; shift 2 ;;
+        -inp_fpath=*)
+            INP_FPATH="${arg#*=}"; shift ;;
+        -model_dpath)
+            need_val "$#" "$arg"; MODEL_DPATH="$2"; shift 2 ;;
+        -model_dpath=*)
+            MODEL_DPATH="${arg#*=}"; shift ;;
+        -batch_size)
+            need_val "$#" "$arg"; shift 2 ;;
+        -batch_size=*)
+            shift ;;
+        -device)
+            need_val "$#" "$arg"; DEVICE="$2"; shift 2 ;;
+        -device=*)
+            DEVICE="${arg#*=}"; shift ;;
+        -out_fpath)
+            need_val "$#" "$arg"; OUT_FPATH="$2"; shift 2 ;;
+        -out_fpath=*)
+            OUT_FPATH="${arg#*=}"; shift ;;
+        *)
+            EXTRA_COUNT=$((EXTRA_COUNT + 1))
+            eval "${EXTRA_PREFIX}${EXTRA_COUNT}=\$arg"
+            shift ;;
+    esac
+done
+
+if [ -z "$INP_FPATH" ]; then
+    printf 'catapro: error: the following arguments are required: -inp_fpath\n' >&2
+    exit 2
+fi
+
+DEV_RAW="$(printf '%s' "$DEVICE" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+GPU_ID=""
+case "$DEV_RAW" in
+    cuda:*)
+        DEV="cuda"
+        GPU_ID="${DEV_RAW#cuda:}"
+        ;;
+    cuda*)
+        DEV="cuda"
+        ;;
+    cpu)
+        DEV="cpu"
+        ;;
+    *)
+        DEV="auto"
+        ;;
+esac
+
+set -- predict -i "$INP_FPATH" -o "$OUT_FPATH" --device "$DEV"
+if [ -f "${MODEL_DPATH}/prot_t5_xl_u50.t5enc" ]; then
+    set -- "$@" --weights-dir "$MODEL_DPATH"
+fi
+if [ -n "$GPU_ID" ]; then
+    set -- "$@" --gpu-id "$GPU_ID"
+fi
+
+i=1
+while [ "$i" -le "$EXTRA_COUNT" ]; do
+    eval "val=\${${EXTRA_PREFIX}${i}}"
+    set -- "$@" "$val"
+    i=$((i + 1))
+done
+
+exec "$BIN" "$@"
