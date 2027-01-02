@@ -107,6 +107,11 @@ fn candidate_so_paths() -> Vec<String> {
             }
         }
     }
+    // A standalone build already carries its own shims. Never search the
+    // working directory or system path for a replacement after a failed probe.
+    if option_env!("FASTBIO_SHIM_LOCATOR").is_some() {
+        return paths;
+    }
     if let Ok(cwd) = std::env::current_dir() {
         for sub in ["", "lib", "target/release", "target/debug"] {
             for name in &names {

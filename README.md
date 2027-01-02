@@ -1054,7 +1054,9 @@ curl -fsSL https://raw.githubusercontent.com/jsaldk/fastbio/main/install.sh | ba
 curl -fsSL https://raw.githubusercontent.com/jsaldk/fastbio/main/install.sh | bash -s -- --list
 ```
 
-Every single-tool tarball includes the zero-dependency binary, dual CUDA 13/12 `.so` libraries (`dlopen`, automatic CPU fallback if no GPU), and the drop-in upstream CLI wrapper (e.g., `muscle`, `mafft`, `famsa`, `plmc`, `enzymm`). Pass `--no-wrapper` to skip installing the short upstream alias, or `--cpu-only` when building with `--source`.
+Standard tarballs bundle the native executable with available CUDA libraries and upstream aliases. Pass `--no-wrapper` to skip aliases or `--cpu-only` when building with `--source`.
+
+For releases with [standalone assets](scripts/standalone/README.md), `bash install.sh --standalone mmseqs` installs just `bin/mmseqs-fast`. The executable carries its CUDA libraries and loads them from private temporary storage when needed.
 
 ---
 
