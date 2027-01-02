@@ -1,0 +1,100 @@
+// MIT, based on the sga-fast fixed-Huffman writer. See ../LICENSE.
+namespace sgablood
+
+struct Writer { data: std.bytes.Bytes, bits: u64, used: u64 }
+
+@inline
+priv fn write_bits(mut w: Writer, x: u64, width: u64) {
+    w.bits |= x << w.used
+    w.used += width
+    while w.used >= 8 {
+        w.data.push_byte((w.bits & 255).to_u8())
+        w.bits >>= 8
+        w.used -= 8
+    }
+}
+
+@inline
+priv fn reverse(x: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..n { v = (v << 1) | ((x >> i) & 1) }
+    v
+}
+
+@inline
+priv fn literal(mut w: Writer, code: u64) {
+    if code < 144 { write_bits(mut w, reverse(code + 48, 8), 8) }
+    else if code < 256 { write_bits(mut w, reverse(code + 256, 9), 9) }
+    else if code < 280 { write_bits(mut w, reverse(code - 256, 7), 7) }
+    else { write_bits(mut w, reverse(code - 88, 8), 8) }
+}
+
+priv fn emit_match(mut w: Writer, len: u64, distance: u64) {
+    // Length codes have groups of four, distance codes groups of two.
+    if len == 258 { literal(mut w, 285) }
+    else if len <= 10 { literal(mut w, 254 + len) }
+    else {
+        let v = len - 3
+        let bits = 1u64
+        while (v >> bits) >= 8 { bits += 1 }
+        literal(mut w, 257 + bits * 4 + (v >> bits))
+        write_bits(mut w, v & ((1u64 << bits) - 1), bits)
+    }
+    let d = distance - 1
+    let bits = 0u64
+    while (d >> bits) >= 4 { bits += 1 }
+    write_bits(mut w, reverse(bits * 2 + (d >> bits), 5), 5)
+    write_bits(mut w, d & ((1u64 << bits) - 1), bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn index_key(data: [u8], i: u64) -> u64 {
+    ((std.bytes.load_u32_le(data, i) * 0x9e3779b1u32) >> 18).to_u64()
+}
+
+// Reproduce the 14-bit single-candidate search and exact SG FEXTRA field.
+pub fn member(mut output: std.bytes.Bytes, data: [u8]) {
+    assert data.len() < 4294967295u64
+    let w = Writer { data: std.bytes.Bytes.with_capacity(data.len() / 2 + 64), bits: 0, used: 0 }
+    w.data.push_bytes(b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\x03\x08\x00SG\x04\x00\x00\x00\x00\x00")
+    write_bits(mut w, 3, 3)
+    let table = Vec.filled(16384u64, std.u32.MAX)
+    let i = 0u64
+    while i < data.len() {
+        if i + 4 <= data.len() {
+            let hash = index_key(data, i)
+            let prev = table[hash].to_u64()
+            table[hash] = i.to_u32()
+            if prev < i && i - prev <= 32768 && std.bytes.load_u32_le(data, i) == std.bytes.load_u32_le(data, prev) {
+                let count = 4u64
+                while count < 258 && i + count < data.len() && data[i + count] == data[prev + count] {
+                    count += 1
+                }
+                emit_match(mut w, count, i - prev)
+                i += count
+                if i + 3 < data.len() {
+                    table[index_key(data, i - 1)] = (i - 1).to_u32()
+                }
+                continue
+            }
+        }
+        literal(mut w, data[i].to_u64())
+        i += 1
+    }
+    literal(mut w, 256)
+    if w.used > 0 { w.data.push_byte(w.bits.to_u8()) }
+    w.data.push_u32_le(std.hash.crc32(data))
+    w.data.push_u32_le(data.len().to_u32())
+    let size = w.data.len().to_u32()
+    w.data.put_u32_le(16, size)
+    output.push_bytes(w.data)
+}
+
+test "SG members, literals and backreferences" {
+    let bytes = std.bytes.Bytes.new()
+    member(mut bytes, b"record record record")
+    member(mut bytes, b" repeated")
+    let plain = std.compress.gzip.decompress(bytes, 4096)?
+    assert std.bytes.to_str(plain)? == "record record record repeated"
+}

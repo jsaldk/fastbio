@@ -1,0 +1,41 @@
+name: Blood overlap comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CLANG: clang-18
+      BLOOD_CPU: x86-64-v3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/sga-fast
+            tools/cdhit-fast/tests/data
+            experiments/blood-overlap
+      - name: Verify and install the pinned toolchain in runner scratch
+        run: |
+          cd "$RUNNER_TEMP"
+          clang-18 --version
+          f=blood-0.0.24-linux-x86_64.tar.gz
+          curl --retry 4 -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          curl --retry 4 -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
+          sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Exact ASQG SG bytes and three-way timings
+        run: |
+          blood --version
+          rustc --version
+          lscpu | grep 'Model name'
+          curl --retry 7 --retry-max-time 120 -fsSL "https://raw.githubusercontent.com/ctglab/isoworm/bc7ec483ba62cf36dbb2a943517b01e4d2fca4a7/results/polyA/fastq/SRR14510134/SRR14510134_fastq_1_clean.fq" -o "$RUNNER_TEMP/input.fq"
+          echo "5e498448a002f539149523d2ce2e5342ec031a48829d0c713924d782aa1fa5f3  $RUNNER_TEMP/input.fq" | sha256sum -c -
+          python3 experiments/blood-overlap/compare.py tools/cdhit-fast/tests/data/dna150.fa "$RUNNER_TEMP/input.fq"
