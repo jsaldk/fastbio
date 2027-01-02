@@ -31,11 +31,13 @@ pub struct Gpu {
     pub init_s: f64,
     reset: FReset,
     add: FAdd,
+    #[allow(dead_code)]
     remap: FRemap,
     seqs: FSeqs,
     block: FBlock,
     dreset: FReset,
     dadd: FDAdd,
+    #[allow(dead_code)]
     dremap: FRemap,
     filter: FFilter,
     dp_params: FDpParams,
@@ -169,6 +171,7 @@ impl Gpu {
     }
 
     /// Renumber local reps (u32::MAX = drop); monotone on kept ids.
+    #[allow(dead_code)]
     pub fn remap(&self, remap: &[u32]) {
         let e = unsafe { (self.remap)(remap.as_ptr(), remap.len()) };
         assert_eq!(e, 0, "GPU index remap failed ({})", e);
@@ -188,6 +191,7 @@ impl Gpu {
         let e = unsafe { (self.dadd)(rows.as_ptr(), n) };
         assert_eq!(e, 0, "GPU dense insert failed ({})", e);
     }
+    #[allow(dead_code)]
     pub fn dense_remap(&self, remap: &[u32]) {
         let e = unsafe { (self.dremap)(remap.as_ptr(), remap.len()) };
         assert_eq!(e, 0, "GPU dense remap failed ({})", e);

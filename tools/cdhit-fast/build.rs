@@ -7,7 +7,7 @@ use std::process::Command;
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let srcs = ["band.c", "dense.c"];
+    let srcs = ["band.c", "dense.c", "lf_bitmap.c"];
     let mut objs = Vec::new();
     for s in srcs {
         println!("cargo:rerun-if-changed=csrc/{}", s);

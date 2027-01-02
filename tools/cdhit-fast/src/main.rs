@@ -81,15 +81,14 @@ fn db_stats(db: &Db, sorted_n50: bool) -> Stat {
     Stat { max_len, min_len, total_letter, total_desc, len_n50 }
 }
 
-fn sorted_order(db: &Db) -> Vec<usize> {
-    let mut v: Vec<usize> = (0..db.recs.len()).collect();
-    v.sort_by(|&a, &b| db.len(b).cmp(&db.len(a))); // stable: equal lengths keep input order
+fn sorted_order(db: &Db) -> Vec<u32> {
+    let mut v: Vec<u32> = (0..db.recs.len() as u32).collect();
+    v.sort_by(|&a, &b| db.len(b as usize).cmp(&db.len(a as usize))); // stable: equal lengths keep input order
     v
 }
 
 fn read_db(path: &str, o: &Options, map: &[u8; 26]) -> Db {
-    let data = fasta::read_file(path).unwrap_or_else(|e| fatal(&e));
-    let db = fasta::parse(data, o.des_len, o.min_length, map, path).unwrap_or_else(|e| fatal(&e));
+    let db = fasta::read_and_parse(path, o.des_len, o.min_length, map).unwrap_or_else(|e| fatal(&e));
     for w in &db.warnings {
         print!("{}", w);
     }
@@ -240,7 +239,7 @@ fn real_main() {
             println!("Sequences have been sorted");
         }
         let order = sorted_order(&db);
-        let sorted = Sorted { seq: order.iter().map(|&i| db.seq(i)).collect() };
+        let sorted = Sorted { seq: order.iter().map(|&i| db.seq(i as usize)).collect() };
         let mi = MemInput {
             n: n as u64,
             total_desc: s.total_desc,
@@ -264,9 +263,16 @@ fn real_main() {
         // map states back to input order
         let mut st = vec![cluster::SeqState::default(); n];
         for (k, &i) in order.iter().enumerate() {
-            st[i] = eng.st[k];
+            st[i as usize] = eng.st[k];
         }
-        let mut reps: Vec<usize> = eng.reps.iter().map(|&k| order[k as usize]).collect();
+        let mut reps: Vec<usize> = eng.reps.iter().map(|&k| order[k as usize] as usize).collect();
+        let eng_stats = eng.stats;
+        let eng_tm = eng.tm;
+        let eng_gpu_info = eng.gpu.map(|g| (g.name.clone(), g.init_s, g.counters()));
+        let eng_attached_at = eng.attached_at;
+        drop(eng);
+        drop(sorted);
+        drop(order);
         if !o.quiet {
             println!("writing new database");
         }
@@ -282,11 +288,11 @@ fn real_main() {
                 (t2 - t1).as_secs_f64(),
                 t2.elapsed().as_secs_f64(),
                 threads,
-                eng.stats,
-                eng.tm
+                eng_stats,
+                eng_tm
             );
-            if let Some(g) = eng.gpu {
-                eprintln!("[cdhit-fast] gpu {} init {:.3}s attached after {:.3}s; diag pairs, survivors {:?}", g.name, g.init_s, eng.attached_at, g.counters());
+            if let Some((name, init_s, counters)) = eng_gpu_info {
+                eprintln!("[cdhit-fast] gpu {} init {:.3}s attached after {:.3}s; diag pairs, survivors {:?}", name, init_s, eng_attached_at, counters);
             }
         }
     } else {
@@ -301,7 +307,7 @@ fn real_main() {
         let s1 = db_stats(&db1, true);
         let s2 = db_stats(&db2, false);
         let order1 = sorted_order(&db1);
-        let sorted1 = Sorted { seq: order1.iter().map(|&i| db1.seq(i)).collect() };
+        let sorted1 = Sorted { seq: order1.iter().map(|&i| db1.seq(i as usize)).collect() };
         let sorted2 = Sorted { seq: (0..db2.recs.len()).map(|i| db2.seq(i)).collect() };
         let mi = MemInput {
             n: db2.recs.len() as u64,
