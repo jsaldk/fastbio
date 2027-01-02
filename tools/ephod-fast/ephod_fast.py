@@ -28,6 +28,8 @@ always compute one pad slot and zero it where the vendor would have had none.
 
 Output: CSV ",key,ph_opt" in length-sorted order, like the vendor runner.
 """
+from __future__ import annotations
+
 import argparse
 import csv
 import os
@@ -41,24 +43,33 @@ EPHOD_ROOT = os.environ.get("EPHOD_ROOT", "")
 if EPHOD_ROOT and EPHOD_ROOT not in sys.path:
     sys.path.insert(0, EPHOD_ROOT)
 
-import numpy as np
-
 AA = "ACDEFGHIKLMNPQRSTVWY"
 MAX_LEN = 1022
 ESM1V_NAME = "esm1v_t33_650M_UR90S_1"
+
+_AA_LOWER = AA.lower().encode("ascii")
+_AA_UPPER = AA.encode("ascii")
+_SAN_TRANS = bytes.maketrans(_AA_LOWER, _AA_UPPER)
+_SAN_DELETE = bytes(b for b in range(256) if b not in _AA_LOWER and b not in _AA_UPPER)
+
+
+def __getattr__(name: str):
+    if name == "np":
+        import numpy as np
+        globals()[name] = np
+        return np
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def read_sanitised(path):
     """Keys + sequences exactly as the runner's sanitise step feeds predict.py:
     key = first header token; residues upper-cased, non-canonical dropped, '' -> 'A'."""
-    keep = np.zeros(256, bool)
-    for ch in AA:
-        keep[ord(ch)] = keep[ord(ch.lower())] = True
     keys, seqs, parts = [], [], []
+    trans = _SAN_TRANS
+    delete = _SAN_DELETE
 
     def flush():
-        raw = np.frombuffer(b"".join(parts), np.uint8)
-        s = raw[keep[raw]].tobytes().decode().upper()
+        s = b"".join(parts).translate(trans, delete).decode("ascii")
         seqs.append(s or "A")
 
     with open(path, "rb") as fh:
@@ -69,7 +80,7 @@ def read_sanitised(path):
                 keys.append(line[1:].decode().split()[0])
                 parts = []
             else:
-                parts.append(line.strip())
+                parts.append(line)
     if keys:
         flush()
     return keys, seqs
@@ -78,6 +89,8 @@ def read_sanitised(path):
 def vendor_pad_slot(lens, ref_batch_size):
     """True where the vendor run (consecutive ref_batch_size batches over sorted lens) had a
     pad token at position len+2, i.e. the batch token width max(len)+2 >= len+3."""
+    import numpy as np
+
     if len(lens) == 0:
         return np.zeros(0, bool)
     if ref_batch_size <= 0:
@@ -106,6 +119,8 @@ def make_batches(lens, token_budget, max_batch, bucket=1):
 
 def deduplicate_sorted(seqs, lens, pad_slot):
     """Deduplicate identical (seq, pad_slot) pairs while preserving ascending length order."""
+    import numpy as np
+
     seen = {}
     u_seqs, u_lens, u_pad = [], [], []
     inv = np.empty(len(seqs), dtype=np.int64)
@@ -326,6 +341,8 @@ def make_trunk(esm_model, fused_layers, amp, device_type="cuda"):
 
 
 def write_ephod_csv(out_path, keys, ph):
+    import numpy as np
+
     tmp = out_path + ".tmp"
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
@@ -340,8 +357,6 @@ def write_ephod_csv(out_path, keys, ph):
 
 
 def main():
-    import torch
-
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fasta", required=True, help="raw chunk FASTA (sanitised in-process like the runner)")
     ap.add_argument("--out", required=True)
@@ -355,13 +370,28 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
+    keys, seqs = read_sanitised(args.fasta)
+    n = len(keys)
+    if n == 0:
+        t_parse = time.time() - t0
+        tmp = args.out + ".tmp"
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(tmp, "w", newline="") as fh:
+            csv.writer(fh, lineterminator="\n").writerow(["", "key", "ph_opt"])
+        os.replace(tmp, args.out)
+        print(f"parsed 0 seqs in {t_parse:.2f}s; wrote empty CSV", flush=True)
+        return
+
+    import numpy as np
+    import torch
+
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = args.precision == "tf32"
     elif args.threads > 0:
         torch.set_num_threads(args.threads)
-    keys, seqs = read_sanitised(args.fasta)
-    n = len(keys)
     full = np.fromiter((len(s) for s in seqs), np.int64, n)
     order = np.argsort(full, kind="stable")  # runner: sort by (len, input index)
     keys = [keys[i] for i in order]
@@ -371,11 +401,6 @@ def main():
     u_seqs, u_lens, u_pad, inv = deduplicate_sorted(seqs, lens, pad_slot)
     u_n = len(u_seqs)
     t_parse = time.time() - t0
-
-    if n == 0:
-        write_ephod_csv(args.out, [], np.zeros(0, np.float32))
-        print(f"parsed 0 seqs in {t_parse:.2f}s; wrote empty CSV", flush=True)
-        return
 
     t1 = time.time()
     esm_model, fused_layers, alphabet, rlat, dtype = load_model(args.precision, device)
