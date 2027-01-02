@@ -194,6 +194,15 @@ pub fn run_search(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log) ->
     res
 }
 
+fn cli_linsearch(q: &SeqDb, t: &SeqDb, p: &Params, same_db: bool, log: &Log) -> Vec<Vec<align::AlnHit>> {
+    let Some(dir) = std::env::var_os("FASTBIO_LINSEARCH_TRACE") else {
+        return crate::linsearch::run_linsearch(q, t, p, same_db, log);
+    };
+    let dir = std::path::Path::new(&dir);
+    crate::linsearch::run_linsearch_traced(q, t, p, same_db, log, Some(dir))
+        .unwrap_or_else(|e| die(format!("FASTBIO_LINSEARCH_TRACE {}: {e}", dir.display())))
+}
+
 pub fn easy_linsearch(args: &[String]) {
     let parsed = cli::parse(args, Params::easy_linsearch()).unwrap_or_else(|e| die(e));
     let pos = &parsed.positional;
@@ -223,7 +232,7 @@ pub fn easy_linsearch(args: &[String]) {
     let (q, _) = read_inputs_threads(queries, &m, false, p.threads).unwrap_or_else(|e| die(e));
     let (t, _) = read_inputs_threads(std::slice::from_ref(target), &m, false, p.threads).unwrap_or_else(|e| die(e));
     log.info(&format!("read {} queries, {} targets ({} residues)", q.n(), t.n(), t.total_residues()));
-    let res = crate::linsearch::run_linsearch(&q, &t, &p, false, &log);
+    let res = cli_linsearch(&q, &t, &p, false, &log);
     let t0 = Instant::now();
     let f = std::fs::File::create(out).unwrap_or_else(|e| die(format!("cannot create {out}: {e}")));
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
@@ -252,7 +261,7 @@ pub fn linsearch(args: &[String]) {
     let (q, qkeys) = mmdb::read_seq_db(&pos[0], &m).unwrap_or_else(|e| die(e));
     let (t, tkeys) = mmdb::read_seq_db(&pos[1], &m).unwrap_or_else(|e| die(e));
     let same = pos[0] == pos[1];
-    let res = crate::linsearch::run_linsearch(&q, &t, &p, same, &log);
+    let res = cli_linsearch(&q, &t, &p, same, &log);
     let mut w = mmdb::DbWriter::create(&pos[2], mmdb::DBTYPE_ALIGNMENT_RES).unwrap_or_else(|e| die(e));
     let mut buf = Vec::new();
     for (qi, hits) in res.iter().enumerate() {
