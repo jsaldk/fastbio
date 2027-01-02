@@ -1,5 +1,7 @@
 #include "mash_simd.h"
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 
 static atomic_int g_simd_level = -1;
 
@@ -7,18 +9,29 @@ int mash_simd_level(void) {
     int lvl = atomic_load_explicit(&g_simd_level, memory_order_relaxed);
     if (lvl >= 0) return lvl;
 
-    lvl = 0;
+    int hw = 0;
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") &&
         __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl") &&
         __builtin_cpu_supports("avx512dq")) {
-        lvl = 2;
+        hw = 2;
     } else if (__builtin_cpu_supports("avx2")) {
-        lvl = 1;
+        hw = 1;
     }
 #endif
+    lvl = hw;
+    const char *env = getenv("MASH_SIMD");
+    if (env && env[0] != '\0') {
+        if (strcmp(env, "scalar") == 0 || strcmp(env, "0") == 0) {
+            lvl = 0;
+        } else if ((strcmp(env, "avx2") == 0 || strcmp(env, "1") == 0) && hw >= 1) {
+            lvl = 1;
+        } else if ((strcmp(env, "avx512") == 0 || strcmp(env, "2") == 0) && hw >= 2) {
+            lvl = 2;
+        }
+    }
     atomic_store_explicit(&g_simd_level, lvl, memory_order_relaxed);
     return lvl;
 }

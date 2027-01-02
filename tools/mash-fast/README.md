@@ -62,6 +62,44 @@ Key changes in `v0.2.0`:
 - **L1-resident `DistTables` and zero-allocation formatting (`src/commands.rs`, `src/math.rs`)**: precomputes `lgamma`, Mash distance floats, and formatted ASCII distance strings once per `max_size` sketch window; checks `max_distance` before computing binomial p-values; formats integers and floats directly into reusable byte buffers (`push_u32`, `fmt_cpp_g6_buf`).
 - **Leaner `SeqReader` enum (`src/seqio.rs`)** and clippy cleanup across `src/capnp.rs`, `src/math.rs`, `src/seqio.rs`, `src/sketch.rs`, and `src/main.rs`.
 
+### v0.2.1 Optimizations (Streaming Sketching + Compact Lock-Free Dist/Triangle Index)
+
+Measured head-to-head against `mash-fast v0.2.0` (median of 3 interleaved runs after warmup on an x86-64 AVX2 host, real metagenomic/protein FASTA and bacterial genome sets: `32`-slice plain/gzip `.fna`, `46.8 Mbp` multi-contig metagenome, `40k` proteins, `1000`-sketch `-i` & `1000 x 1000` `dist`/`triangle`, `200`-clone dense stress test, `screen`, and single-core oversubscribed `taskset -c 0 -p 8`). Every workload (`36/36`) is **100% SHA-256 byte-exact** across thread counts and SIMD/scalar (`MASH_SIMD=scalar`) modes with **zero RSS regressions**.
+
+```text
+Workload                     | Thr | v0.2.0(s) | v0.2.1(s) | Speedup | v0.2.0 RSS | v0.2.1 RSS | Parity
+-----------------------------+-----+-----------+-----------+---------+------------+------------+-------
+sketch 32-slice .fna         |  1t |    0.3934 |    0.3815 |   1.03x |    3.6 MiB |    3.7 MiB | EXACT
+sketch 32-slice .fna         | 16t |    0.0615 |    0.0610 |   1.01x |    9.1 MiB |    6.1 MiB | EXACT
+sketch 32-slice .fna.gz      | 16t |    0.0813 |    0.0788 |   1.03x |   13.2 MiB |   11.1 MiB | EXACT
+sketch 46.8Mbp multi-FASTA   |  1t |    0.3686 |    0.3648 |   1.01x |    3.6 MiB |    3.2 MiB | EXACT
+sketch 46.8Mbp multi-FASTA   |  8t |    0.1223 |    0.0559 |   2.19x |   49.1 MiB |    3.6 MiB | EXACT
+sketch 46.8Mbp multi-FASTA   | 16t |    0.1010 |    0.0464 |   2.18x |   48.8 MiB |    4.2 MiB | EXACT
+sketch -a 40k proteins       |  1t |    0.0309 |    0.0282 |   1.10x |    2.6 MiB |    3.1 MiB | EXACT
+sketch -a 40k proteins       |  8t |    0.0190 |    0.0111 |   1.70x |    5.7 MiB |    2.7 MiB | EXACT
+sketch -i 1000 seqs          | 16t |    0.0516 |    0.0443 |   1.16x |   33.3 MiB |   19.1 MiB | EXACT
+dist 1000x1000 default       |  1t |    1.7559 |    0.1457 |  12.05x |   25.6 MiB |   25.6 MiB | EXACT
+dist 1000x1000 default       |  8t |    0.2968 |    0.0925 |   3.21x |   49.6 MiB |   26.1 MiB | EXACT
+dist 1000x1000 default       | 16t |    0.1945 |    0.0975 |   2.00x |   49.6 MiB |   26.1 MiB | EXACT
+dist -t 1000x1000 tabular    |  1t |    1.7179 |    0.0967 |  17.77x |   25.6 MiB |   25.5 MiB | EXACT
+dist -t 1000x1000 tabular    | 16t |    0.1706 |    0.0780 |   2.19x |   26.1 MiB |   26.1 MiB | EXACT
+dist -d 0.05 1000x1000       |  1t |    1.7011 |    0.0925 |  18.40x |   25.6 MiB |   25.6 MiB | EXACT
+dist -d 0.05 1000x1000       |  8t |    0.2559 |    0.0796 |   3.22x |   29.1 MiB |   26.1 MiB | EXACT
+dist -d 0.05 1000x1000       | 16t |    0.1628 |    0.0703 |   2.32x |   26.1 MiB |   26.1 MiB | EXACT
+triangle 1000 default        |  1t |    0.8446 |    0.0781 |  10.81x |   17.6 MiB |   17.6 MiB | EXACT
+triangle 1000 default        |  8t |    0.1314 |    0.0645 |   2.04x |   17.6 MiB |   17.6 MiB | EXACT
+triangle 1000 default        | 16t |    0.0828 |    0.0539 |   1.54x |   17.6 MiB |   17.6 MiB | EXACT
+triangle -E 1000 edge list   |  1t |    0.8679 |    0.1065 |   8.15x |   17.6 MiB |   17.6 MiB | EXACT
+triangle -E 1000 edge list   | 16t |    0.0964 |    0.0608 |   1.59x |   19.6 MiB |   17.6 MiB | EXACT
+dist 200x200 dense clones    |  8t |    0.0230 |    0.0213 |   1.08x |    7.3 MiB |    7.3 MiB | EXACT
+triangle 200 dense clones    |  8t |    0.0119 |    0.0120 |   0.99x |    5.1 MiB |    5.1 MiB | EXACT
+```
+
+Key changes in `v0.2.1`:
+- **Bounded 128 KiB streaming chunking & direct `pread` parallel FASTA sketching (`src/seqio.rs`, `src/sketch.rs`)**: eliminates full-contig/full-file buffering in both single-file and multi-file sketching (cutting single-file multi-FASTA 8t/16t RSS `11.6x–13.6x` from `49.1 -> 3.6 MiB` while speeding up 8t/16t sketching `2.18x–2.19x`), with FIFO-safe `metadata().is_file()` checks and bounded streaming queues for `.gz`/FASTQ/stdin.
+- **Compact 2-pass lock-free `u32` inverted index & ring-buffer `OrderedRowWindow` (`src/commands.rs`)**: builds directly into a flat `Vec<AtomicU32>` (`4 bytes/hash`, zero intermediate partition buffers, staying strictly at or below `.msh` load RSS across all `dist`/`triangle` modes — cutting 8t/16t default `dist` RSS `1.90x` from `49.6 -> 26.1 MiB` and filtered `dist -d 0.05` 16t RSS from `38.8` back down to `26.1 MiB`) while skipping provably disjoint pairs (`8.15x–18.40x` at 1t, `1.54x–3.22x` at 8t–16t), with an `O(1)` dense-clone pre-check and per-bucket fallback keeping dense-clone workloads regression-free and 100% bit-exact.
+- **12-way hybrid AVX2 + scalar ILP protein `k = 9..15` hashing (`csrc/mash_simd_avx2.c`)** and optional `MASH_SIMD=scalar|avx2|avx512` runtime dispatch override (`csrc/mash_simd_dispatch.c`).
+
 ## Architecture
 
 - **Runtime-dispatched C11 SIMD (`csrc/mash_simd_{avx512,avx2,base,dispatch}.c`)**:

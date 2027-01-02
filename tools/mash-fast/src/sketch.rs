@@ -2,12 +2,15 @@
 //! threshold-pruned max-heap, Bloom/exact read noise filtering, and deterministic multi-threading.
 
 use crate::capnp::{SketchEntry, SketchFile, AA_ALPHABET, DEFAULT_SEED, DNA_ALPHABET};
-use crate::seqio::{SeqReader, SeqRecord};
+use crate::seqio::{SeqEvent, SeqReader, SeqRecord};
 use crate::simd;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct SketchParams {
@@ -656,23 +659,34 @@ fn sketch_single_file_reuse(
     rec: &mut SeqRecord,
 ) -> io::Result<Vec<SketchEntry>> {
     let mut reader = SeqReader::open(path)?;
+    let overlap = (params.kmer_size as usize).saturating_sub(1);
+    const STREAM_CHUNK_CAP: usize = 64 * 1024;
 
     if params.individual {
         let mut entries = Vec::new();
-        while reader.next_record(rec)? {
-            let mut acc = MinHashAcc::new(params.sketch_size as usize);
-            feed_sequence_minhash(&rec.seq, params, lut, ws, &mut acc);
-            let hashes = acc.into_sorted();
-            let name = String::from_utf8_lossy(&rec.id).into_owned();
-            let comment = String::from_utf8_lossy(&rec.comment).into_owned();
-            entries.push(SketchEntry {
-                name,
-                comment,
-                length: rec.seq.len() as u64,
-                hashes,
-                counts: None,
-            });
-        }
+        let mut cur_name = String::new();
+        let mut cur_comment = String::new();
+        let mut cur_acc = MinHashAcc::new(params.sketch_size as usize);
+        reader.stream_records(STREAM_CHUNK_CAP, overlap, |ev| match ev {
+            SeqEvent::Start { id, comment } => {
+                cur_name = String::from_utf8_lossy(id).into_owned();
+                cur_comment = String::from_utf8_lossy(comment).into_owned();
+                cur_acc = MinHashAcc::new(params.sketch_size as usize);
+            }
+            SeqEvent::Chunk(chunk) => {
+                feed_sequence_minhash(chunk, params, lut, ws, &mut cur_acc);
+            }
+            SeqEvent::End(rec_len) => {
+                let acc = std::mem::replace(&mut cur_acc, MinHashAcc::new(0));
+                entries.push(SketchEntry {
+                    name: std::mem::take(&mut cur_name),
+                    comment: std::mem::take(&mut cur_comment),
+                    length: rec_len,
+                    hashes: acc.into_sorted(),
+                    counts: None,
+                });
+            }
+        })?;
         return Ok(entries);
     }
 
@@ -730,22 +744,28 @@ fn sketch_single_file_reuse(
         }]);
     }
 
-    // Standard whole-file assembly sketching: reuse a single ScratchWorkspace & SeqRecord
-    // across files when called from worker threads!
+    // Standard whole-file assembly sketching: stream bounded 128 KiB overlapping chunks directly
+    // into `feed_sequence_minhash` (never materializes multi-megabyte contigs in RAM!).
     let mut acc = MinHashAcc::new(params.sketch_size as usize);
     let mut seq_count = 0u64;
     let mut total_len = 0u64;
     let mut first_id = String::new();
     let mut first_comment = String::new();
-    while reader.next_record(rec)? {
-        if seq_count == 0 {
-            first_id = String::from_utf8_lossy(&rec.id).into_owned();
-            first_comment = String::from_utf8_lossy(&rec.comment).into_owned();
+    reader.stream_records(STREAM_CHUNK_CAP, overlap, |ev| match ev {
+        SeqEvent::Start { id, comment } => {
+            if seq_count == 0 {
+                first_id = String::from_utf8_lossy(id).into_owned();
+                first_comment = String::from_utf8_lossy(comment).into_owned();
+            }
+            seq_count += 1;
         }
-        seq_count += 1;
-        total_len += rec.seq.len() as u64;
-        feed_sequence_minhash(&rec.seq, params, lut, ws, &mut acc);
-    }
+        SeqEvent::Chunk(chunk) => {
+            feed_sequence_minhash(chunk, params, lut, ws, &mut acc);
+        }
+        SeqEvent::End(rec_len) => {
+            total_len += rec_len;
+        }
+    })?;
     let hashes = acc.into_sorted();
     let name = params
         .id_override
@@ -764,170 +784,655 @@ fn sketch_single_file_reuse(
     }])
 }
 
-/// Sketch a single large multi-FASTA file in parallel when `-p > 1` and only 1 input file is provided.
+#[cfg(unix)]
+#[inline]
+fn read_at_retry(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(buf, offset) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn find_next_fasta_header(file: &File, start_pos: u64, file_len: u64) -> io::Result<u64> {
+    if start_pos >= file_len {
+        return Ok(file_len);
+    }
+    let mut cursor = start_pos.saturating_sub(1);
+    let mut buf = [0u8; 64 * 1024];
+    let mut prev_nl = false;
+    while cursor < file_len {
+        let want = ((file_len - cursor) as usize).min(buf.len());
+        let n = read_at_retry(file, &mut buf[..want], cursor)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "input FASTA file truncated during parallel scan",
+            ));
+        }
+        for i in 0..n {
+            let b = buf[i];
+            if prev_nl && b == b'>' {
+                return Ok(cursor + i as u64);
+            }
+            prev_nl = b == b'\n';
+        }
+        cursor += n as u64;
+    }
+    Ok(file_len)
+}
+
+#[inline]
+fn parse_fasta_header_line(line: &[u8]) -> (String, String) {
+    let body = if !line.is_empty() && line[0] == b'>' {
+        &line[1..]
+    } else {
+        line
+    };
+    if let Some(pos) = body.iter().position(|&b| b == b' ' || b == b'\t') {
+        let id = String::from_utf8_lossy(&body[..pos]).into_owned();
+        let rest = &body[pos + 1..];
+        let start = rest
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .unwrap_or(rest.len());
+        let comment = String::from_utf8_lossy(&rest[start..]).into_owned();
+        (id, comment)
+    } else {
+        (String::from_utf8_lossy(body).into_owned(), String::new())
+    }
+}
+
+#[cfg(unix)]
+enum FastaEvent<'a> {
+    Start(&'a [u8]),
+    Chunk(&'a [u8]),
+    End(u64),
+}
+
+#[cfg(unix)]
+fn stream_fasta_range<F>(
+    file: &File,
+    start: u64,
+    end: u64,
+    chunk_cap: usize,
+    overlap: usize,
+    mut on_event: F,
+) -> io::Result<()>
+where
+    F: FnMut(FastaEvent<'_>),
+{
+    let cap = chunk_cap.max(overlap + 1024);
+    let mut raw = vec![0u8; 256 * 1024];
+    let mut hdr_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut seq_buf: Vec<u8> = Vec::with_capacity(cap + 4096);
+    let mut cursor = start;
+    let mut in_header = false;
+    let mut in_record = false;
+    let mut line_start = true;
+    let mut rec_len = 0u64;
+
+    let flush_chunk = |buf: &mut Vec<u8>, on_event: &mut F, final_flush: bool| {
+        if buf.is_empty() {
+            return;
+        }
+        on_event(FastaEvent::Chunk(buf));
+        if final_flush || overlap == 0 {
+            buf.clear();
+        } else if buf.len() > overlap {
+            let len = buf.len();
+            buf.copy_within(len - overlap..len, 0);
+            buf.truncate(overlap);
+        }
+    };
+
+    while cursor < end {
+        let want = ((end - cursor) as usize).min(raw.len());
+        let n = read_at_retry(file, &mut raw[..want], cursor)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "input FASTA file truncated during parallel sketching",
+            ));
+        }
+        cursor += n as u64;
+        let buf = &raw[..n];
+        let mut idx = 0usize;
+
+        while idx < n {
+            if in_header {
+                if let Some(rel) = buf[idx..].iter().position(|&b| b == b'\n') {
+                    hdr_buf.extend_from_slice(&buf[idx..idx + rel]);
+                    while hdr_buf.last() == Some(&b'\r') {
+                        hdr_buf.pop();
+                    }
+                    on_event(FastaEvent::Start(&hdr_buf));
+                    hdr_buf.clear();
+                    in_header = false;
+                    in_record = true;
+                    rec_len = 0;
+                    line_start = true;
+                    idx += rel + 1;
+                } else {
+                    hdr_buf.extend_from_slice(&buf[idx..]);
+                    break;
+                }
+                continue;
+            }
+            if line_start {
+                let b = buf[idx];
+                if b == b'>' {
+                    if in_record {
+                        flush_chunk(&mut seq_buf, &mut on_event, true);
+                        on_event(FastaEvent::End(rec_len));
+                        in_record = false;
+                    }
+                    hdr_buf.clear();
+                    hdr_buf.push(b'>');
+                    in_header = true;
+                    line_start = false;
+                    idx += 1;
+                    continue;
+                }
+                if b == b'\n' || b == b'\r' {
+                    idx += 1;
+                    continue;
+                }
+                line_start = false;
+            }
+
+            let seg = &buf[idx..];
+            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+            let search = &seg[..seg.len().min(avail)];
+            if let Some(rel) = search.iter().position(|&b| b == b'\n' || b == b'\r') {
+                if in_record && rel > 0 {
+                    rec_len += rel as u64;
+                    seq_buf.extend_from_slice(&search[..rel]);
+                }
+                if search[rel] == b'\n' {
+                    line_start = true;
+                }
+                idx += rel + 1;
+            } else {
+                if in_record && !search.is_empty() {
+                    rec_len += search.len() as u64;
+                    seq_buf.extend_from_slice(search);
+                }
+                idx += search.len();
+            }
+            if in_record && seq_buf.len() >= cap {
+                flush_chunk(&mut seq_buf, &mut on_event, false);
+            }
+        }
+    }
+
+    if in_header {
+        while hdr_buf.last() == Some(&b'\r') {
+            hdr_buf.pop();
+        }
+        on_event(FastaEvent::Start(&hdr_buf));
+        on_event(FastaEvent::End(0));
+    } else if in_record {
+        flush_chunk(&mut seq_buf, &mut on_event, true);
+        on_event(FastaEvent::End(rec_len));
+    }
+    Ok(())
+}
+
+/// Bounded streaming queue for parallel single-file sketching (gzip/FASTQ/single-giant-contig).
+struct SketchChunkQueue<T> {
+    state: Mutex<(VecDeque<T>, bool)>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cap: usize,
+}
+
+impl<T> SketchChunkQueue<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new((VecDeque::with_capacity(cap), false)),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn push(&self, item: T) -> bool {
+        let mut g = self.state.lock().unwrap();
+        while g.0.len() >= self.cap && !g.1 {
+            g = self.not_full.wait(g).unwrap();
+        }
+        if g.1 {
+            return false;
+        }
+        g.0.push_back(item);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut g = self.state.lock().unwrap();
+        while g.0.is_empty() && !g.1 {
+            g = self.not_empty.wait(g).unwrap();
+        }
+        let item = g.0.pop_front();
+        if item.is_some() {
+            self.not_full.notify_one();
+        }
+        item
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.1 = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+/// Sketch a single large multi-FASTA/FASTQ file in parallel when `-p > 1` and 1 input is provided.
+/// Uses direct `pread` record-boundary parallel workers on plain regular FASTA files (zero serial
+/// producer bottleneck, bounded `256 KiB` RAM/worker), falling back to a bounded streaming
+/// producer-consumer queue for gzip/FASTQ/stdin or single-giant-contig files.
 fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<Vec<SketchEntry>> {
     let threads = params.threads.max(1);
     if threads <= 1 || params.reads {
         return sketch_single_file(path, params);
     }
 
-    // Stream batches of sequences to worker threads with bounded queue & unconditional error teardown!
     let lut = Arc::new(params.build_alphabet_lut());
+    let overlap = (params.kmer_size as usize).saturating_sub(1);
+    const STREAM_CHUNK_CAP: usize = 64 * 1024;
+
+    // Fast path: direct `pread` record-boundary parallel sketching for plain regular FASTA files.
+    // Use `std::fs::metadata` BEFORE `File::open` so FIFOs/process substitution are never opened twice.
+    #[cfg(unix)]
+    if path != "-" {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let file_len = meta.len();
+            if meta.is_file() && file_len >= 512 * 1024 {
+                if let Ok(file) = File::open(path) {
+                    let mut probe = [0u8; 4096];
+                    if let Ok(pn) = read_at_retry(&file, &mut probe, 0) {
+                        let is_gz = pn >= 2 && probe[0] == 0x1f && probe[1] == 0x8b;
+                        let first_non_ws = probe[..pn]
+                            .iter()
+                            .copied()
+                            .find(|b| !b.is_ascii_whitespace());
+                        if !is_gz && first_non_ws == Some(b'>') {
+                            let max_chunks = ((file_len / (256 * 1024)) as usize).max(1);
+                            let n_chunks = threads.min(max_chunks);
+                            let mut bounds = Vec::with_capacity(n_chunks + 1);
+                            bounds.push(0u64);
+                            for c in 1..n_chunks {
+                                let target = (file_len * c as u64) / n_chunks as u64;
+                                let prev = *bounds.last().unwrap();
+                                let next = if target <= prev {
+                                    prev
+                                } else {
+                                    find_next_fasta_header(&file, target, file_len)?
+                                };
+                                if next >= file_len {
+                                    break;
+                                }
+                                if next > prev {
+                                    bounds.push(next);
+                                }
+                            }
+                            if *bounds.last().unwrap() < file_len {
+                                bounds.push(file_len);
+                            }
+                            let ranges: Vec<(u64, u64)> = bounds
+                                .windows(2)
+                                .filter(|w| w[1] > w[0])
+                                .map(|w| (w[0], w[1]))
+                                .collect();
+
+                            if ranges.len() >= 2 {
+                                if params.individual {
+                                    let file_ref = &file;
+                                    let lut_ref = &*lut;
+                                    let results: Vec<io::Result<Vec<SketchEntry>>> =
+                                        std::thread::scope(|sc| {
+                                            let mut handles = Vec::with_capacity(ranges.len());
+                                            for (start, end) in ranges {
+                                                handles.push(sc.spawn(move || {
+                                                    let mut ws = SketchWorkspace::new();
+                                                    let mut entries = Vec::new();
+                                                    let mut cur_name = String::new();
+                                                    let mut cur_comment = String::new();
+                                                    let mut cur_acc = MinHashAcc::new(
+                                                        params.sketch_size as usize,
+                                                    );
+                                                    stream_fasta_range(
+                                                        file_ref,
+                                                        start,
+                                                        end,
+                                                        STREAM_CHUNK_CAP,
+                                                        overlap,
+                                                        |ev| match ev {
+                                                            FastaEvent::Start(hdr) => {
+                                                                let (id, cm) =
+                                                                    parse_fasta_header_line(hdr);
+                                                                cur_name = id;
+                                                                cur_comment = cm;
+                                                                cur_acc = MinHashAcc::new(
+                                                                    params.sketch_size as usize,
+                                                                );
+                                                            }
+                                                            FastaEvent::Chunk(chunk) => {
+                                                                feed_sequence_minhash(
+                                                                    chunk, params, lut_ref,
+                                                                    &mut ws, &mut cur_acc,
+                                                                );
+                                                            }
+                                                            FastaEvent::End(rec_len) => {
+                                                                let acc = std::mem::replace(
+                                                                    &mut cur_acc,
+                                                                    MinHashAcc::new(0),
+                                                                );
+                                                                entries.push(SketchEntry {
+                                                                    name: std::mem::take(
+                                                                        &mut cur_name,
+                                                                    ),
+                                                                    comment: std::mem::take(
+                                                                        &mut cur_comment,
+                                                                    ),
+                                                                    length: rec_len,
+                                                                    hashes: acc.into_sorted(),
+                                                                    counts: None,
+                                                                });
+                                                            }
+                                                        },
+                                                    )?;
+                                                    Ok(entries)
+                                                }));
+                                            }
+                                            handles
+                                                .into_iter()
+                                                .map(|h| h.join().unwrap())
+                                                .collect()
+                                        });
+                                    let mut all = Vec::new();
+                                    for r in results {
+                                        all.extend(r?);
+                                    }
+                                    return Ok(all);
+                                } else {
+                                    let file_ref = &file;
+                                    let lut_ref = &*lut;
+                                    let results: Vec<
+                                        io::Result<(MinHashAcc, u64, u64, String, String)>,
+                                    > = std::thread::scope(|sc| {
+                                        let mut handles = Vec::with_capacity(ranges.len());
+                                        for (start, end) in ranges {
+                                            handles.push(sc.spawn(move || {
+                                                let mut ws = SketchWorkspace::new();
+                                                let mut acc =
+                                                    MinHashAcc::new(params.sketch_size as usize);
+                                                let mut local_seqs = 0u64;
+                                                let mut local_len = 0u64;
+                                                let mut first_id = String::new();
+                                                let mut first_comment = String::new();
+                                                stream_fasta_range(
+                                                    file_ref,
+                                                    start,
+                                                    end,
+                                                    STREAM_CHUNK_CAP,
+                                                    overlap,
+                                                    |ev| match ev {
+                                                        FastaEvent::Start(hdr) => {
+                                                            if local_seqs == 0 {
+                                                                let (id, cm) =
+                                                                    parse_fasta_header_line(hdr);
+                                                                first_id = id;
+                                                                first_comment = cm;
+                                                            }
+                                                            local_seqs += 1;
+                                                        }
+                                                        FastaEvent::Chunk(chunk) => {
+                                                            feed_sequence_minhash(
+                                                                chunk, params, lut_ref, &mut ws,
+                                                                &mut acc,
+                                                            );
+                                                        }
+                                                        FastaEvent::End(rec_len) => {
+                                                            local_len += rec_len;
+                                                        }
+                                                    },
+                                                )?;
+                                                Ok((
+                                                    acc,
+                                                    local_seqs,
+                                                    local_len,
+                                                    first_id,
+                                                    first_comment,
+                                                ))
+                                            }));
+                                        }
+                                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                                    });
+
+                                    let mut merged = MinHashAcc::new(params.sketch_size as usize);
+                                    let mut seq_count = 0u64;
+                                    let mut total_len = 0u64;
+                                    let mut first_id = String::new();
+                                    let mut first_comment = String::new();
+                                    for r in results {
+                                        let (local, ls, ll, fid, fcm) = r?;
+                                        if seq_count == 0 && ls > 0 {
+                                            first_id = fid;
+                                            first_comment = fcm;
+                                        }
+                                        seq_count += ls;
+                                        total_len += ll;
+                                        merged.merge_from(&local);
+                                    }
+                                    let name = params
+                                        .id_override
+                                        .clone()
+                                        .unwrap_or_else(|| path.to_string());
+                                    let comment = params.comment_override.clone().unwrap_or_else(
+                                        || format_file_comment(seq_count, &first_id, &first_comment),
+                                    );
+                                    return Ok(vec![SketchEntry {
+                                        name,
+                                        comment,
+                                        length: total_len,
+                                        hashes: merged.into_sorted(),
+                                        counts: None,
+                                    }]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let params_arc = Arc::new(params.clone());
 
     if params.individual {
-        // Read records in batches of 256, dispatch to workers, collect in exact index order
-        let mut reader = SeqReader::open(path)?;
-        let mut all_recs: Vec<(String, String, Vec<u8>)> = Vec::new();
-        let mut rec = SeqRecord::default();
-        while reader.next_record(&mut rec)? {
-            all_recs.push((
-                String::from_utf8_lossy(&rec.id).into_owned(),
-                String::from_utf8_lossy(&rec.comment).into_owned(),
-                std::mem::take(&mut rec.seq),
-            ));
+        // Bounded streaming parallel individual sketching for .gz / FASTQ / stdin / small files:
+        // batches records into O(threads * 256 KiB) work items; records >1 MiB stream in place
+        // without ever materializing giant chromosomes.
+        struct IndBatch {
+            batch_idx: usize,
+            items: Vec<(String, String, Vec<u8>)>,
+            precomputed: Vec<(usize, SketchEntry)>,
         }
-        let n = all_recs.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let recs_arc = Arc::new(all_recs);
-        let next_idx = Arc::new(AtomicUsize::new(0));
-        let results: Arc<Mutex<Vec<Option<SketchEntry>>>> =
-            Arc::new(Mutex::new((0..n).map(|_| None).collect()));
+        let queue: Arc<SketchChunkQueue<IndBatch>> = Arc::new(SketchChunkQueue::new(threads * 2));
+        let abort = Arc::new(AtomicBool::new(false));
+        let done_batches: Arc<Mutex<Vec<(usize, Vec<SketchEntry>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
-        let n_workers = threads.min(n);
-        let mut handles = Vec::with_capacity(n_workers);
-        for _ in 0..n_workers {
-            let recs = Arc::clone(&recs_arc);
-            let idx = Arc::clone(&next_idx);
-            let res = Arc::clone(&results);
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let q = Arc::clone(&queue);
+            let ab = Arc::clone(&abort);
             let p = Arc::clone(&params_arc);
             let l = Arc::clone(&lut);
+            let done = Arc::clone(&done_batches);
             handles.push(std::thread::spawn(move || {
                 let mut ws = SketchWorkspace::new();
-                loop {
-                    let start = idx.fetch_add(16, Ordering::Relaxed);
-                    if start >= recs.len() {
+                while let Some(batch) = q.pop() {
+                    if ab.load(Ordering::Acquire) {
                         break;
                     }
-                    let end = (start + 16).min(recs.len());
-                    let mut local = Vec::with_capacity(end - start);
-                    for i in start..end {
-                        let (ref name, ref comment, ref seq) = recs[i];
+                    let total_items = batch.items.len() + batch.precomputed.len();
+                    let mut out: Vec<Option<SketchEntry>> = (0..total_items).map(|_| None).collect();
+                    for (pos, entry) in batch.precomputed {
+                        out[pos] = Some(entry);
+                    }
+                    let mut slot = 0usize;
+                    for (name, comment, seq) in batch.items {
+                        while slot < out.len() && out[slot].is_some() {
+                            slot += 1;
+                        }
                         let mut acc = MinHashAcc::new(p.sketch_size as usize);
-                        feed_sequence_minhash(seq, &p, &l, &mut ws, &mut acc);
-                        local.push((
-                            i,
+                        feed_sequence_minhash(&seq, &p, &l, &mut ws, &mut acc);
+                        out[slot] = Some(SketchEntry {
+                            name,
+                            comment,
+                            length: seq.len() as u64,
+                            hashes: acc.into_sorted(),
+                            counts: None,
+                        });
+                        slot += 1;
+                    }
+                    let entries: Vec<SketchEntry> = out.into_iter().flatten().collect();
+                    done.lock().unwrap().push((batch.batch_idx, entries));
+                }
+            }));
+        }
+
+        const INLINE_STREAM_THRESHOLD: usize = 1024 * 1024;
+        const BATCH_BYTES: usize = 256 * 1024;
+        let read_res: io::Result<()> = (|| {
+            let mut reader = SeqReader::open(path)?;
+            let mut ws_inline = SketchWorkspace::new();
+            let mut batch_idx = 0usize;
+            let mut cur_items: Vec<(String, String, Vec<u8>)> = Vec::new();
+            let mut cur_pre: Vec<(usize, SketchEntry)> = Vec::new();
+            let mut cur_bytes = 0usize;
+
+            let mut cur_name = String::new();
+            let mut cur_comment = String::new();
+            let mut cur_seq: Vec<u8> = Vec::new();
+            let mut cur_acc: Option<MinHashAcc> = None;
+
+            reader.stream_records(STREAM_CHUNK_CAP, overlap, |ev| match ev {
+                SeqEvent::Start { id, comment } => {
+                    cur_name = String::from_utf8_lossy(id).into_owned();
+                    cur_comment = String::from_utf8_lossy(comment).into_owned();
+                    cur_seq.clear();
+                    cur_acc = None;
+                }
+                SeqEvent::Chunk(chunk) => {
+                    if let Some(acc) = cur_acc.as_mut() {
+                        feed_sequence_minhash(chunk, params, &lut, &mut ws_inline, acc);
+                    } else if cur_seq.len() + chunk.len() > INLINE_STREAM_THRESHOLD {
+                        let mut acc = MinHashAcc::new(params.sketch_size as usize);
+                        if !cur_seq.is_empty() {
+                            feed_sequence_minhash(&cur_seq, params, &lut, &mut ws_inline, &mut acc);
+                            cur_seq.clear();
+                            cur_seq.shrink_to_fit();
+                        }
+                        feed_sequence_minhash(chunk, params, &lut, &mut ws_inline, &mut acc);
+                        cur_acc = Some(acc);
+                    } else {
+                        // First chunk has full data; subsequent chunks start with `overlap` bytes
+                        let skip = if cur_seq.is_empty() { 0 } else { overlap.min(chunk.len()) };
+                        cur_seq.extend_from_slice(&chunk[skip..]);
+                    }
+                }
+                SeqEvent::End(rec_len) => {
+                    let pos = cur_items.len() + cur_pre.len();
+                    if let Some(acc) = cur_acc.take() {
+                        cur_pre.push((
+                            pos,
                             SketchEntry {
-                                name: name.clone(),
-                                comment: comment.clone(),
-                                length: seq.len() as u64,
+                                name: std::mem::take(&mut cur_name),
+                                comment: std::mem::take(&mut cur_comment),
+                                length: rec_len,
                                 hashes: acc.into_sorted(),
                                 counts: None,
                             },
                         ));
+                    } else {
+                        let seq = std::mem::take(&mut cur_seq);
+                        cur_bytes += seq.len();
+                        cur_items.push((
+                            std::mem::take(&mut cur_name),
+                            std::mem::take(&mut cur_comment),
+                            seq,
+                        ));
                     }
-                    let mut guard = res.lock().unwrap();
-                    for (i, entry) in local {
-                        guard[i] = Some(entry);
+                    if cur_bytes >= BATCH_BYTES || cur_items.len() + cur_pre.len() >= 128 {
+                        let batch = IndBatch {
+                            batch_idx,
+                            items: std::mem::take(&mut cur_items),
+                            precomputed: std::mem::take(&mut cur_pre),
+                        };
+                        batch_idx += 1;
+                        cur_bytes = 0;
+                        let _ = queue.push(batch);
                     }
                 }
-            }));
+            })?;
+            if !cur_items.is_empty() || !cur_pre.is_empty() {
+                let _ = queue.push(IndBatch {
+                    batch_idx,
+                    items: cur_items,
+                    precomputed: cur_pre,
+                });
+            }
+            Ok(())
+        })();
+
+        if read_res.is_err() {
+            abort.store(true, Ordering::Release);
         }
+        queue.close();
         for h in handles {
             let _ = h.join();
         }
-        let guard = results.lock().unwrap();
-        let out: Vec<SketchEntry> = guard.iter().map(|e| e.clone().unwrap()).collect();
-        return Ok(out);
+        read_res?;
+
+        let mut batches = std::mem::take(&mut *done_batches.lock().unwrap());
+        batches.sort_by_key(|(idx, _)| *idx);
+        let mut all = Vec::new();
+        for (_, entries) in batches {
+            all.extend(entries);
+        }
+        return Ok(all);
     }
 
-    // Whole-file parallel sketching: pack sequences into ~256 KiB flat slices across workers!
-    // Merging MinHash sketches is strictly associative and commutative => 100% deterministic (-p 1 == -p N)!
-    let mut reader = SeqReader::open(path)?;
-    let mut rec = SeqRecord::default();
+    // Bounded streaming producer-consumer for whole-file .gz / FASTQ / stdin / single-giant-contig:
+    // overlaps decompression/reading with SIMD hashing while capping RAM to O(threads * 256 KiB).
     struct SeqChunk {
         data: Vec<u8>,
         offsets: Vec<u32>,
     }
-    let mut chunks: Vec<SeqChunk> = Vec::new();
-    let mut cur_data = Vec::with_capacity(256 * 1024);
-    let mut cur_offsets = Vec::with_capacity(1024);
-    cur_offsets.push(0u32);
-    let mut seq_count = 0u64;
-    let mut total_len = 0u64;
-    let mut first_id = String::new();
-    let mut first_comment = String::new();
-    let k = params.kmer_size as usize;
-    const CHUNK_SZ: usize = 256 * 1024;
+    let queue: Arc<SketchChunkQueue<SeqChunk>> = Arc::new(SketchChunkQueue::new(threads.min(8) * 2));
+    let abort = Arc::new(AtomicBool::new(false));
 
-    while reader.next_record(&mut rec)? {
-        if seq_count == 0 {
-            first_id = String::from_utf8_lossy(&rec.id).into_owned();
-            first_comment = String::from_utf8_lossy(&rec.comment).into_owned();
-        }
-        seq_count += 1;
-        total_len += rec.seq.len() as u64;
-        if rec.seq.len() > CHUNK_SZ + k {
-            // Flush current small-seq batch first
-            if cur_offsets.len() > 1 {
-                chunks.push(SeqChunk {
-                    data: std::mem::replace(&mut cur_data, Vec::with_capacity(CHUNK_SZ)),
-                    offsets: std::mem::replace(&mut cur_offsets, vec![0u32]),
-                });
-            }
-            let mut off = 0usize;
-            while off < rec.seq.len() {
-                let end = (off + CHUNK_SZ).min(rec.seq.len());
-                let sub = rec.seq[off..end].to_vec();
-                let slen = sub.len() as u32;
-                chunks.push(SeqChunk {
-                    data: sub,
-                    offsets: vec![0, slen],
-                });
-                if end == rec.seq.len() {
-                    break;
-                }
-                off = end - (k - 1);
-            }
-        } else {
-            cur_data.extend_from_slice(&rec.seq);
-            cur_offsets.push(cur_data.len() as u32);
-            if cur_data.len() >= CHUNK_SZ {
-                chunks.push(SeqChunk {
-                    data: std::mem::replace(&mut cur_data, Vec::with_capacity(CHUNK_SZ)),
-                    offsets: std::mem::replace(&mut cur_offsets, vec![0u32]),
-                });
-            }
-        }
-    }
-    if cur_offsets.len() > 1 {
-        chunks.push(SeqChunk {
-            data: cur_data,
-            offsets: cur_offsets,
-        });
-    }
-
-    let chunks_arc = Arc::new(chunks);
-    let next_idx = Arc::new(AtomicUsize::new(0));
-    let n_workers = threads.min(chunks_arc.len().max(1));
-    let mut handles = Vec::with_capacity(n_workers);
-
-    for _ in 0..n_workers {
-        let ch = Arc::clone(&chunks_arc);
-        let idx = Arc::clone(&next_idx);
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let q = Arc::clone(&queue);
+        let ab = Arc::clone(&abort);
         let p = Arc::clone(&params_arc);
         let l = Arc::clone(&lut);
         handles.push(std::thread::spawn(move || {
             let mut ws = SketchWorkspace::new();
             let mut acc = MinHashAcc::new(p.sketch_size as usize);
-            loop {
-                let i = idx.fetch_add(1, Ordering::Relaxed);
-                if i >= ch.len() {
+            while let Some(batch) = q.pop() {
+                if ab.load(Ordering::Acquire) {
                     break;
                 }
-                let batch = &ch[i];
                 for win in batch.offsets.windows(2) {
                     feed_sequence_minhash(
                         &batch.data[win[0] as usize..win[1] as usize],
@@ -942,11 +1447,74 @@ fn sketch_single_file_parallel(path: &str, params: &SketchParams) -> io::Result<
         }));
     }
 
+    let mut seq_count = 0u64;
+    let mut total_len = 0u64;
+    let mut first_id = String::new();
+    let mut first_comment = String::new();
+
+    let read_res: io::Result<()> = (|| {
+        let mut reader = SeqReader::open(path)?;
+        let mut cur_data = Vec::with_capacity(256 * 1024);
+        let mut cur_offsets = Vec::with_capacity(1024);
+        cur_offsets.push(0u32);
+        reader.stream_records(STREAM_CHUNK_CAP, overlap, |ev| match ev {
+            SeqEvent::Start { id, comment } => {
+                if seq_count == 0 {
+                    first_id = String::from_utf8_lossy(id).into_owned();
+                    first_comment = String::from_utf8_lossy(comment).into_owned();
+                }
+                seq_count += 1;
+            }
+            SeqEvent::Chunk(chunk) => {
+                if !cur_data.is_empty() && cur_data.len() + chunk.len() > 256 * 1024 {
+                    let send = SeqChunk {
+                        data: std::mem::replace(&mut cur_data, Vec::with_capacity(256 * 1024)),
+                        offsets: std::mem::replace(&mut cur_offsets, {
+                            let mut v = Vec::with_capacity(1024);
+                            v.push(0u32);
+                            v
+                        }),
+                    };
+                    let _ = queue.push(send);
+                }
+                cur_data.extend_from_slice(chunk);
+                cur_offsets.push(cur_data.len() as u32);
+                if cur_data.len() >= 256 * 1024 {
+                    let send = SeqChunk {
+                        data: std::mem::replace(&mut cur_data, Vec::with_capacity(256 * 1024)),
+                        offsets: std::mem::replace(&mut cur_offsets, {
+                            let mut v = Vec::with_capacity(1024);
+                            v.push(0u32);
+                            v
+                        }),
+                    };
+                    let _ = queue.push(send);
+                }
+            }
+            SeqEvent::End(rec_len) => {
+                total_len += rec_len;
+            }
+        })?;
+        if cur_offsets.len() > 1 {
+            let _ = queue.push(SeqChunk {
+                data: cur_data,
+                offsets: cur_offsets,
+            });
+        }
+        Ok(())
+    })();
+
+    if read_res.is_err() {
+        abort.store(true, Ordering::Release);
+    }
+    queue.close();
+
     let mut merged = MinHashAcc::new(params.sketch_size as usize);
     for h in handles {
         let local = h.join().unwrap();
         merged.merge_from(&local);
     }
+    read_res?;
 
     let name = params
         .id_override

@@ -19,7 +19,7 @@ use crate::sketch::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Expand `-l` list-of-files arguments into flat file paths.
@@ -436,6 +436,304 @@ impl DistTables {
             denom,
         })
     }
+
+    #[inline(always)]
+    fn compare_disjoint(&self, len_a: usize, len_b: usize, max_distance: f64) -> Option<PairResult> {
+        if 1.0 > max_distance {
+            return None;
+        }
+        let denom = self.max_size.min(len_a + len_b) as u32;
+        Some(PairResult {
+            dist: 1.0,
+            pval: 1.0,
+            common: 0,
+            denom,
+        })
+    }
+}
+
+/// Compact parallel 2-pass lock-free inverted index for exact `mash dist` and `mash triangle`
+/// candidate filtering:
+/// - Built in parallel across all threads via 2-pass counting sort directly into a single flat
+///   `Vec<AtomicU32>` (`4 bytes/hash`, zero intermediate partition buffers; `~5 MiB` settled and
+///   `~6 MiB` build peak for 1M hashes — staying under `.msh` load RSS).
+/// - Any pair `(R, Q)` with `R.hashes ∩ Q.hashes == ∅` is mathematically guaranteed to have
+///   `common == 0, denom == min(max_size, |R| + |Q|), dist == 1.0, pval == 1.0`.
+/// - Only candidate pairs sharing >= 1 hash execute `simd::intersect_sorted_u64` (16-bit secondary
+///   tag + `total_bits` bucket index gives 26-34 hash bits -> zero false negatives, <1e-9 false
+///   positives resolved exactly by `simd::intersect_sorted_u64`).
+/// - Automatic dense-clone guard: if any queried bucket exceeds `dense_limit` entries or a query
+///   touches `> limit / 2` candidates, that query falls back cleanly to direct pairwise
+///   intersection with zero regression and 100% bit-exact output.
+struct DistHashIndex {
+    offsets: Vec<u32>,
+    /// Packed `((tag16 as u32) << 16) | (sketch_id as u32)`.
+    entries: Vec<AtomicU32>,
+    bucket_shift: u32,
+    tag_shift: u32,
+    dense_limit: usize,
+}
+
+const DIST_TAG_MASK: u32 = 0xFFFF_0000;
+const DIST_ID_MASK: u32 = 0x0000_FFFF;
+
+impl DistHashIndex {
+    fn try_build(sketches: &[SketchEntry], threads: usize) -> Option<Self> {
+        let n_sketches = sketches.len();
+        if n_sketches < 64 || n_sketches > (1 << 16) {
+            return None;
+        }
+        let total_hashes: usize = sketches.iter().map(|s| s.hashes.len()).sum();
+        if total_hashes == 0 || total_hashes > 8_000_000 {
+            return None;
+        }
+
+        // O(1) dense-clone pre-check: if >=25% of sampled sketches share sketch[0]'s median hash,
+        // pairwise intersection is already dense and building an inverted index cannot skip work.
+        if let Some(h0) = sketches[0]
+            .hashes
+            .get(sketches[0].hashes.len() / 2)
+            .copied()
+        {
+            let sample_n = 16usize.min(n_sketches);
+            let step = (n_sketches / sample_n).max(1);
+            let mut hits = 0usize;
+            for j in 0..sample_n {
+                if sketches[j * step].hashes.binary_search(&h0).is_ok() {
+                    hits += 1;
+                }
+            }
+            if hits * 4 >= sample_n {
+                return None;
+            }
+        }
+
+        // Choose total_bits in 10..=18 (~3-4 hashes/bucket average, <=1 MiB offsets).
+        let target_buckets = (total_hashes / 4).max(1024).next_power_of_two();
+        let total_bits = target_buckets.trailing_zeros().clamp(10, 18);
+        let n_buckets = 1usize << total_bits;
+        let bucket_shift = 64 - total_bits;
+        let tag_shift = 64 - total_bits - 16;
+        let dense_limit = (n_sketches / 4).max(16);
+
+        let n_workers = threads.max(1).min(n_sketches).min(32);
+        let chunk_sz = n_sketches.div_ceil(n_workers);
+
+        // Shared bucket counters (`<= 1 MiB`), reused as write cursors in Pass 2.
+        let mut counts = Vec::with_capacity(n_buckets);
+        counts.resize_with(n_buckets, || AtomicU32::new(0));
+
+        // Pass 1: count entries per bucket in parallel with zero per-worker buffers.
+        let counts_ref = &counts;
+        if n_workers <= 1 {
+            for sk in sketches {
+                for &h in &sk.hashes {
+                    let b = (Self::mix(h) >> bucket_shift) as usize;
+                    let c = counts_ref[b].load(Ordering::Relaxed);
+                    counts_ref[b].store(c + 1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            std::thread::scope(|sc| {
+                for w in 0..n_workers {
+                    let s0 = w * chunk_sz;
+                    let s1 = (s0 + chunk_sz).min(n_sketches);
+                    if s0 >= s1 {
+                        continue;
+                    }
+                    sc.spawn(move || {
+                        for sk in &sketches[s0..s1] {
+                            for &h in &sk.hashes {
+                                let b = (Self::mix(h) >> bucket_shift) as usize;
+                                counts_ref[b].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // Prefix sum into `offsets` and reset `counts` to per-bucket write start positions.
+        let mut offsets = vec![0u32; n_buckets + 1];
+        let mut acc = 0u32;
+        for b in 0..n_buckets {
+            offsets[b] = acc;
+            let c = counts[b].load(Ordering::Relaxed);
+            counts[b].store(acc, Ordering::Relaxed);
+            acc += c;
+        }
+        offsets[n_buckets] = acc;
+
+        // Allocate final flat `entries` (`4 bytes/hash`) and scatter directly in Pass 2.
+        let mut entries = Vec::with_capacity(total_hashes);
+        entries.resize_with(total_hashes, || AtomicU32::new(0));
+        let entries_ref = &entries;
+
+        if n_workers <= 1 {
+            for (si, sk) in sketches.iter().enumerate() {
+                let si_u32 = si as u32;
+                for &h in &sk.hashes {
+                    let mh = Self::mix(h);
+                    let b = (mh >> bucket_shift) as usize;
+                    let pos = counts_ref[b].load(Ordering::Relaxed) as usize;
+                    counts_ref[b].store((pos + 1) as u32, Ordering::Relaxed);
+                    let packed = (((mh >> tag_shift) as u32) << 16) | si_u32;
+                    entries_ref[pos].store(packed, Ordering::Relaxed);
+                }
+            }
+        } else {
+            std::thread::scope(|sc| {
+                for w in 0..n_workers {
+                    let s0 = w * chunk_sz;
+                    let s1 = (s0 + chunk_sz).min(n_sketches);
+                    if s0 >= s1 {
+                        continue;
+                    }
+                    sc.spawn(move || {
+                        for (off, sk) in sketches[s0..s1].iter().enumerate() {
+                            let si_u32 = (s0 + off) as u32;
+                            for &h in &sk.hashes {
+                                let mh = Self::mix(h);
+                                let b = (mh >> bucket_shift) as usize;
+                                let pos = counts_ref[b].fetch_add(1, Ordering::Relaxed) as usize;
+                                let packed = (((mh >> tag_shift) as u32) << 16) | si_u32;
+                                entries_ref[pos].store(packed, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        Some(Self {
+            offsets,
+            entries,
+            bucket_shift,
+            tag_shift,
+            dense_limit,
+        })
+    }
+
+    #[inline(always)]
+    fn mix(h: u64) -> u64 {
+        let x = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x ^ (x >> 27)
+    }
+
+    /// Populate `stamp[ri] == cur_stamp` (and append unique `ri` to `cands` if `collect_cands` is
+    /// true) for every sketch `ri < limit` sharing >= 1 hash with `query_hashes`. Returns `true`
+    /// if the candidate set is complete (sparse), or `false` if a dense bucket or >50% hit rate
+    /// triggered fallback to full pairwise intersection.
+    #[inline]
+    fn mark_candidates(
+        &self,
+        query_hashes: &[u64],
+        limit: usize,
+        stamp: &mut [u32],
+        cur_stamp: u32,
+        cands: Option<&mut Vec<u32>>,
+    ) -> bool {
+        let mut hits = 0usize;
+        let hit_cap = (limit / 2).max(16);
+        let mut cands = cands;
+        if let Some(ref mut cv) = cands {
+            cv.clear();
+        }
+        for &h in query_hashes {
+            let mh = Self::mix(h);
+            let b = (mh >> self.bucket_shift) as usize;
+            let s = self.offsets[b] as usize;
+            let e = self.offsets[b + 1] as usize;
+            if s == e {
+                continue;
+            }
+            if e - s > self.dense_limit {
+                return false;
+            }
+            let key_shifted = ((mh >> self.tag_shift) as u32) << 16;
+            for ent_a in &self.entries[s..e] {
+                let ent = ent_a.load(Ordering::Relaxed);
+                if (ent & DIST_TAG_MASK) == key_shifted {
+                    let ri = (ent & DIST_ID_MASK) as usize;
+                    if ri < limit && stamp[ri] != cur_stamp {
+                        stamp[ri] = cur_stamp;
+                        hits += 1;
+                        if let Some(ref mut cv) = cands {
+                            cv.push(ri as u32);
+                        }
+                        if hits > hit_cap {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Bounded in-order streaming row window (flat ring buffer, zero hashing) so multi-threaded
+/// `dist` / `triangle` never buffer the entire output matrix in RAM and overlap formatting with
+/// `stdout` writing.
+struct OrderedRowWindow {
+    state: Mutex<(Vec<Option<Vec<u8>>>, usize, bool)>,
+    cv: Condvar,
+    window: usize,
+}
+
+impl OrderedRowWindow {
+    fn new(window: usize) -> Self {
+        let w = window.max(2);
+        Self {
+            state: Mutex::new(((0..w).map(|_| None).collect(), 0, false)),
+            cv: Condvar::new(),
+            window: w,
+        }
+    }
+
+    /// Submit row `idx` (blocks only if `idx >= next_emit + window` and not aborted).
+    fn submit(&self, idx: usize, buf: Vec<u8>) -> bool {
+        let mut g = self.state.lock().unwrap();
+        while idx >= g.1 + self.window && !g.2 {
+            g = self.cv.wait(g).unwrap();
+        }
+        if g.2 {
+            return false;
+        }
+        let slot = idx % self.window;
+        g.0[slot] = Some(buf);
+        if idx == g.1 {
+            self.cv.notify_all();
+        }
+        true
+    }
+
+    /// Pop next row in exact ascending order `0, 1, ..., total - 1`.
+    fn pop_next(&self, total: usize) -> Option<Vec<u8>> {
+        let mut g = self.state.lock().unwrap();
+        if g.1 >= total {
+            return None;
+        }
+        loop {
+            let cur = g.1;
+            let slot = cur % self.window;
+            if let Some(buf) = g.0[slot].take() {
+                g.1 = cur + 1;
+                self.cv.notify_all();
+                return Some(buf);
+            }
+            if g.2 {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    fn abort(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.2 = true;
+        self.cv.notify_all();
+    }
 }
 
 #[inline]
@@ -567,67 +865,151 @@ pub fn run_dist(
         .iter()
         .map(|r| sketch_prob(r.length, kmer_space))
         .collect();
-
     let threads = opts.threads.max(1).min(n_qry);
+    let dist_index = if n_ref >= 64 && n_qry >= 64 && n_ref.saturating_mul(n_qry) >= 32_768 {
+        DistHashIndex::try_build(&ref_sf.sketches, threads).map(Arc::new)
+    } else {
+        None
+    };
+
+    let format_dist_row = |q: &SketchEntry,
+                           refs: &[SketchEntry],
+                           rpx: &[f64],
+                           tbl: &DistTables,
+                           idx_opt: Option<&DistHashIndex>,
+                           stamp: &mut Vec<u32>,
+                           cur_stamp: &mut u32,
+                           cands: &mut Vec<u32>,
+                           buf: &mut Vec<u8>,
+                           tmp: &mut Vec<u8>| {
+        let py = sketch_prob(q.length, kmer_space);
+        let skip_disjoint = !opts.tabular && (opts.max_distance < 1.0 || opts.max_pvalue < 1.0);
+        let sparse = if let Some(idx) = idx_opt {
+            *cur_stamp = cur_stamp.wrapping_add(1);
+            if *cur_stamp == 0 {
+                stamp.fill(0);
+                *cur_stamp = 1;
+            }
+            idx.mark_candidates(
+                &q.hashes,
+                refs.len(),
+                stamp,
+                *cur_stamp,
+                if skip_disjoint { Some(cands) } else { None },
+            )
+        } else {
+            false
+        };
+        let st = *cur_stamp;
+        let q_len = q.hashes.len();
+
+        if opts.tabular {
+            buf.extend_from_slice(q.name.as_bytes());
+            for (ri, r) in refs.iter().enumerate() {
+                buf.push(b'\t');
+                let pr_opt = if sparse && stamp[ri] != st {
+                    tbl.compare_disjoint(r.hashes.len(), q_len, opts.max_distance)
+                } else {
+                    tbl.compare(r, q, rpx[ri], py, k, opts.max_distance)
+                };
+                if let Some(pr) = pr_opt {
+                    if pr.pval <= opts.max_pvalue {
+                        buf.extend_from_slice(
+                            tbl.dist_bytes(pr.common, pr.denom, pr.dist, tmp),
+                        );
+                    }
+                }
+            }
+            buf.push(b'\n');
+        } else if sparse && skip_disjoint {
+            cands.sort_unstable();
+            for &ri_u32 in cands.iter() {
+                let ri = ri_u32 as usize;
+                let r = &refs[ri];
+                if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, opts.max_distance) {
+                    if pr.pval <= opts.max_pvalue {
+                        write_dist_line(
+                            buf,
+                            r.name.as_bytes(),
+                            q.name.as_bytes(),
+                            pr,
+                            tbl,
+                            tmp,
+                        );
+                    }
+                }
+            }
+        } else {
+            for (ri, r) in refs.iter().enumerate() {
+                if sparse && stamp[ri] != st {
+                    if let Some(pr) =
+                        tbl.compare_disjoint(r.hashes.len(), q_len, opts.max_distance)
+                    {
+                        write_dist_line(
+                            buf,
+                            r.name.as_bytes(),
+                            q.name.as_bytes(),
+                            pr,
+                            tbl,
+                            tmp,
+                        );
+                    }
+                } else if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, opts.max_distance) {
+                    if pr.pval <= opts.max_pvalue {
+                        write_dist_line(
+                            buf,
+                            r.name.as_bytes(),
+                            q.name.as_bytes(),
+                            pr,
+                            tbl,
+                            tmp,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
     if threads <= 1 || (n_ref * n_qry) < 256 {
         let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut tmp: Vec<u8> = Vec::with_capacity(24);
+        let mut stamp = vec![0u32; n_ref];
+        let mut cur_stamp = 0u32;
+        let mut cands: Vec<u32> = Vec::new();
         for q in &qry_sketches {
-            let py = sketch_prob(q.length, kmer_space);
             line_buf.clear();
-            if opts.tabular {
-                line_buf.extend_from_slice(q.name.as_bytes());
-                for (ri, r) in ref_sf.sketches.iter().enumerate() {
-                    line_buf.push(b'\t');
-                    if let Some(pr) =
-                        tables.compare(r, q, ref_px[ri], py, k, opts.max_distance)
-                    {
-                        if pr.pval <= opts.max_pvalue {
-                            line_buf.extend_from_slice(
-                                tables.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
-                            );
-                        }
-                    }
-                }
-                line_buf.push(b'\n');
+            format_dist_row(
+                q,
+                &ref_sf.sketches,
+                &ref_px,
+                &tables,
+                dist_index.as_deref(),
+                &mut stamp,
+                &mut cur_stamp,
+                &mut cands,
+                &mut line_buf,
+                &mut tmp,
+            );
+            if !line_buf.is_empty() {
                 w.write_all(&line_buf)?;
-            } else {
-                for (ri, r) in ref_sf.sketches.iter().enumerate() {
-                    if let Some(pr) =
-                        tables.compare(r, q, ref_px[ri], py, k, opts.max_distance)
-                    {
-                        if pr.pval <= opts.max_pvalue {
-                            write_dist_line(
-                                &mut line_buf,
-                                r.name.as_bytes(),
-                                q.name.as_bytes(),
-                                pr,
-                                &tables,
-                                &mut tmp,
-                            );
-                        }
-                    }
-                }
-                if !line_buf.is_empty() {
-                    w.write_all(&line_buf)?;
-                }
             }
         }
         return w.flush();
     }
 
-    // Multi-threaded parallel distance computation: format query rows in parallel and emit in exact order!
+    // Multi-threaded parallel distance computation with bounded in-order streaming output:
+    // overlaps formatting/comparison with stdout writes and caps output buffer memory!
     let refs_arc = Arc::new(ref_sf.sketches);
     let ref_px_arc = Arc::new(ref_px);
     let qrys_arc = Arc::new(qry_sketches);
     let next_q = Arc::new(AtomicUsize::new(0));
-    let row_bufs: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
-        Arc::new(Mutex::new((0..n_qry).map(|_| None).collect()));
+    let batch_sz = (n_qry / (threads * 8)).clamp(1, 4);
+    let window = Arc::new(OrderedRowWindow::new((threads * batch_sz * 2).max(threads * 2 + 8)));
 
     let tabular = opts.tabular;
     let max_p = opts.max_pvalue;
     let max_d = opts.max_distance;
-    let batch_sz = (n_qry / (threads * 4)).clamp(1, 16);
+    let skip_disjoint = max_d < 1.0 || max_p < 1.0;
 
     let mut handles = Vec::with_capacity(threads);
     for _ in 0..threads {
@@ -635,26 +1017,62 @@ pub fn run_dist(
         let rpx = Arc::clone(&ref_px_arc);
         let qrys = Arc::clone(&qrys_arc);
         let tbl = Arc::clone(&tables);
+        let idx_arc = dist_index.as_ref().map(Arc::clone);
         let nq = Arc::clone(&next_q);
-        let rows = Arc::clone(&row_bufs);
+        let win = Arc::clone(&window);
         handles.push(std::thread::spawn(move || {
             let mut tmp: Vec<u8> = Vec::with_capacity(24);
+            let mut stamp = if idx_arc.is_some() {
+                vec![0u32; refs.len()]
+            } else {
+                Vec::new()
+            };
+            let mut cur_stamp = 0u32;
+            let mut cands: Vec<u32> = Vec::new();
+            let skip_sparse = !tabular && skip_disjoint;
             loop {
                 let start = nq.fetch_add(batch_sz, Ordering::Relaxed);
                 if start >= qrys.len() {
                     break;
                 }
                 let end = (start + batch_sz).min(qrys.len());
-                let mut local = Vec::with_capacity(end - start);
                 for qi in start..end {
                     let q = &qrys[qi];
                     let py = sketch_prob(q.length, kmer_space);
-                    let mut buf: Vec<u8> = Vec::with_capacity(refs.len() * 40);
+                    let sparse = if let Some(ref idx) = idx_arc {
+                        cur_stamp = cur_stamp.wrapping_add(1);
+                        if cur_stamp == 0 {
+                            stamp.fill(0);
+                            cur_stamp = 1;
+                        }
+                        idx.mark_candidates(
+                            &q.hashes,
+                            refs.len(),
+                            &mut stamp,
+                            cur_stamp,
+                            if skip_sparse { Some(&mut cands) } else { None },
+                        )
+                    } else {
+                        false
+                    };
+                    let q_len = q.hashes.len();
+                    let mut buf: Vec<u8> = Vec::with_capacity(if skip_disjoint {
+                        512
+                    } else if tabular {
+                        refs.len() * 10
+                    } else {
+                        refs.len() * 36
+                    });
                     if tabular {
                         buf.extend_from_slice(q.name.as_bytes());
                         for (ri, r) in refs.iter().enumerate() {
                             buf.push(b'\t');
-                            if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, max_d) {
+                            let pr_opt = if sparse && stamp[ri] != cur_stamp {
+                                tbl.compare_disjoint(r.hashes.len(), q_len, max_d)
+                            } else {
+                                tbl.compare(r, q, rpx[ri], py, k, max_d)
+                            };
+                            if let Some(pr) = pr_opt {
                                 if pr.pval <= max_p {
                                     buf.extend_from_slice(
                                         tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
@@ -663,8 +1081,11 @@ pub fn run_dist(
                             }
                         }
                         buf.push(b'\n');
-                    } else {
-                        for (ri, r) in refs.iter().enumerate() {
+                    } else if sparse && skip_sparse {
+                        cands.sort_unstable();
+                        for &ri_u32 in &cands {
+                            let ri = ri_u32 as usize;
+                            let r = &refs[ri];
                             if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, max_d) {
                                 if pr.pval <= max_p {
                                     write_dist_line(
@@ -678,25 +1099,58 @@ pub fn run_dist(
                                 }
                             }
                         }
+                    } else {
+                        for (ri, r) in refs.iter().enumerate() {
+                            if sparse && stamp[ri] != cur_stamp {
+                                if let Some(pr) =
+                                    tbl.compare_disjoint(r.hashes.len(), q_len, max_d)
+                                {
+                                    write_dist_line(
+                                        &mut buf,
+                                        r.name.as_bytes(),
+                                        q.name.as_bytes(),
+                                        pr,
+                                        &tbl,
+                                        &mut tmp,
+                                    );
+                                }
+                            } else if let Some(pr) = tbl.compare(r, q, rpx[ri], py, k, max_d) {
+                                if pr.pval <= max_p {
+                                    write_dist_line(
+                                        &mut buf,
+                                        r.name.as_bytes(),
+                                        q.name.as_bytes(),
+                                        pr,
+                                        &tbl,
+                                        &mut tmp,
+                                    );
+                                }
+                            }
+                        }
                     }
-                    local.push((qi, buf));
-                }
-                let mut g = rows.lock().unwrap();
-                for (qi, b) in local {
-                    g[qi] = Some(b);
+                    if !win.submit(qi, buf) {
+                        return;
+                    }
                 }
             }
         }));
     }
 
+    let mut write_res: io::Result<()> = Ok(());
+    while let Some(buf) = window.pop_next(n_qry) {
+        if !buf.is_empty() {
+            if let Err(e) = w.write_all(&buf) {
+                write_res = Err(e);
+                window.abort();
+                break;
+            }
+        }
+    }
+
     for h in handles {
         let _ = h.join();
     }
-
-    let mut guard = row_bufs.lock().unwrap();
-    for b in guard.iter_mut().flatten() {
-        w.write_all(b)?;
-    }
+    write_res?;
     w.flush()
 }
 
@@ -740,8 +1194,13 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
         .iter()
         .map(|s| sketch_prob(s.length, kmer_space))
         .collect();
-
     let threads = opts.threads.max(1).min(n);
+    let tri_index = if n >= 128 {
+        DistHashIndex::try_build(&sf.sketches, threads).map(Arc::new)
+    } else {
+        None
+    };
+
     let use_comment = opts.use_comment;
     let edge_list = opts.edge_list;
 
@@ -750,6 +1209,8 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
     if threads <= 1 || n < 32 {
         let mut line_buf: Vec<u8> = Vec::with_capacity(n * 12 + 64);
         let mut tmp: Vec<u8> = Vec::with_capacity(24);
+        let mut stamp = vec![0u32; n];
+        let mut cur_stamp = 0u32;
         for i in 0..n {
             let si = &sf.sketches[i];
             let label_i = if use_comment { &si.comment } else { &si.name };
@@ -757,11 +1218,28 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
             if !edge_list {
                 line_buf.extend_from_slice(label_i.as_bytes());
             }
+            let sparse = if let Some(ref idx) = tri_index {
+                cur_stamp = cur_stamp.wrapping_add(1);
+                if cur_stamp == 0 {
+                    stamp.fill(0);
+                    cur_stamp = 1;
+                }
+                idx.mark_candidates(&si.hashes, i, &mut stamp, cur_stamp, None)
+            } else {
+                false
+            };
+            let len_i = si.hashes.len();
             for j in 0..i {
                 let sj = &sf.sketches[j];
-                let pr = tables
-                    .compare(si, sj, px_all[i], px_all[j], k, f64::INFINITY)
-                    .unwrap();
+                let pr = if sparse && stamp[j] != cur_stamp {
+                    tables
+                        .compare_disjoint(len_i, sj.hashes.len(), f64::INFINITY)
+                        .unwrap()
+                } else {
+                    tables
+                        .compare(si, sj, px_all[i], px_all[j], k, f64::INFINITY)
+                        .unwrap()
+                };
                 if pr.pval > max_pval {
                     max_pval = pr.pval;
                 }
@@ -788,12 +1266,17 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
             w.write_all(&line_buf)?;
         }
     } else {
-        // Compute rows 0..n in parallel using dynamic work stealing (heavier rows have larger i)
+        // Compute rows 0..n in ascending order with bounded streaming window so stdout streams
+        // concurrently and memory stays O(threads * row_bytes).
         let sketches = Arc::new(sf.sketches);
         let px_arc = Arc::new(px_all);
         let next_row = Arc::new(AtomicUsize::new(0));
-        let rows: Arc<Mutex<Vec<Option<Vec<u8>>>>> =
-            Arc::new(Mutex::new((0..n).map(|_| None).collect()));
+        let tri_batch = if tri_index.is_some() {
+            1usize
+        } else {
+            (n / (threads * 8)).clamp(1, 4)
+        };
+        let window = Arc::new(OrderedRowWindow::new((threads * tri_batch * 2).max(threads * 4)));
         let worker_max_p: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
 
         let mut handles = Vec::with_capacity(threads);
@@ -801,54 +1284,79 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
             let sk = Arc::clone(&sketches);
             let px = Arc::clone(&px_arc);
             let tbl = Arc::clone(&tables);
+            let idx_arc = tri_index.as_ref().map(Arc::clone);
             let nr = Arc::clone(&next_row);
-            let out_rows = Arc::clone(&rows);
+            let win = Arc::clone(&window);
             let wmp = Arc::clone(&worker_max_p);
             handles.push(std::thread::spawn(move || {
                 let mut local_max_p = 0.0f64;
                 let mut tmp: Vec<u8> = Vec::with_capacity(24);
-                loop {
-                    let rev_i = nr.fetch_add(1, Ordering::Relaxed);
-                    if rev_i >= sk.len() {
+                let mut stamp = if idx_arc.is_some() {
+                    vec![0u32; sk.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut cur_stamp = 0u32;
+                'outer: loop {
+                    let start = nr.fetch_add(tri_batch, Ordering::Relaxed);
+                    if start >= sk.len() {
                         break;
                     }
-                    let i = sk.len() - 1 - rev_i;
-                    let si = &sk[i];
-                    let label_i = if use_comment { &si.comment } else { &si.name };
-                    let mut buf = Vec::with_capacity(i * 12 + label_i.len() + 2);
-                    if !edge_list {
-                        buf.extend_from_slice(label_i.as_bytes());
-                    }
-                    for j in 0..i {
-                        let sj = &sk[j];
-                        let pr = tbl
-                            .compare(si, sj, px[i], px[j], k, f64::INFINITY)
-                            .unwrap();
-                        if pr.pval > local_max_p {
-                            local_max_p = pr.pval;
+                    let end = (start + tri_batch).min(sk.len());
+                    for i in start..end {
+                        let si = &sk[i];
+                        let label_i = if use_comment { &si.comment } else { &si.name };
+                        let mut buf = Vec::with_capacity(i * 12 + label_i.len() + 2);
+                        if !edge_list {
+                            buf.extend_from_slice(label_i.as_bytes());
                         }
-                        if edge_list {
-                            let label_j = if use_comment { &sj.comment } else { &sj.name };
-                            write_dist_line(
-                                &mut buf,
-                                label_i.as_bytes(),
-                                label_j.as_bytes(),
-                                pr,
-                                &tbl,
-                                &mut tmp,
-                            );
+                        let sparse = if let Some(ref idx) = idx_arc {
+                            cur_stamp = cur_stamp.wrapping_add(1);
+                            if cur_stamp == 0 {
+                                stamp.fill(0);
+                                cur_stamp = 1;
+                            }
+                            idx.mark_candidates(&si.hashes, i, &mut stamp, cur_stamp, None)
                         } else {
-                            buf.push(b'\t');
-                            buf.extend_from_slice(
-                                tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
-                            );
+                            false
+                        };
+                        let len_i = si.hashes.len();
+                        for j in 0..i {
+                            let sj = &sk[j];
+                            let pr = if sparse && stamp[j] != cur_stamp {
+                                tbl.compare_disjoint(len_i, sj.hashes.len(), f64::INFINITY)
+                                    .unwrap()
+                            } else {
+                                tbl.compare(si, sj, px[i], px[j], k, f64::INFINITY)
+                                    .unwrap()
+                            };
+                            if pr.pval > local_max_p {
+                                local_max_p = pr.pval;
+                            }
+                            if edge_list {
+                                let label_j = if use_comment { &sj.comment } else { &sj.name };
+                                write_dist_line(
+                                    &mut buf,
+                                    label_i.as_bytes(),
+                                    label_j.as_bytes(),
+                                    pr,
+                                    &tbl,
+                                    &mut tmp,
+                                );
+                            } else {
+                                buf.push(b'\t');
+                                buf.extend_from_slice(
+                                    tbl.dist_bytes(pr.common, pr.denom, pr.dist, &mut tmp),
+                                );
+                            }
+                        }
+                        if !edge_list {
+                            buf.push(b'\n');
+                        }
+                        if !win.submit(i, buf) {
+                            break 'outer;
                         }
                     }
-                    if !edge_list {
-                        buf.push(b'\n');
-                    }
-                    let mut g = out_rows.lock().unwrap();
-                    g[i] = Some(buf);
                 }
                 let mut mp = wmp.lock().unwrap();
                 if local_max_p > *mp {
@@ -857,14 +1365,21 @@ pub fn run_triangle(inputs: &[String], opts: &TriangleOptions) -> io::Result<()>
             }));
         }
 
+        let mut write_res: io::Result<()> = Ok(());
+        while let Some(buf) = window.pop_next(n) {
+            if !buf.is_empty() {
+                if let Err(e) = w.write_all(&buf) {
+                    write_res = Err(e);
+                    window.abort();
+                    break;
+                }
+            }
+        }
         for h in handles {
             let _ = h.join();
         }
+        write_res?;
         max_pval = *worker_max_p.lock().unwrap();
-        let guard = rows.lock().unwrap();
-        for b in guard.iter().flatten() {
-            w.write_all(b)?;
-        }
     }
 
     w.flush()?;

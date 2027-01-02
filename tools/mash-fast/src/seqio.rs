@@ -59,6 +59,22 @@ impl SeqReader {
     }
 
     #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        match &mut self.inner {
+            ReaderInner::Plain(r) => r.fill_buf(),
+            ReaderInner::Gzip(r) => r.fill_buf(),
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        match &mut self.inner {
+            ReaderInner::Plain(r) => r.consume(amt),
+            ReaderInner::Gzip(r) => r.consume(amt),
+        }
+    }
+
+    #[inline]
     fn read_line_raw(&mut self, dst: &mut Vec<u8>) -> io::Result<usize> {
         dst.clear();
         let n = match &mut self.inner {
@@ -72,26 +88,32 @@ impl SeqReader {
     }
 
     #[inline]
-    fn parse_header(line: &[u8], id: &mut Vec<u8>, comment: &mut Vec<u8>) {
-        id.clear();
-        comment.clear();
+    fn parse_header_slices(line: &[u8]) -> (&[u8], &[u8]) {
         let body = if !line.is_empty() && (line[0] == b'>' || line[0] == b'@') {
             &line[1..]
         } else {
             line
         };
         if let Some(pos) = body.iter().position(|&b| b == b' ' || b == b'\t') {
-            id.extend_from_slice(&body[..pos]);
+            let id = &body[..pos];
             let rest = &body[pos + 1..];
-            // Trim leading spaces/tabs just like kseq
             let start = rest
                 .iter()
                 .position(|&b| b != b' ' && b != b'\t')
                 .unwrap_or(rest.len());
-            comment.extend_from_slice(&rest[start..]);
+            (id, &rest[start..])
         } else {
-            id.extend_from_slice(body);
+            (body, &[])
         }
+    }
+
+    #[inline]
+    fn parse_header(line: &[u8], id: &mut Vec<u8>, comment: &mut Vec<u8>) {
+        id.clear();
+        comment.clear();
+        let (id_s, cm_s) = Self::parse_header_slices(line);
+        id.extend_from_slice(id_s);
+        comment.extend_from_slice(cm_s);
     }
 
     /// Read the next FASTA or FASTQ record into `rec`. Returns `Ok(true)` if a record was read.
@@ -185,12 +207,251 @@ impl SeqReader {
     }
 }
 
+/// Streaming events emitted by [`SeqReader::stream_records`].
+pub enum SeqEvent<'a> {
+    Start { id: &'a [u8], comment: &'a [u8] },
+    Chunk(&'a [u8]),
+    End(u64),
+}
+
+impl SeqReader {
+    /// Stream every record in bounded overlapping sequence chunks (`chunk_cap` bytes, carrying the
+    /// trailing `overlap` = `k - 1` bytes across chunks of the same record) without ever
+    /// materializing multi-megabyte chromosomes in RAM.
+    pub fn stream_records<F>(
+        &mut self,
+        chunk_cap: usize,
+        overlap: usize,
+        mut on_event: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(SeqEvent<'_>),
+    {
+        let cap = chunk_cap.max(overlap + 1024);
+        let mut seq_buf: Vec<u8> = Vec::with_capacity(cap);
+
+        let flush_chunk = |buf: &mut Vec<u8>, on_event: &mut F, final_flush: bool| {
+            if buf.is_empty() {
+                return;
+            }
+            on_event(SeqEvent::Chunk(buf));
+            if final_flush || overlap == 0 {
+                buf.clear();
+            } else if buf.len() > overlap {
+                let len = buf.len();
+                buf.copy_within(len - overlap..len, 0);
+                buf.truncate(overlap);
+            }
+        };
+
+        while !self.eof {
+            // Obtain next header without per-record heap allocation (ping-pong self.line_buf)
+            let header = if let Some(h) = self.pending_header.take() {
+                h
+            } else {
+                loop {
+                    let mut tmp = std::mem::take(&mut self.line_buf);
+                    let n = self.read_line_raw(&mut tmp)?;
+                    if n == 0 {
+                        self.eof = true;
+                        self.line_buf = tmp;
+                        return Ok(());
+                    }
+                    if !tmp.is_empty() && (tmp[0] == b'>' || tmp[0] == b'@') {
+                        break tmp;
+                    }
+                    self.line_buf = tmp;
+                }
+            };
+
+            let is_fastq = header[0] == b'@';
+            {
+                let (id_s, cm_s) = Self::parse_header_slices(&header);
+                on_event(SeqEvent::Start {
+                    id: id_s,
+                    comment: cm_s,
+                });
+            }
+            self.line_buf = header;
+
+            seq_buf.clear();
+            let mut rec_len = 0u64;
+
+            if !is_fastq {
+                let mut at_line_start = true;
+                loop {
+                    let mut hit_next_header = false;
+                    let consumed = {
+                        let buf = self.fill_buf()?;
+                        if buf.is_empty() {
+                            self.eof = true;
+                            break;
+                        }
+                        let mut pos = 0usize;
+                        while pos < buf.len() {
+                            if at_line_start {
+                                let b = buf[pos];
+                                if b == b'>' {
+                                    hit_next_header = true;
+                                    break;
+                                }
+                                if b == b'\n' || b == b'\r' {
+                                    pos += 1;
+                                    continue;
+                                }
+                                at_line_start = false;
+                            }
+                            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+                            let end_idx = buf.len().min(pos + avail);
+                            let slice = &buf[pos..end_idx];
+                            if let Some(rel) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                                if rel > 0 {
+                                    seq_buf.extend_from_slice(&slice[..rel]);
+                                    rec_len += rel as u64;
+                                }
+                                if slice[rel] == b'\n' {
+                                    at_line_start = true;
+                                }
+                                pos += rel + 1;
+                            } else {
+                                seq_buf.extend_from_slice(slice);
+                                rec_len += slice.len() as u64;
+                                pos += slice.len();
+                            }
+                            if seq_buf.len() >= cap {
+                                flush_chunk(&mut seq_buf, &mut on_event, false);
+                            }
+                        }
+                        pos
+                    };
+                    self.consume(consumed);
+                    if hit_next_header {
+                        break;
+                    }
+                }
+                flush_chunk(&mut seq_buf, &mut on_event, true);
+                on_event(SeqEvent::End(rec_len));
+            } else {
+                let mut at_line_start = true;
+                let mut hit_plus = false;
+                loop {
+                    let consumed = {
+                        let buf = self.fill_buf()?;
+                        if buf.is_empty() {
+                            self.eof = true;
+                            break;
+                        }
+                        let mut pos = 0usize;
+                        while pos < buf.len() {
+                            if at_line_start {
+                                let b = buf[pos];
+                                if b == b'+' {
+                                    hit_plus = true;
+                                    break;
+                                }
+                                if b == b'\n' || b == b'\r' {
+                                    pos += 1;
+                                    continue;
+                                }
+                                at_line_start = false;
+                            }
+                            let avail = cap.saturating_sub(seq_buf.len()).max(1);
+                            let end_idx = buf.len().min(pos + avail);
+                            let slice = &buf[pos..end_idx];
+                            if let Some(rel) = slice.iter().position(|&b| b == b'\n' || b == b'\r') {
+                                if rel > 0 {
+                                    seq_buf.extend_from_slice(&slice[..rel]);
+                                    rec_len += rel as u64;
+                                }
+                                if slice[rel] == b'\n' {
+                                    at_line_start = true;
+                                }
+                                pos += rel + 1;
+                            } else {
+                                seq_buf.extend_from_slice(slice);
+                                rec_len += slice.len() as u64;
+                                pos += slice.len();
+                            }
+                            if seq_buf.len() >= cap {
+                                flush_chunk(&mut seq_buf, &mut on_event, false);
+                            }
+                        }
+                        pos
+                    };
+                    self.consume(consumed);
+                    if hit_plus {
+                        break;
+                    }
+                }
+                flush_chunk(&mut seq_buf, &mut on_event, true);
+                if hit_plus && !self.eof {
+                    // Discard the '+' separator line without allocating.
+                    loop {
+                        let (consumed, done) = {
+                            let buf = self.fill_buf()?;
+                            if buf.is_empty() {
+                                self.eof = true;
+                                break;
+                            }
+                            match buf.iter().position(|&b| b == b'\n') {
+                                Some(rel) => (rel + 1, true),
+                                None => (buf.len(), false),
+                            }
+                        };
+                        self.consume(consumed);
+                        if done {
+                            break;
+                        }
+                    }
+                    // Skip quality bytes until total non-newline quality bytes >= rec_len,
+                    // finishing on the trailing newline of the final quality line.
+                    let mut qual_len = 0u64;
+                    while !self.eof {
+                        let (consumed, done) = {
+                            let buf = self.fill_buf()?;
+                            if buf.is_empty() {
+                                self.eof = true;
+                                break;
+                            }
+                            let mut pos = 0usize;
+                            let mut finished = false;
+                            while pos < buf.len() {
+                                let b = buf[pos];
+                                pos += 1;
+                                if b == b'\n' {
+                                    if qual_len >= rec_len {
+                                        finished = true;
+                                        break;
+                                    }
+                                } else if b != b'\r' {
+                                    qual_len += 1;
+                                }
+                            }
+                            (pos, finished)
+                        };
+                        self.consume(consumed);
+                        if done {
+                            break;
+                        }
+                    }
+                }
+                on_event(SeqEvent::End(rec_len));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Detect whether a file looks like a Mash `.msh` file (by extension or non-FASTA/FASTQ binary header).
 pub fn is_msh_path(path: &str) -> bool {
     if path.ends_with(".msh") {
         return true;
     }
     if path == "-" {
+        return false;
+    }
+    // Never open non-regular files (e.g. FIFOs/process substitution) just to probe magic bytes.
+    if !std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
         return false;
     }
     if let Ok(mut f) = File::open(path) {
