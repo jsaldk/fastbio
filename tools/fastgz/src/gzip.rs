@@ -220,6 +220,28 @@ fn deflate_raw_into(compressor: &mut Compress, input: &[u8], out: &mut Vec<u8>) 
     }
 }
 
+// Reuse initialized bytes from the previous full block. Short reads only
+// advance the cursor. Never return stale bytes from the unused suffix.
+#[cfg(feature = "reuse-input")]
+fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
+    buf.resize(target, 0);
+    let mut filled = 0;
+    while filled < target {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.truncate(filled);
+                return Err(e);
+            }
+        }
+    }
+    buf.truncate(filled);
+    Ok(filled)
+}
+
+#[cfg(not(feature = "reuse-input"))]
 fn read_chunk(reader: &mut impl Read, buf: &mut Vec<u8>, target: usize) -> io::Result<usize> {
     buf.clear();
     if buf.capacity() < target {
@@ -1066,6 +1088,45 @@ pub fn decompress_file<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_handles_short_reads_interrupt_and_stale_tail() {
+        struct Fragments {
+            rest: &'static [u8],
+            calls: usize,
+        }
+        impl Read for Fragments {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = dst.len().min(3);
+                self.rest.read(&mut dst[..n])
+            }
+        }
+        let mut reader = Fragments { rest: b"abcdefghij", calls: 0 };
+        let mut buf = vec![0xff; 8];
+        for expected in [b"abcdefgh".as_slice(), b"ij", b""] {
+            assert_eq!(read_chunk(&mut reader, &mut buf, 8).unwrap(), expected.len());
+            assert_eq!(buf, expected);
+        }
+    }
+
+    #[test]
+    fn chunk_retains_only_read_prefix_after_error() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut reader = b"abc".as_slice().chain(Fails);
+        let mut buf = vec![0xff; 16];
+        let error = read_chunk(&mut reader, &mut buf, 16).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(buf, b"abc");
+    }
 
     fn sample_fastq(n_records: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(n_records * 220);
