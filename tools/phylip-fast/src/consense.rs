@@ -270,36 +270,62 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let outgroup_idx = cfg.outgroup - 1;
     let nwords = (ntaxa + 63) / 64;
 
-    // Extract canonical splits from all trees in parallel via zero-AST streaming parser
-    // with per-thread hoisted bitset scratch buffers.
-    let per_tree: Result<Vec<(f64, Vec<Vec<u64>>)>, String> = tree_slices
-        .par_iter()
+    // Extract & aggregate canonical splits in chunked parallel streaming batches (fixed chunk size
+    // merged in deterministic chunk order -> 1t == 16t byte-exact without materializing all per-tree
+    // split vectors in memory simultaneously!).
+    let chunk_size = 16usize;
+    let chunk_maps: Result<Vec<(f64, HashMap<Vec<u64>, f64>)>, String> = tree_slices
+        .par_chunks(chunk_size)
         .enumerate()
         .map_init(
-            || Vec::<u64>::with_capacity(ntaxa * 2 * nwords),
-            |bit_stack, (t_idx, slice)| {
-                extract_splits_streaming(
-                    slice,
-                    &name_to_id,
-                    ntaxa,
-                    nwords,
-                    cfg.rooted,
-                    outgroup_idx,
-                    bit_stack,
+            || {
+                (
+                    Vec::<u64>::with_capacity(ntaxa * 2 * nwords),
+                    Vec::<Vec<u64>>::with_capacity(ntaxa),
                 )
-                .map_err(|e| format!("tree {}: {}", t_idx + 1, e))
+            },
+            |(bit_stack, split_buf), (c_idx, chunk)| {
+                let mut local_w = 0.0f64;
+                let mut local_counts: HashMap<Vec<u64>, f64> = HashMap::new();
+                for (offset, slice) in chunk.iter().enumerate() {
+                    let t_idx = c_idx * chunk_size + offset;
+                    let w = extract_splits_streaming_into(
+                        slice,
+                        &name_to_id,
+                        ntaxa,
+                        nwords,
+                        cfg.rooted,
+                        outgroup_idx,
+                        bit_stack,
+                        split_buf,
+                    )
+                    .map_err(|e| format!("tree {}: {}", t_idx + 1, e))?;
+                    local_w += w;
+                    for s in split_buf.drain(..) {
+                        if let Some(entry) = local_counts.get_mut(&s) {
+                            *entry += w;
+                        } else {
+                            local_counts.insert(s, w);
+                        }
+                    }
+                }
+                Ok((local_w, local_counts))
             },
         )
         .collect();
-    let per_tree = per_tree?;
+    let chunk_maps = chunk_maps?;
+    drop(raw_data);
 
-    // Accumulate split weights in deterministic tree order (1t == 16t byte-exact!)
     let mut total_weight = 0.0f64;
     let mut counts: HashMap<Vec<u64>, f64> = HashMap::new();
-    for (w, splits) in per_tree {
-        total_weight += w;
-        for s in splits {
-            *counts.entry(s).or_insert(0.0) += w;
+    for (cw, cmap) in chunk_maps {
+        total_weight += cw;
+        for (s, w) in cmap {
+            if let Some(entry) = counts.get_mut(&s) {
+                *entry += w;
+            } else {
+                counts.insert(s, w);
+            }
         }
     }
 
@@ -347,8 +373,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
         ConsensusType::MRe => {
-            let mut inc_flat: Vec<u64> = Vec::with_capacity(ntaxa * nwords);
+            let max_splits = if cfg.rooted {
+                ntaxa.saturating_sub(2)
+            } else {
+                ntaxa.saturating_sub(3)
+            };
+            let mut inc_flat: Vec<u64> = Vec::with_capacity(max_splits * nwords);
             for item in all_splits {
+                if included.len() >= max_splits {
+                    // Tree is already fully resolved (binary): no further split can be compatible.
+                    excluded.push(item);
+                    continue;
+                }
                 let mut compat = true;
                 for chunk in inc_flat.chunks_exact(nwords) {
                     if !bits_compatible(&item.0, chunk) {
@@ -713,7 +749,7 @@ fn cmp_bits_phylip(a: &[u64], b: &[u64], ntaxa: usize) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-fn extract_splits_streaming(
+fn extract_splits_streaming_into(
     slice: &[u8],
     map: &HashMap<String, usize>,
     ntaxa: usize,
@@ -721,12 +757,13 @@ fn extract_splits_streaming(
     rooted: bool,
     outgroup_idx: usize,
     bit_stack: &mut Vec<u64>,
-) -> Result<(f64, Vec<Vec<u64>>), String> {
+    splits: &mut Vec<Vec<u64>>,
+) -> Result<f64, String> {
     let mut pos = 0usize;
     let len = slice.len();
     let mut weight = 1.0f64;
     let mut seen_leaves = 0usize;
-    let mut splits = Vec::with_capacity(ntaxa);
+    splits.clear();
     bit_stack.clear();
 
     #[inline]
@@ -947,7 +984,7 @@ fn extract_splits_streaming(
     }
     splits.sort_unstable();
     splits.dedup();
-    Ok((weight, splits))
+    Ok(weight)
 }
 
 #[allow(dead_code)]

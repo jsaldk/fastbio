@@ -220,5 +220,35 @@ mod tests {
         assert!(io::parse_dist_datasets(b"", io::MatrixShape::Square, false, 1).is_err());
         assert!(io::parse_dist_datasets(b"  3\nA         0 1 2\nB         9 0 1\nC         2 1 0\n", io::MatrixShape::Square, false, 1).is_err());
     }
+
+    #[test]
+    fn test_simd_prot_ml_derivs_bit_exact() {
+        let model = prot_models::build_jtt_model();
+        let t = 0.42f64;
+        let mut e0 = [0.0f64; 20];
+        let mut e1 = [0.0f64; 20];
+        let mut e2 = [0.0f64; 20];
+        for k in 0..20 {
+            let lam = model.evals[k];
+            let ex = (lam * t).exp();
+            e0[k] = ex;
+            e1[k] = lam * ex;
+            e2[k] = lam * lam * ex;
+        }
+        let nz_idx: Vec<u16> = (0..210).step_by(3).map(|x| x as u16).collect();
+        let nz_cnt: Vec<f64> = (0..nz_idx.len()).map(|i| ((i * 7) % 13 + 1) as f64).collect();
+        let (sg1, sg2) = simd::prot_ml_derivs_scalar(&model.weights, &nz_idx, &nz_cnt, &e0, &e1, &e2);
+        let (vg1, vg2) = simd::prot_ml_derivs_with_level(
+            simd::detect_simd(),
+            &model.weights,
+            &nz_idx,
+            &nz_cnt,
+            &e0,
+            &e1,
+            &e2,
+        );
+        assert_eq!(sg1.to_bits(), vg1.to_bits(), "non-FMA AVX2 g1 bit mismatch");
+        assert_eq!(sg2.to_bits(), vg2.to_bits(), "non-FMA AVX2 g2 bit mismatch");
+    }
 }
 

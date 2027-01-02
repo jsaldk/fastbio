@@ -278,11 +278,42 @@ pub enum MatrixShape {
 pub struct DistDataset {
     pub names: Vec<String>,
     pub ntaxa: usize,
-    /// Flat row-major symmetric distance matrix of size ntaxa * ntaxa.
-    pub dist: Vec<f64>,
+    /// Packed strict upper-triangular symmetric distance matrix (`ntaxa * (ntaxa - 1) / 2` entries):
+    /// row `i` stores `j in (i + 1)..ntaxa` contiguously at `upper_row_offset(ntaxa, i) + (j - i - 1)`.
+    pub upper: Vec<f64>,
 }
 
-/// Parse one or more PHYLIP distance matrices using SIMD line scanning.
+impl DistDataset {
+    #[inline(always)]
+    pub fn upper_len(n: usize) -> usize {
+        (n * n.saturating_sub(1)) >> 1
+    }
+
+    #[inline(always)]
+    pub fn upper_row_offset(n: usize, i: usize) -> usize {
+        (i * (2 * n - 1 - i)) >> 1
+    }
+
+    #[inline(always)]
+    pub fn upper_index(n: usize, i: usize, j: usize) -> usize {
+        debug_assert!(i < j && j < n);
+        Self::upper_row_offset(n, i) + (j - i - 1)
+    }
+
+    #[inline(always)]
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        if i == j {
+            0.0
+        } else if i < j {
+            self.upper[Self::upper_index(self.ntaxa, i, j)]
+        } else {
+            self.upper[Self::upper_index(self.ntaxa, j, i)]
+        }
+    }
+}
+
+/// Parse one or more PHYLIP distance matrices directly into packed strict upper triangles
+/// (50% less memory than a full N x N square matrix) using SIMD line scanning.
 pub fn parse_dist_datasets(
     data: &[u8],
     shape: MatrixShape,
@@ -318,7 +349,8 @@ pub fn parse_dist_datasets(
         idx += 1;
 
         let mut names = Vec::with_capacity(ntaxa);
-        let mut dist = vec![0.0f64; ntaxa * ntaxa];
+        let mut upper = vec![0.0f64; DistDataset::upper_len(ntaxa)];
+        let mut vals: Vec<f64> = Vec::with_capacity(ntaxa);
 
         for i in 0..ntaxa {
             while idx < lines.len() && trim_ascii(lines[idx]).is_empty() {
@@ -351,7 +383,7 @@ pub fn parse_dist_datasets(
                 expected_entries
             };
 
-            let mut vals: Vec<f64> = Vec::with_capacity(expected_entries);
+            vals.clear();
             let mut tok_count = 0usize;
 
             let parse_chunk = |chunk: &[u8],
@@ -369,7 +401,6 @@ pub fn parse_dist_datasets(
                         ));
                     }
                     if subreplicates && (*tok_count % 2 == 1) {
-                        // replicate count integer
                         let _reps: f64 = tok.parse().map_err(|_| {
                             format!("invalid replicate count '{}' on row {}", tok, i + 1)
                         })?;
@@ -411,51 +442,44 @@ pub fn parse_dist_datasets(
 
             match shape {
                 MatrixShape::Square => {
-                    for (j, &v) in vals.iter().enumerate() {
-                        dist[i * ntaxa + j] = v;
+                    // Check symmetry against already-parsed upper triangle for j < i, and average
+                    for j in 0..i {
+                        let u_idx = DistDataset::upper_index(ntaxa, j, i);
+                        let a = upper[u_idx];
+                        let b = vals[j];
+                        if (a - b).abs() > 1e-3 {
+                            return Err(format!(
+                                "distance matrix is not symmetric at ({},{}) vs ({},{}): {:.6} vs {:.6}",
+                                j + 1,
+                                i + 1,
+                                i + 1,
+                                j + 1,
+                                a,
+                                b
+                            ));
+                        }
+                        upper[u_idx] = 0.5 * (a + b);
                     }
+                    let row_off = DistDataset::upper_row_offset(ntaxa, i);
+                    upper[row_off..row_off + (ntaxa - 1 - i)].copy_from_slice(&vals[i + 1..ntaxa]);
                 }
                 MatrixShape::Lower => {
                     for (j, &v) in vals.iter().enumerate() {
-                        dist[i * ntaxa + j] = v;
-                        dist[j * ntaxa + i] = v;
+                        upper[DistDataset::upper_index(ntaxa, j, i)] = v;
                     }
                 }
                 MatrixShape::Upper => {
-                    for (k, &v) in vals.iter().enumerate() {
-                        let j = i + 1 + k;
-                        dist[i * ntaxa + j] = v;
-                        dist[j * ntaxa + i] = v;
-                    }
+                    let row_off = DistDataset::upper_row_offset(ntaxa, i);
+                    upper[row_off..row_off + vals.len()].copy_from_slice(&vals);
                 }
             }
         }
 
-        if shape == MatrixShape::Square {
-            for i in 0..ntaxa {
-                dist[i * ntaxa + i] = 0.0;
-                for j in (i + 1)..ntaxa {
-                    let a = dist[i * ntaxa + j];
-                    let b = dist[j * ntaxa + i];
-                    if (a - b).abs() > 1e-3 {
-                        return Err(format!(
-                            "distance matrix is not symmetric at ({},{}) vs ({},{}): {:.6} vs {:.6}",
-                            i + 1,
-                            j + 1,
-                            j + 1,
-                            i + 1,
-                            a,
-                            b
-                        ));
-                    }
-                    let avg = 0.5 * (a + b);
-                    dist[i * ntaxa + j] = avg;
-                    dist[j * ntaxa + i] = avg;
-                }
-            }
-        }
-
-        datasets.push(DistDataset { names, ntaxa, dist });
+        datasets.push(DistDataset {
+            names,
+            ntaxa,
+            upper,
+        });
     }
 
     Ok(datasets)
@@ -602,11 +626,12 @@ pub fn open_output_writer(
     Ok((BufWriter::with_capacity(1024 * 1024, file), path))
 }
 
-/// Write a PHYLIP distance matrix (square or lower-triangular) with 6 decimal places.
-pub fn write_dist_matrix<W: Write>(
+/// Write a PHYLIP distance matrix (square or lower-triangular) from packed strict upper triangle
+/// with 6 decimal places.
+pub fn write_dist_matrix_upper<W: Write>(
     w: &mut W,
     names: &[String],
-    dist: &[f64],
+    upper: &[f64],
     lower: bool,
     two_spaces: bool,
 ) -> io::Result<()> {
@@ -622,11 +647,18 @@ pub fn write_dist_matrix<W: Write>(
             writeln!(w)?;
             continue;
         }
+        let row_off = DistDataset::upper_row_offset(n, i);
         for j in 0..cols {
             if j > 0 && (j % per_line == 0) {
                 writeln!(w)?;
             }
-            let val = dist[i * n + j];
+            let val = if i == j {
+                0.0
+            } else if i < j {
+                upper[row_off + (j - i - 1)]
+            } else {
+                upper[DistDataset::upper_index(n, j, i)]
+            };
             let val = if val.abs() < 5e-7 { 0.0 } else { val };
             write!(w, "{}{:.6}", sep, val)?;
         }
@@ -635,11 +667,12 @@ pub fn write_dist_matrix<W: Write>(
     Ok(())
 }
 
-/// Write a PHYLIP similarity table in vertical column blocks matching PHYLIP 3.697.
-pub fn write_similarity_table<W: Write>(
+/// Write a PHYLIP similarity table in vertical column blocks from packed strict upper triangle
+/// (diagonal = 1.0) matching PHYLIP 3.697.
+pub fn write_similarity_table_upper<W: Write>(
     w: &mut W,
     names: &[String],
-    sim: &[f64],
+    upper: &[f64],
     two_spaces: bool,
 ) -> io::Result<()> {
     let n = names.len();
@@ -658,7 +691,14 @@ pub fn write_similarity_table<W: Write>(
             for i in 0..n {
                 write!(w, "{}", format_phylip_name(&names[i]))?;
                 for j in col_start..col_end {
-                    write!(w, "  {:.6}", sim[i * n + j])?;
+                    let v = if i == j {
+                        1.0
+                    } else if i < j {
+                        upper[DistDataset::upper_index(n, i, j)]
+                    } else {
+                        upper[DistDataset::upper_index(n, j, i)]
+                    };
+                    write!(w, "  {:.6}", v)?;
                 }
                 writeln!(w)?;
             }
@@ -671,7 +711,14 @@ pub fn write_similarity_table<W: Write>(
             for i in 0..n {
                 write!(w, "{:<8}", name_trim_take(&names[i], 8))?;
                 for j in col_start..col_end {
-                    write!(w, " {:.6}", sim[i * n + j])?;
+                    let v = if i == j {
+                        1.0
+                    } else if i < j {
+                        upper[DistDataset::upper_index(n, i, j)]
+                    } else {
+                        upper[DistDataset::upper_index(n, j, i)]
+                    };
+                    write!(w, " {:.6}", v)?;
                 }
                 writeln!(w)?;
             }

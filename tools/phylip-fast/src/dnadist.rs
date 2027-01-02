@@ -1,8 +1,8 @@
 use crate::io::{
-    open_output_writer, parse_msa_datasets, write_dist_matrix, write_similarity_table, MenuReader,
-    MsaDataset,
+    open_output_writer, parse_msa_datasets, write_dist_matrix_upper, write_similarity_table_upper,
+    DistDataset, MenuReader, MsaDataset,
 };
-use crate::simd::{dna_pair_counts_4x4, dna_pair_counts_7};
+use crate::simd::{detect_simd, dna_pair_counts_4x4, dna_pair_counts_7_with_level};
 use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};
@@ -316,17 +316,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let datasets = parse_msa_datasets(&raw_data, cfg.interleaved, cfg.num_datasets)?;
+    drop(raw_data);
 
     if datasets.len() > 1 {
         let bufs: Vec<Vec<u8>> = datasets
             .par_iter()
             .map(|ds| {
-                let mat = compute_dnadist_matrix(ds, &cfg, false);
+                let upper = compute_dnadist_upper(ds, &cfg, false);
                 let mut buf = Vec::with_capacity(ds.ntaxa * ds.ntaxa * 10);
                 if cfg.model == DnaModel::Similarity {
-                    let _ = write_similarity_table(&mut buf, &ds.names, &mat, false);
+                    let _ = write_similarity_table_upper(&mut buf, &ds.names, &upper, false);
                 } else {
-                    let _ = write_dist_matrix(&mut buf, &ds.names, &mat, cfg.lower_triangular, false);
+                    let _ = write_dist_matrix_upper(
+                        &mut buf,
+                        &ds.names,
+                        &upper,
+                        cfg.lower_triangular,
+                        false,
+                    );
                 }
                 buf
             })
@@ -336,13 +343,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     } else {
         let ds = &datasets[0];
-        let mat = compute_dnadist_matrix(ds, &cfg, true);
+        let upper = compute_dnadist_upper(ds, &cfg, true);
         if cfg.model == DnaModel::Similarity {
-            write_similarity_table(&mut out_writer, &ds.names, &mat, false)
+            write_similarity_table_upper(&mut out_writer, &ds.names, &upper, false)
                 .map_err(|e| e.to_string())?;
         } else {
-            write_dist_matrix(&mut out_writer, &ds.names, &mat, cfg.lower_triangular, false)
-                .map_err(|e| e.to_string())?;
+            write_dist_matrix_upper(
+                &mut out_writer,
+                &ds.names,
+                &upper,
+                cfg.lower_triangular,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -846,8 +859,9 @@ fn solve_logdet(c4x4: &[u32; 16]) -> f64 {
     }
 }
 
-fn compute_dnadist_matrix(ds: &MsaDataset, cfg: &DnaDistConfig, allow_par: bool) -> Vec<f64> {
+fn compute_dnadist_upper(ds: &MsaDataset, cfg: &DnaDistConfig, allow_par: bool) -> Vec<f64> {
     let n = ds.ntaxa;
+    let simd = detect_simd();
     let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(n);
     let mut seq_has_iupac = vec![false; n];
     let mut any_iupac = false;
@@ -887,76 +901,91 @@ fn compute_dnadist_matrix(ds: &MsaDataset, cfg: &DnaDistConfig, allow_par: bool)
         None
     };
 
-    let eval_row = |i: usize| -> Vec<f64> {
-        let mut row = Vec::with_capacity(n - 1 - i);
+    let mut upper = vec![0.0f64; DistDataset::upper_len(n)];
+    if n < 2 {
+        return upper;
+    }
+
+    let eval_pair = |i: usize, j: usize| -> f64 {
         let ei = &encoded[i];
-        for j in (i + 1)..n {
-            let ej = &encoded[j];
-            let v = match cfg.model {
-                DnaModel::F84 | DnaModel::Kimura => {
-                    if seq_has_iupac[i] || seq_has_iupac[j] {
-                        f84.solve_ml_iupac(&ds.seqs[i], &ds.seqs[j])
-                    } else {
-                        let counts = dna_pair_counts_7(ei, ej);
-                        f84.solve_ml_7(&counts)
-                    }
+        let ej = &encoded[j];
+        match cfg.model {
+            DnaModel::F84 | DnaModel::Kimura => {
+                if seq_has_iupac[i] || seq_has_iupac[j] {
+                    f84.solve_ml_iupac(&ds.seqs[i], &ds.seqs[j])
+                } else {
+                    let counts = dna_pair_counts_7_with_level(simd, ei, ej);
+                    f84.solve_ml_7(&counts)
                 }
-                DnaModel::JukesCantor => {
-                    let c = dna_pair_counts_7(ei, ej);
-                    let same = c[0] + c[1] + c[2] + c[3];
-                    let total = same + c[4] + c[5] + c[6];
-                    if total == 0 {
+            }
+            DnaModel::JukesCantor => {
+                let c = dna_pair_counts_7_with_level(simd, ei, ej);
+                let same = c[0] + c[1] + c[2] + c[3];
+                let total = same + c[4] + c[5] + c[6];
+                if total == 0 {
+                    -1.0
+                } else {
+                    let p = (total - same) as f64 / total as f64;
+                    let arg = 1.0 - (4.0 / 3.0) * p;
+                    if arg <= 0.0 {
                         -1.0
+                    } else if let Some(a) = alpha {
+                        0.75 * a * (arg.powf(-1.0 / a) - 1.0)
                     } else {
-                        let p = (total - same) as f64 / total as f64;
-                        let arg = 1.0 - (4.0 / 3.0) * p;
-                        if arg <= 0.0 {
-                            -1.0
-                        } else if let Some(a) = alpha {
-                            0.75 * a * (arg.powf(-1.0 / a) - 1.0)
-                        } else {
-                            -0.75 * arg.ln()
-                        }
+                        -0.75 * arg.ln()
                     }
                 }
-                DnaModel::LogDet => {
-                    let c4x4 = dna_pair_counts_4x4(ei, ej);
-                    solve_logdet(&c4x4)
+            }
+            DnaModel::LogDet => {
+                let c4x4 = dna_pair_counts_4x4(ei, ej);
+                solve_logdet(&c4x4)
+            }
+            DnaModel::Similarity => {
+                let c = dna_pair_counts_7_with_level(simd, ei, ej);
+                let same = c[0] + c[1] + c[2] + c[3];
+                let total = same + c[4] + c[5] + c[6];
+                if total == 0 {
+                    0.0
+                } else {
+                    same as f64 / total as f64
                 }
-                DnaModel::Similarity => {
-                    let c = dna_pair_counts_7(ei, ej);
-                    let same = c[0] + c[1] + c[2] + c[3];
-                    let total = same + c[4] + c[5] + c[6];
-                    if total == 0 {
-                        0.0
-                    } else {
-                        same as f64 / total as f64
-                    }
-                }
-            };
-            row.push(v);
+            }
         }
-        row
     };
 
-    let rows: Vec<Vec<f64>> = if allow_par {
-        (0..n).into_par_iter().map(eval_row).collect()
+    if allow_par && n >= 16 {
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut f64);
+        // SAFETY: Each row `i` writes strictly to its disjoint slice in `upper`.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        let ptr = SendPtr(upper.as_mut_ptr());
+        let n_rows = n - 1;
+        let half = n_rows.div_ceil(2);
+        (0..half).into_par_iter().for_each(|k| {
+            let p = ptr;
+            let base = p.0;
+            let rows = [k, n_rows - 1 - k];
+            let rcnt = if rows[0] == rows[1] { 1 } else { 2 };
+            for &i in &rows[..rcnt] {
+                let row_off = DistDataset::upper_row_offset(n, i);
+                unsafe {
+                    let dst = base.add(row_off);
+                    for j in (i + 1)..n {
+                        *dst.add(j - i - 1) = eval_pair(i, j);
+                    }
+                }
+            }
+        });
     } else {
-        (0..n).map(eval_row).collect()
-    };
+        for i in 0..(n - 1) {
+            let row_off = DistDataset::upper_row_offset(n, i);
+            for j in (i + 1)..n {
+                upper[row_off + (j - i - 1)] = eval_pair(i, j);
+            }
+        }
+    }
 
-    let mut mat = vec![0.0f64; n * n];
-    if cfg.model == DnaModel::Similarity {
-        for i in 0..n {
-            mat[i * n + i] = 1.0;
-        }
-    }
-    for (i, row) in rows.iter().enumerate() {
-        for (off, &v) in row.iter().enumerate() {
-            let j = i + 1 + off;
-            mat[i * n + j] = v;
-            mat[j * n + i] = v;
-        }
-    }
-    mat
+    upper
 }

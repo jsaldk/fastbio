@@ -2,7 +2,7 @@ use crate::io::{
     format_newick_name, format_phylip_name, open_output_writer, parse_dist_datasets, DistDataset,
     MatrixShape, MenuReader,
 };
-use crate::simd::{nj_row_min_f64, upgma_row_min_f64};
+use crate::simd::{detect_simd, nj_row_min_f64_with_level, upgma_row_min_f64_with_level};
 use rayon::prelude::*;
 use std::fs;
 use std::io::{self, Write};
@@ -263,6 +263,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
 
     let datasets = parse_dist_datasets(&raw_data, cfg.shape, cfg.subreplicates, cfg.num_datasets)?;
+    drop(raw_data);
     let mut rng_state = cfg.seed;
 
     // Pre-validate and pre-compute deterministic taxon orders so datasets can execute in parallel
@@ -291,33 +292,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
         orders.push((order, outgroup_pos));
     }
 
-    let compute_one = |ds_idx: usize, ds: &DistDataset, order: &[usize], outgroup_pos: usize| -> (Vec<u8>, Option<String>) {
+    let compute_one = |ds_idx: usize, ds: DistDataset, order: &[usize], outgroup_pos: usize| -> (Vec<u8>, Option<String>) {
         let reordered = if cfg.jumble {
-            reorder_dataset(ds, order)
+            reorder_dataset(&ds, order)
         } else {
-            ds.clone()
+            ds
         };
-        let mut rep = Vec::with_capacity(ds.ntaxa * 40);
+        let ntaxa = reordered.ntaxa;
+        let DistDataset { names, upper, .. } = reordered;
+        let mut rep = Vec::with_capacity(ntaxa * 40);
         if ds_idx == 0 {
-            let _ = writeln!(rep, "\n{:4} Populations", ds.ntaxa);
+            let _ = writeln!(rep, "\n{:4} Populations", ntaxa);
             let _ = writeln!(rep, "\nNeighbor-Joining/UPGMA method version 3.697\n");
         }
         if cfg.num_datasets > 1 {
             let _ = writeln!(rep, "Data set # {}:\n", ds_idx + 1);
         }
         let nwk = if cfg.upgma {
-            let tree = run_upgma(&reordered, cfg.num_datasets <= 1);
-            let _ = write_upgma_report(&mut rep, &reordered, &tree, cfg.print_tree);
+            let tree = run_upgma(ntaxa, upper, cfg.num_datasets <= 1);
+            let _ = write_upgma_report(&mut rep, &names, &tree, cfg.print_tree);
             if cfg.write_tree {
-                Some(format_upgma_newick(&reordered, &tree))
+                Some(format_upgma_newick(&names, &tree))
             } else {
                 None
             }
         } else {
-            let tree = run_nj(&reordered, outgroup_pos, cfg.num_datasets <= 1);
-            let _ = write_nj_report(&mut rep, &reordered, &tree, cfg.outgroup_rooted, cfg.print_tree);
+            let tree = run_nj(ntaxa, upper, outgroup_pos, cfg.num_datasets <= 1);
+            let _ = write_nj_report(&mut rep, &names, &tree, cfg.outgroup_rooted, cfg.print_tree);
             if cfg.write_tree {
-                Some(format_nj_newick(&reordered, &tree))
+                Some(format_nj_newick(&names, &tree))
             } else {
                 None
             }
@@ -327,16 +330,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let outputs: Vec<(Vec<u8>, Option<String>)> = if datasets.len() > 1 {
         datasets
-            .par_iter()
+            .into_par_iter()
+            .zip(orders.into_par_iter())
             .enumerate()
-            .map(|(ds_idx, ds)| {
-                let (ref order, og_pos) = orders[ds_idx];
-                compute_one(ds_idx, ds, order, og_pos)
-            })
+            .map(|(ds_idx, (ds, (order, og_pos)))| compute_one(ds_idx, ds, &order, og_pos))
             .collect()
     } else {
-        let (ref order, og_pos) = orders[0];
-        vec![compute_one(0, &datasets[0], order, og_pos)]
+        let ds = datasets.into_iter().next().unwrap();
+        let (order, og_pos) = orders.into_iter().next().unwrap();
+        vec![compute_one(0, ds, &order, og_pos)]
     };
 
     for (rep, nwk) in outputs {
@@ -440,17 +442,20 @@ fn phylip_jumble_order(n: usize, seed: &mut u64) -> Vec<usize> {
 fn reorder_dataset(ds: &DistDataset, order: &[usize]) -> DistDataset {
     let n = ds.ntaxa;
     let mut names = Vec::with_capacity(n);
-    let mut dist = vec![0.0f64; n * n];
-    for (ni, &oi) in order.iter().enumerate() {
+    for &oi in order {
         names.push(ds.names[oi].clone());
-        for (nj, &oj) in order.iter().enumerate() {
-            dist[ni * n + nj] = ds.dist[oi * n + oj];
+    }
+    let mut upper = vec![0.0f64; DistDataset::upper_len(n)];
+    for (ni, &oi) in order.iter().enumerate() {
+        let row_off = DistDataset::upper_row_offset(n, ni);
+        for (nj, &oj) in order.iter().enumerate().skip(ni + 1) {
+            upper[row_off + (nj - ni - 1)] = ds.get(oi, oj);
         }
     }
     DistDataset {
         names,
         ntaxa: n,
-        dist,
+        upper,
     }
 }
 
@@ -471,48 +476,97 @@ fn better_pair(a: (f64, usize, usize), b: (f64, usize, usize)) -> (f64, usize, u
     }
 }
 
-/// Cache-blocked, SIMD + Rayon accelerated Neighbor-Joining matching PHYLIP 3.697 topology & branch lengths.
-fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
-    let n = ds.ntaxa;
+#[inline(always)]
+fn get_packed(upper: &[f64], row_off: &[usize], i: usize, j: usize) -> f64 {
+    debug_assert_ne!(i, j);
+    if i < j {
+        unsafe { *upper.get_unchecked(*row_off.get_unchecked(i) + (j - i - 1)) }
+    } else {
+        unsafe { *upper.get_unchecked(*row_off.get_unchecked(j) + (i - j - 1)) }
+    }
+}
+
+#[inline(always)]
+fn set_packed(upper: &mut [f64], row_off: &[usize], i: usize, j: usize, val: f64) {
+    debug_assert_ne!(i, j);
+    if i < j {
+        unsafe {
+            *upper.get_unchecked_mut(*row_off.get_unchecked(i) + (j - i - 1)) = val;
+        }
+    } else {
+        unsafe {
+            *upper.get_unchecked_mut(*row_off.get_unchecked(j) + (i - j - 1)) = val;
+        }
+    }
+}
+
+fn fill_row_off(row_off: &mut Vec<usize>, stride: usize) {
+    row_off.clear();
+    for i in 0..stride {
+        row_off.push(DistDataset::upper_row_offset(stride, i));
+    }
+}
+
+/// Zero-clone packed strict-upper-triangular, exact lazy-bounded, SIMD + Rayon Neighbor-Joining
+/// matching PHYLIP 3.697 topology, tie-breaking (`<=` larger index), and branch lengths bit-for-bit.
+fn run_nj(n: usize, mut mat: Vec<f64>, outgroup: usize, allow_inner_par: bool) -> NjTree {
     let total_nodes = 2 * n - 2;
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(3); total_nodes];
 
-    // Active flat matrix `mat` of dimension `stride x stride`, compacted periodically.
+    let simd = detect_simd();
     let mut stride = n;
-    let mut mat = ds.dist.clone();
-    let mut alive: Vec<bool> = vec![true; n];
+    let mut row_off = Vec::with_capacity(n);
+    fill_row_off(&mut row_off, stride);
+
     // Maps dense slot index -> tree node ID (0..n-1 leaves, n..2n-3 internal)
     let mut slot_node: Vec<usize> = (0..n).collect();
-    // Row sums for each active slot
+    // Exact row sums in strict ascending column order + max distance magnitude for IEEE-754 safety pad
     let mut rsum = vec![0.0f64; n];
+    let mut max_d_scale = 0.0f64;
     for i in 0..n {
         let mut s = 0.0;
-        let row = &mat[i * stride..(i + 1) * stride];
-        for j in 0..n {
-            s += row[j];
+        for k in 0..i {
+            s += unsafe { *mat.get_unchecked(row_off[k] + (i - k - 1)) };
+        }
+        let start = row_off[i];
+        let len = n - 1 - i;
+        for &val in &mat[start..start + len] {
+            s += val;
+            let a = val.abs();
+            if a > max_d_scale {
+                max_d_scale = a;
+            }
         }
         rsum[i] = s;
     }
 
     let mut r_scaled = vec![0.0f64; n];
+    let mut prev_r_scaled = vec![0.0f64; n];
+    let mut row_lb_base = vec![f64::NEG_INFINITY; n];
+    let mut row_argmin = vec![usize::MAX; n];
+    let mut to_scan = Vec::with_capacity(n);
+    let mut scan_out: Vec<(usize, f64, usize)> = Vec::with_capacity(n);
+    let mut old_to_new = vec![usize::MAX; n];
     let mut active_indices: Vec<usize> = (0..n).collect();
     let mut next_internal = n;
     let mut m = n;
     let mut dead_since_compact = 0usize;
     let mut steps_since_rsum = 0usize;
+    let mut global_shift = 0.0f64;
+    let mut steps_since_rebase = 0usize;
+    let mut last_merged_i = usize::MAX;
 
     while m > 3 {
         let denom = (m - 2) as f64;
         let inv_denom = 1.0 / denom;
 
-        // Refresh rsum periodically to avoid FP accumulation drift
+        // Refresh rsum periodically in exact ascending order (matching baseline bit-for-bit)
         if steps_since_rsum >= 64 {
             for &i in &active_indices {
-                let row = &mat[i * stride..(i + 1) * stride];
                 let mut s = 0.0;
                 for &j in &active_indices {
                     if i != j {
-                        s += row[j];
+                        s += get_packed(&mat, &row_off, i, j);
                     }
                 }
                 rsum[i] = s;
@@ -524,39 +578,177 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
             r_scaled[k] = rsum[k] * inv_denom;
         }
 
-        // Find pair (best_i, best_j) minimizing d[i,j] - r_scaled[i] - r_scaled[j]
-        // Note: dead columns have mat[i*stride + j] = +INFINITY so SIMD skips them branchlessly!
-        let (best_i, best_j) = if allow_inner_par && m >= 160 {
-            let best = active_indices
-                .par_iter()
-                .map(|&i| {
-                    let row = &mat[i * stride..(i + 1) * stride];
-                    let (min_v, best_j) = nj_row_min_f64(row, &r_scaled, i + 1, stride);
-                    if min_v.is_finite() {
-                        (min_v - r_scaled[i], i, best_j)
-                    } else {
-                        (f64::INFINITY, 0, 0)
-                    }
-                })
-                .reduce(|| (f64::INFINITY, 0, 0), better_pair);
-            (best.1, best.2)
-        } else {
-            let mut best = (f64::INFINITY, 0usize, 0usize);
-            for &i in &active_indices {
-                if i + 1 >= stride {
-                    continue;
+        // Update exact conservative lower bounds from previous step's `r_scaled` shift
+        // and the single modified column `last_merged_i`.
+        if last_merged_i != usize::MAX {
+            let mut max_dr = 0.0f64;
+            let mut max_r_abs = 0.0f64;
+            for &j in &active_indices {
+                let r_new = r_scaled[j];
+                let r_old = prev_r_scaled[j];
+                let a_abs = r_new.abs().max(r_old.abs());
+                if a_abs > max_r_abs {
+                    max_r_abs = a_abs;
                 }
-                let row = &mat[i * stride..(i + 1) * stride];
-                let (min_v, bj) = nj_row_min_f64(row, &r_scaled, i + 1, stride);
-                if min_v.is_finite() {
-                    let cand = (min_v - r_scaled[i], i, bj);
-                    best = better_pair(best, cand);
+                if j != last_merged_i {
+                    let dr = r_new - r_old;
+                    if dr > max_dr {
+                        max_dr = dr;
+                    }
                 }
             }
-            (best.1, best.2)
-        };
+            let scale = max_d_scale + max_r_abs + global_shift + max_dr + 1.0;
+            global_shift += max_dr + 32.0 * f64::EPSILON * scale;
 
-        let dij = mat[best_i * stride + best_j];
+            steps_since_rebase += 1;
+            if steps_since_rebase >= 64 {
+                for &i in &active_indices {
+                    if row_argmin[i] != usize::MAX {
+                        let lb = row_lb_base[i];
+                        row_lb_base[i] = (lb - global_shift)
+                            - 4.0 * f64::EPSILON * (lb.abs() + global_shift + 1.0);
+                    }
+                }
+                global_shift = 0.0;
+                steps_since_rebase = 0;
+            }
+
+            let ri_m = r_scaled[last_merged_i];
+            for &i in &active_indices {
+                if i >= last_merged_i {
+                    break;
+                }
+                if row_argmin[i] != usize::MAX {
+                    let val_m = get_packed(&mat, &row_off, i, last_merged_i) - ri_m;
+                    if !val_m.is_finite() {
+                        row_argmin[i] = usize::MAX;
+                    } else {
+                        let cand_base = (val_m + global_shift)
+                            - 8.0 * f64::EPSILON * (val_m.abs() + global_shift + 1.0);
+                        if cand_base <= row_lb_base[i] {
+                            row_lb_base[i] = cand_base;
+                            row_argmin[i] = last_merged_i;
+                        }
+                    }
+                }
+            }
+        }
+        for &k in &active_indices {
+            prev_r_scaled[k] = r_scaled[k];
+        }
+
+        let mut best = (f64::INFINITY, 0usize, 0usize);
+
+        // Phase A: O(m) upper-bound seeding from valid cached hints + immediate scan of `last_merged_i`.
+        if last_merged_i != usize::MAX {
+            for &i in &active_indices {
+                let j = row_argmin[i];
+                if j != usize::MAX && j > i && j < stride {
+                    let dij = get_packed(&mat, &row_off, i, j);
+                    if dij.is_finite() {
+                        let cand = ((dij - r_scaled[j]) - r_scaled[i], i, j);
+                        best = better_pair(best, cand);
+                    }
+                }
+            }
+            if last_merged_i + 1 < stride {
+                let i = last_merged_i;
+                let off = row_off[i];
+                let len = stride - 1 - i;
+                let (min_v, rel_j) = nj_row_min_f64_with_level(
+                    simd,
+                    &mat[off..off + len],
+                    &r_scaled[i + 1..stride],
+                    0,
+                    len,
+                );
+                if min_v.is_finite() {
+                    let bj = i + 1 + rel_j;
+                    row_lb_base[i] = (min_v + global_shift)
+                        - 8.0 * f64::EPSILON * (min_v.abs() + global_shift + 1.0);
+                    row_argmin[i] = bj;
+                    best = better_pair(best, (min_v - r_scaled[i], i, bj));
+                }
+            }
+        }
+
+        // Phase B: Collect active rows whose conservative lower bound cannot rule out beating or
+        // tying `best.0`. Skipped rows are mathematically proven strictly worse than `best.0`.
+        to_scan.clear();
+        for &i in &active_indices {
+            if i + 1 >= stride {
+                continue;
+            }
+            if row_argmin[i] == usize::MAX {
+                to_scan.push(i);
+            } else {
+                let row_lb = (row_lb_base[i] - global_shift) - r_scaled[i];
+                let tol = 16.0 * f64::EPSILON * (row_lb.abs() + best.0.abs() + 1.0);
+                if !(row_lb > best.0 + tol) {
+                    to_scan.push(i);
+                }
+            }
+        }
+
+        if allow_inner_par && to_scan.len() >= 160 {
+            let mat_ref = &mat;
+            let rs_ref = &r_scaled;
+            let ro_ref = &row_off;
+            scan_out.clear();
+            to_scan
+                .par_iter()
+                .with_min_len(16)
+                .map(|&i| {
+                    let off = ro_ref[i];
+                    let len = stride - 1 - i;
+                    let (min_v, rel_j) = nj_row_min_f64_with_level(
+                        simd,
+                        &mat_ref[off..off + len],
+                        &rs_ref[i + 1..stride],
+                        0,
+                        len,
+                    );
+                    (i, min_v, i + 1 + rel_j)
+                })
+                .collect_into_vec(&mut scan_out);
+            for &(i, min_v, bj) in &scan_out {
+                if min_v.is_finite() {
+                    row_lb_base[i] = (min_v + global_shift)
+                        - 8.0 * f64::EPSILON * (min_v.abs() + global_shift + 1.0);
+                    row_argmin[i] = bj;
+                    best = better_pair(best, (min_v - r_scaled[i], i, bj));
+                }
+            }
+        } else {
+            for &i in &to_scan {
+                if row_argmin[i] != usize::MAX {
+                    let row_lb = (row_lb_base[i] - global_shift) - r_scaled[i];
+                    let tol = 16.0 * f64::EPSILON * (row_lb.abs() + best.0.abs() + 1.0);
+                    if row_lb > best.0 + tol {
+                        continue;
+                    }
+                }
+                let off = row_off[i];
+                let len = stride - 1 - i;
+                let (min_v, rel_j) = nj_row_min_f64_with_level(
+                    simd,
+                    &mat[off..off + len],
+                    &r_scaled[i + 1..stride],
+                    0,
+                    len,
+                );
+                if min_v.is_finite() {
+                    let bj = i + 1 + rel_j;
+                    row_lb_base[i] = (min_v + global_shift)
+                        - 8.0 * f64::EPSILON * (min_v.abs() + global_shift + 1.0);
+                    row_argmin[i] = bj;
+                    best = better_pair(best, (min_v - r_scaled[i], i, bj));
+                }
+            }
+        }
+
+        let (best_i, best_j) = (best.1, best.2);
+        let dij = get_packed(&mat, &row_off, best_i, best_j);
         let bi = 0.5 * dij + 0.5 * (rsum[best_i] - rsum[best_j]) * inv_denom;
         let bj = dij - bi;
 
@@ -569,31 +761,32 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
         adj[u_node].push((nj, bj));
         adj[nj].push((u_node, bj));
 
-        // Update distances into slot `best_i`, mark `best_j` dead.
+        // Update distances into slot `best_i`, set `best_j` entries to `+INFINITY`.
         slot_node[best_i] = u_node;
-        alive[best_j] = false;
         let mut new_r_i = 0.0;
 
         for &k in &active_indices {
             if k == best_i || k == best_j {
                 continue;
             }
-            let dik = mat[best_i * stride + k];
-            let djk = mat[best_j * stride + k];
+            let dik = get_packed(&mat, &row_off, best_i, k);
+            let djk = get_packed(&mat, &row_off, best_j, k);
             let duk = 0.5 * (dik + djk - dij);
-            mat[best_i * stride + k] = duk;
-            mat[k * stride + best_i] = duk;
-            mat[k * stride + best_j] = f64::INFINITY;
-            mat[best_j * stride + k] = f64::INFINITY;
+            set_packed(&mut mat, &row_off, best_i, k, duk);
+            set_packed(&mut mat, &row_off, best_j, k, f64::INFINITY);
+            let abs_duk = duk.abs();
+            if abs_duk > max_d_scale {
+                max_d_scale = abs_duk;
+            }
             rsum[k] = rsum[k] - dik - djk + duk;
             new_r_i += duk;
         }
-        mat[best_i * stride + best_i] = 0.0;
-        mat[best_i * stride + best_j] = f64::INFINITY;
-        mat[best_j * stride + best_i] = f64::INFINITY;
-        mat[best_j * stride + best_j] = f64::INFINITY;
+        set_packed(&mut mat, &row_off, best_i, best_j, f64::INFINITY);
         rsum[best_i] = new_r_i;
         rsum[best_j] = 0.0;
+        row_argmin[best_i] = usize::MAX;
+        row_argmin[best_j] = usize::MAX;
+        last_merged_i = best_i;
 
         // Remove best_j from active_indices preserving exact ascending order
         if let Ok(pos) = active_indices.binary_search(&best_j) {
@@ -603,21 +796,37 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
         dead_since_compact += 1;
         steps_since_rsum += 1;
 
-        // Compact active matrix in-place every 32 steps (zero allocation since active_indices is
-        // strictly ascending so old_i >= ni_s and old_j >= nj_s always holds).
+        // Compact packed strict upper triangle in-place every 32 steps (zero allocation:
+        // upper_index(new_stride, ni_s, nj_s) <= upper_index(stride, old_i, old_j) always holds!).
         if dead_since_compact >= 32 && m >= 32 && stride > m + 24 {
             let new_stride = m;
+            old_to_new[..stride].fill(usize::MAX);
+            for (ni_s, &old_i) in active_indices.iter().enumerate() {
+                old_to_new[old_i] = ni_s;
+            }
+            let mut new_row_off = Vec::with_capacity(new_stride);
+            fill_row_off(&mut new_row_off, new_stride);
             for (ni_s, &old_i) in active_indices.iter().enumerate() {
                 slot_node[ni_s] = slot_node[old_i];
                 rsum[ni_s] = rsum[old_i];
-                let old_base = old_i * stride;
-                let dst_base = ni_s * new_stride;
-                for (nj_s, &old_j) in active_indices.iter().enumerate() {
-                    mat[dst_base + nj_s] = mat[old_base + old_j];
+                prev_r_scaled[ni_s] = prev_r_scaled[old_i];
+                row_lb_base[ni_s] = row_lb_base[old_i];
+                let old_am = row_argmin[old_i];
+                row_argmin[ni_s] = if old_am < stride {
+                    old_to_new[old_am]
+                } else {
+                    usize::MAX
+                };
+                let dst_off = new_row_off[ni_s];
+                let old_off = row_off[old_i];
+                for nj_s in (ni_s + 1)..new_stride {
+                    let old_j = active_indices[nj_s];
+                    mat[dst_off + (nj_s - ni_s - 1)] = mat[old_off + (old_j - old_i - 1)];
                 }
             }
+            last_merged_i = old_to_new[last_merged_i];
             stride = new_stride;
-            alive[..new_stride].fill(true);
+            row_off = new_row_off;
             active_indices.clear();
             active_indices.extend(0..new_stride);
             dead_since_compact = 0;
@@ -629,9 +838,9 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
     let a = active_indices[0];
     let b = active_indices[1];
     let c = active_indices[2];
-    let dab = mat[a * stride + b];
-    let dac = mat[a * stride + c];
-    let dbc = mat[b * stride + c];
+    let dab = get_packed(&mat, &row_off, a, b);
+    let dac = get_packed(&mat, &row_off, a, c);
+    let dbc = get_packed(&mat, &row_off, b, c);
     let ba = 0.5 * (dab + dac - dbc);
     let bb = 0.5 * (dab + dbc - dac);
     let bc = 0.5 * (dac + dbc - dab);
@@ -652,7 +861,7 @@ fn run_nj(ds: &DistDataset, outgroup: usize, allow_inner_par: bool) -> NjTree {
     }
 }
 
-fn format_nj_newick(ds: &DistDataset, tree: &NjTree) -> String {
+fn format_nj_newick(names: &[String], tree: &NjTree) -> String {
     // PHYLIP roots unrooted NJ output at the internal node adjacent to `outgroup`,
     // placing the outgroup leaf as the last child of the top-level trifurcation.
     let og = tree.outgroup;
@@ -661,12 +870,12 @@ fn format_nj_newick(ds: &DistDataset, tree: &NjTree) -> String {
     fn emit_sub(
         node: usize,
         parent: usize,
-        ds: &DistDataset,
+        names: &[String],
         tree: &NjTree,
         out: &mut String,
     ) {
         if node < tree.ntaxa {
-            out.push_str(&format_newick_name(&ds.names[node]));
+            out.push_str(&format_newick_name(&names[node]));
             return;
         }
         out.push('(');
@@ -679,7 +888,7 @@ fn format_nj_newick(ds: &DistDataset, tree: &NjTree) -> String {
                 out.push(',');
             }
             first = false;
-            emit_sub(nbr, node, ds, tree, out);
+            emit_sub(nbr, node, names, tree, out);
             out.push_str(&format!(":{:.5}", clean_zero(len)));
         }
         out.push(')');
@@ -696,11 +905,11 @@ fn format_nj_newick(ds: &DistDataset, tree: &NjTree) -> String {
             s.push(',');
         }
         first = false;
-        emit_sub(nbr, root_internal, ds, tree, &mut s);
+        emit_sub(nbr, root_internal, names, tree, &mut s);
         s.push_str(&format!(":{:.5}", clean_zero(len)));
     }
     s.push(',');
-    s.push_str(&format_newick_name(&ds.names[og]));
+    s.push_str(&format_newick_name(&names[og]));
     s.push_str(&format!(":{:.5}", clean_zero(og_len)));
     s.push_str(");");
     s
@@ -708,7 +917,7 @@ fn format_nj_newick(ds: &DistDataset, tree: &NjTree) -> String {
 
 fn write_nj_report<W: Write>(
     w: &mut W,
-    ds: &DistDataset,
+    names: &[String],
     tree: &NjTree,
     outgroup_rooted: bool,
     print_tree: bool,
@@ -742,7 +951,7 @@ fn write_nj_report<W: Write>(
                         w,
                         "{}          {}   {:10.5}",
                         u_label,
-                        format_phylip_name(&ds.names[v]),
+                        format_phylip_name(&names[v]),
                         clean_zero(len)
                     )?;
                 } else {
@@ -778,50 +987,80 @@ struct UpgmaTree {
     root: usize,
 }
 
-fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
-    let n = ds.ntaxa;
+/// Zero-clone O(N^2) exact lazy row-min UPGMA on packed strict upper triangle,
+/// preserving exact PHYLIP 3.697 `<=` larger-index tie-breaking.
+fn run_upgma(n: usize, mut mat: Vec<f64>, allow_inner_par: bool) -> UpgmaTree {
+    let simd = detect_simd();
     let mut stride = n;
-    let mut mat = ds.dist.clone();
-    let mut alive = vec![true; n];
+    let mut row_off = Vec::with_capacity(n);
+    fill_row_off(&mut row_off, stride);
+
     let mut slot_node: Vec<usize> = (0..n).collect();
     let mut size: Vec<f64> = vec![1.0; n];
     let mut height: Vec<f64> = vec![0.0; n];
+    let mut row_min = vec![f64::INFINITY; n];
+    let mut row_argmin = vec![usize::MAX; n];
+    let mut dirty = Vec::with_capacity(n);
+    let mut scan_out: Vec<(usize, f64, usize)> = Vec::with_capacity(n);
+    let mut old_to_new = vec![usize::MAX; n];
     let mut active_indices: Vec<usize> = (0..n).collect();
     let mut internals = Vec::with_capacity(n - 1);
     let mut m = n;
     let mut dead_since_compact = 0usize;
 
     while m > 1 {
-        let (best_i, best_j) = if allow_inner_par && m >= 160 {
-            let best = active_indices
-                .par_iter()
-                .map(|&i| {
-                    let row = &mat[i * stride..(i + 1) * stride];
-                    let (min_v, bj) = upgma_row_min_f64(row, i + 1, stride);
-                    if min_v.is_finite() {
-                        (min_v, i, bj)
-                    } else {
-                        (f64::INFINITY, 0, 0)
-                    }
-                })
-                .reduce(|| (f64::INFINITY, 0, 0), better_pair);
-            (best.1, best.2)
-        } else {
-            let mut best = (f64::INFINITY, 0usize, 0usize);
-            for &i in &active_indices {
-                if i + 1 >= stride {
-                    continue;
-                }
-                let row = &mat[i * stride..(i + 1) * stride];
-                let (min_v, bj) = upgma_row_min_f64(row, i + 1, stride);
-                if min_v.is_finite() {
-                    best = better_pair(best, (min_v, i, bj));
-                }
+        // Rescan ONLY dirty rows (all on step 0, then O(1) rows on average per step!)
+        dirty.clear();
+        for &i in &active_indices {
+            if i + 1 < stride && row_argmin[i] == usize::MAX {
+                dirty.push(i);
             }
-            (best.1, best.2)
-        };
+        }
+        if allow_inner_par && dirty.len() >= 160 {
+            let mat_ref = &mat;
+            let ro_ref = &row_off;
+            scan_out.clear();
+            dirty
+                .par_iter()
+                .with_min_len(16)
+                .map(|&i| {
+                    let off = ro_ref[i];
+                    let len = stride - 1 - i;
+                    let (min_v, rel_j) =
+                        upgma_row_min_f64_with_level(simd, &mat_ref[off..off + len], 0, len);
+                    (i, min_v, i + 1 + rel_j)
+                })
+                .collect_into_vec(&mut scan_out);
+            for &(i, min_v, bj) in &scan_out {
+                row_min[i] = min_v;
+                row_argmin[i] = if min_v.is_finite() { bj } else { usize::MAX };
+            }
+        } else {
+            for &i in &dirty {
+                let off = row_off[i];
+                let len = stride - 1 - i;
+                let (min_v, rel_j) =
+                    upgma_row_min_f64_with_level(simd, &mat[off..off + len], 0, len);
+                row_min[i] = min_v;
+                row_argmin[i] = if min_v.is_finite() {
+                    i + 1 + rel_j
+                } else {
+                    usize::MAX
+                };
+            }
+        }
 
-        let dij = mat[best_i * stride + best_j];
+        // O(m) exact global min across cached row minima!
+        let mut best = (f64::INFINITY, 0usize, 0usize);
+        for &i in &active_indices {
+            let bj = row_argmin[i];
+            if bj != usize::MAX {
+                best = better_pair(best, (row_min[i], i, bj));
+            }
+        }
+        let (best_i, best_j) = (best.1, best.2);
+
+        let dij = get_packed(&mat, &row_off, best_i, best_j);
         let h_new = 0.5 * dij;
         let len_i = h_new - height[best_i];
         let len_j = h_new - height[best_j];
@@ -843,22 +1082,36 @@ fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
         slot_node[best_i] = u_node;
         size[best_i] = s_new;
         height[best_i] = h_new;
-        alive[best_j] = false;
 
         for &k in &active_indices {
             if k == best_i || k == best_j {
                 continue;
             }
-            let duk = (si * mat[best_i * stride + k] + sj * mat[best_j * stride + k]) * inv_s;
-            mat[best_i * stride + k] = duk;
-            mat[k * stride + best_i] = duk;
-            mat[k * stride + best_j] = f64::INFINITY;
-            mat[best_j * stride + k] = f64::INFINITY;
+            let duk = (si * get_packed(&mat, &row_off, best_i, k)
+                + sj * get_packed(&mat, &row_off, best_j, k))
+                * inv_s;
+            set_packed(&mut mat, &row_off, best_i, k, duk);
+            set_packed(&mut mat, &row_off, best_j, k, f64::INFINITY);
+
+            // Exact O(1) maintenance of row `k`'s cached minimum for `k < best_j`!
+            if k < best_i {
+                let am = row_argmin[k];
+                if am == best_i || am == best_j {
+                    row_argmin[k] = usize::MAX;
+                } else if am != usize::MAX
+                    && (duk < row_min[k] || (duk == row_min[k] && best_i > am))
+                {
+                    row_min[k] = duk;
+                    row_argmin[k] = best_i;
+                }
+            } else if k < best_j && row_argmin[k] == best_j {
+                row_argmin[k] = usize::MAX;
+            }
         }
-        mat[best_i * stride + best_i] = 0.0;
-        mat[best_i * stride + best_j] = f64::INFINITY;
-        mat[best_j * stride + best_i] = f64::INFINITY;
-        mat[best_j * stride + best_j] = f64::INFINITY;
+        set_packed(&mut mat, &row_off, best_i, best_j, f64::INFINITY);
+        row_argmin[best_i] = usize::MAX;
+        row_argmin[best_j] = usize::MAX;
+        row_min[best_j] = f64::INFINITY;
 
         if let Ok(pos) = active_indices.binary_search(&best_j) {
             active_indices.remove(pos);
@@ -868,18 +1121,32 @@ fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
 
         if dead_since_compact >= 32 && m >= 32 && stride > m + 24 {
             let new_stride = m;
+            old_to_new[..stride].fill(usize::MAX);
+            for (ni_s, &old_i) in active_indices.iter().enumerate() {
+                old_to_new[old_i] = ni_s;
+            }
+            let mut new_row_off = Vec::with_capacity(new_stride);
+            fill_row_off(&mut new_row_off, new_stride);
             for (ni_s, &old_i) in active_indices.iter().enumerate() {
                 slot_node[ni_s] = slot_node[old_i];
                 size[ni_s] = size[old_i];
                 height[ni_s] = height[old_i];
-                let old_base = old_i * stride;
-                let dst_base = ni_s * new_stride;
-                for (nj_s, &old_j) in active_indices.iter().enumerate() {
-                    mat[dst_base + nj_s] = mat[old_base + old_j];
+                row_min[ni_s] = row_min[old_i];
+                let old_am = row_argmin[old_i];
+                row_argmin[ni_s] = if old_am < stride {
+                    old_to_new[old_am]
+                } else {
+                    usize::MAX
+                };
+                let dst_off = new_row_off[ni_s];
+                let old_off = row_off[old_i];
+                for nj_s in (ni_s + 1)..new_stride {
+                    let old_j = active_indices[nj_s];
+                    mat[dst_off + (nj_s - ni_s - 1)] = mat[old_off + (old_j - old_i - 1)];
                 }
             }
             stride = new_stride;
-            alive[..new_stride].fill(true);
+            row_off = new_row_off;
             active_indices.clear();
             active_indices.extend(0..new_stride);
             dead_since_compact = 0;
@@ -894,28 +1161,28 @@ fn run_upgma(ds: &DistDataset, allow_inner_par: bool) -> UpgmaTree {
     }
 }
 
-fn format_upgma_newick(ds: &DistDataset, tree: &UpgmaTree) -> String {
-    fn emit(node: usize, ds: &DistDataset, tree: &UpgmaTree, out: &mut String) {
+fn format_upgma_newick(names: &[String], tree: &UpgmaTree) -> String {
+    fn emit(node: usize, names: &[String], tree: &UpgmaTree, out: &mut String) {
         if node < tree.ntaxa {
-            out.push_str(&format_newick_name(&ds.names[node]));
+            out.push_str(&format_newick_name(&names[node]));
             return;
         }
         let info = &tree.internals[node - tree.ntaxa];
         out.push('(');
-        emit(info.left, ds, tree, out);
+        emit(info.left, names, tree, out);
         out.push_str(&format!(":{:.5},", clean_zero(info.left_len)));
-        emit(info.right, ds, tree, out);
+        emit(info.right, names, tree, out);
         out.push_str(&format!(":{:.5})", clean_zero(info.right_len)));
     }
     let mut s = String::with_capacity(tree.ntaxa * 24);
-    emit(tree.root, ds, tree, &mut s);
+    emit(tree.root, names, tree, &mut s);
     s.push(';');
     s
 }
 
 fn write_upgma_report<W: Write>(
     w: &mut W,
-    ds: &DistDataset,
+    names: &[String],
     tree: &UpgmaTree,
     print_tree: bool,
 ) -> io::Result<()> {
@@ -929,7 +1196,7 @@ fn write_upgma_report<W: Write>(
             w: &mut W,
             node: usize,
             root_h: f64,
-            ds: &DistDataset,
+            names: &[String],
             tree: &UpgmaTree,
         ) -> io::Result<()> {
             if node < tree.ntaxa {
@@ -948,7 +1215,7 @@ fn write_upgma_report<W: Write>(
                         w,
                         "{:4}     {} {:10.5}      {:10.5}",
                         from_id,
-                        format_phylip_name(&ds.names[child]),
+                        format_phylip_name(&names[child]),
                         clean_zero(len),
                         clean_zero(child_h)
                     )?;
@@ -961,12 +1228,12 @@ fn write_upgma_report<W: Write>(
                         clean_zero(len),
                         clean_zero(child_h)
                     )?;
-                    walk(w, child, root_h, ds, tree)?;
+                    walk(w, child, root_h, names, tree)?;
                 }
             }
             Ok(())
         }
-        walk(w, tree.root, root_h, ds, tree)?;
+        walk(w, tree.root, root_h, names, tree)?;
         writeln!(w)?;
     }
     Ok(())
