@@ -805,6 +805,23 @@ pub fn clean_clustering(
     opts: TrimOptions,
 ) -> Alignment {
     let reps = representative_seqs(aln, ident, max_id);
+    keep_representatives(aln, reps, opts)
+}
+
+fn streamed_reps(aln: &Alignment, max_id: f32) -> Vec<usize> {
+    let order: Vec<_> = sorted_seq_lengths(aln)
+        .into_iter()
+        .rev()
+        .map(|(_, i)| i)
+        .collect();
+    crate::simd::greedy_representatives(aln, &order, max_id)
+}
+
+pub fn clean_max_identity(aln: &Alignment, max_id: f32, opts: TrimOptions) -> Alignment {
+    keep_representatives(aln, streamed_reps(aln, max_id), opts)
+}
+
+fn keep_representatives(aln: &Alignment, reps: Vec<usize>, opts: TrimOptions) -> Alignment {
     let mut keep_seqs = vec![false; aln.n_seqs()];
     for r in reps {
         keep_seqs[r] = true;
@@ -822,4 +839,86 @@ pub fn clean_clustering(
             ..opts
         },
     )
+}
+
+#[cfg(test)]
+mod max_identity_tests {
+    use super::*;
+    use crate::alignment::{Format, SeqType};
+    use crate::simd::compute_pairwise_identities;
+
+    fn fixture(seq_type: SeqType, n: usize, cols: usize) -> Alignment {
+        let mut state = 17u32;
+        let alphabet = b"ACGTNX--?";
+        let sequences = (0..n)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        match r % 11 {
+                            0 => b'-',
+                            1 => seq_type.indet_byte(),
+                            2 | 3 => b'A',
+                            4 if c % 2 == 0 => b'A',
+                            4 => b'C',
+                            _ => alphabet[(state >> 16) as usize % alphabet.len()],
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let names: Vec<_> = (0..n).map(|i| format!("s{i}")).collect();
+        Alignment {
+            filename: String::new(),
+            seq_names: names.clone(),
+            seq_headers: names,
+            sequences,
+            n_cols: cols,
+            input_format: Format::Fasta,
+            seq_type,
+            col_map: (0..cols).collect(),
+            seq_map: (0..n).collect(),
+        }
+    }
+
+    #[test]
+    fn streamed_max_identity_matches_dense() {
+        // Initialize C dispatch serially before exercising Rayon.
+        let _ = crate::simd_level();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // A covers B and B covers C, but A cannot cover C. Only
+            // representatives may suppress later rows in the same batch.
+            let mut chain = fixture(SeqType::Aa, 128, 320);
+            for row in &mut chain.sequences {
+                row[..160].fill(b'A');
+                row[160..].fill(b'C');
+            }
+            chain.sequences[0].fill(b'A');
+            chain.sequences[2].fill(b'C');
+            let order: Vec<_> = (0..128).collect();
+            assert_eq!(
+                crate::simd::greedy_representatives(&chain, &order, 0.49),
+                vec![0, 2],
+            );
+
+
+            for (n, cols) in [(0, 1), (1, 1), (23, 63), (25, 64), (29, 65), (257, 192)] {
+                for seq_type in [SeqType::Aa, SeqType::Dna] {
+                    let aln = fixture(seq_type, n, cols);
+                    let dense = compute_pairwise_identities(&aln, true);
+                    for cut in [0.0, 0.1, 0.49999997, 0.5, 0.9, 1.0] {
+                        assert_eq!(
+                            streamed_reps(&aln, cut),
+                            representative_seqs(&aln, &dense, cut),
+                            "n={n}, cols={cols}, type={seq_type:?}, cut={cut}",
+                        );
+                    }
+                }
+            }
+        });
+    }
 }

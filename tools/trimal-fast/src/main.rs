@@ -10,8 +10,8 @@ use trimal_fast::simd::PairwiseIdentities;
 use trimal_fast::stats::{print_sident, select_method, AutoMethod, ConservationStats, GapStats};
 use trimal_fast::trim::{
     clean_clustering, clean_combined, clean_conservation, clean_gaps, clean_gappyout,
-    clean_no_all_gaps, clean_spurious_seq, clean_strict, cut_point_clusters, remove_columns,
-    remove_sequences, TrimOptions,
+    clean_max_identity, clean_no_all_gaps, clean_spurious_seq, clean_strict, cut_point_clusters,
+    remove_columns, remove_sequences, TrimOptions,
 };
 use trimal_fast::{simd_name, ComputeBackend, CpuSimdBackend};
 
@@ -278,8 +278,12 @@ fn run(cfg: Config) -> Result<(), String> {
     }
 
     if let Some(max_id) = cfg.max_identity {
-        let id = st.ident(true);
-        trimmed = Some(clean_clustering(&orig, id, max_id, opts));
+        // Combined statistics modes may already have the full matrix.
+        trimmed = Some(if let Some(id) = st.ident.as_ref().filter(|id| id.ident.is_some()) {
+            clean_clustering(&orig, id, max_id, opts)
+        } else {
+            clean_max_identity(&orig, max_id, opts)
+        });
     } else if let Some(k) = cfg.clusters {
         if k > orig.n_seqs() {
             return Err(
