@@ -78,6 +78,54 @@ def structures(records: list[tuple[str, str]], folder: Path, pdb_dir: Path) -> t
     return confidence, missing
 
 
+def _audit_enabled():
+    return os.environ.get("UZ_AUDIT") == "1"
+
+
+def _audit_digest(items):
+    """Frame names, tensor shape, type and logical bytes in the original order."""
+    import hashlib
+    import torch
+
+    h = hashlib.sha256()
+    for name, value in items:
+        if torch.is_tensor(value):
+            header = [name, str(value.dtype), list(value.shape)]
+            raw = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+        else:
+            header = [name, "json"]
+            raw = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+        for part in (json.dumps(header).encode(), raw):
+            h.update(len(part).to_bytes(8, "big"))
+            h.update(part)
+    return h.hexdigest()
+
+
+def _audit(stage, **summary):
+    print("unizyme: audit " + json.dumps(dict(stage=stage, **summary)), file=sys.stderr, flush=True)
+
+
+def _audit_model(model, mismatch):
+    # Include the live initial values of omitted parameters and nonpersistent buffers.
+    from itertools import chain
+
+    missing = set(mismatch.missing_keys)
+    values = list(chain(model.named_parameters(), model.named_buffers()))
+    _audit("model", state=_audit_digest(values),
+           missing=len(mismatch.missing_keys), unexpected=len(mismatch.unexpected_keys),
+           missing_state=_audit_digest((k, v) for k, v in values if k in missing),
+           schema=_audit_digest([("missing", mismatch.missing_keys), ("unexpected", mismatch.unexpected_keys)]))
+
+
+def _configure_diagnostic():
+    if os.environ.get("UZ_DETERMINISTIC") == "1":
+        import torch
+
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        torch.backends.cudnn.benchmark = False
+        _audit("deterministic", enabled=True)
+
+
 def _load_unizyme_model(unizyme: Path, dev):
     """Load GraphOptima directly from model/model.py, bypassing model/__init__.py (which imports torchdrug)."""
     import torch
@@ -96,8 +144,11 @@ def _load_unizyme_model(unizyme: Path, dev):
     hp = uzu.Params(str(unizyme / "config" / "hyperparams.json"))
     uz = mod.get_model(hp.model, pretraining=False)
     ckpt = torch.load(unizyme / "checkpoints" / "checkpoint.pth", map_location="cpu", weights_only=False)
-    uz.load_state_dict(ckpt["model_state_dict"], strict=False)
-    return uz.to(dev).eval().requires_grad_(False)
+    mismatch = uz.load_state_dict(ckpt["model_state_dict"], strict=False)
+    uz = uz.to(dev).eval().requires_grad_(False)
+    if _audit_enabled():
+        _audit_model(uz, mismatch)
+    return uz
 
 
 def _gnn_batches(ids: list[str], feats: dict, residue_budget: int = GNN_RESIDUE_BUDGET,
@@ -117,7 +168,8 @@ def _gnn_batches(ids: list[str], feats: dict, residue_budget: int = GNN_RESIDUE_
     return batches
 
 
-def _predict_gnn_batch(model, batch_ids: list[str], feats: dict, emb_table: dict, encoder_input_fn, dev):
+def _predict_gnn_batch(model, batch_ids: list[str], feats: dict, emb_table: dict, encoder_input_fn, dev,
+                       completed=None):
     """Run GraphOptima on one batch of proteins with OOM halving fallback, returning {task: GPU tensor}."""
     import torch
     from torch_geometric.data import Batch, Data
@@ -139,7 +191,10 @@ def _predict_gnn_batch(model, batch_ids: list[str], feats: dict, emb_table: dict
         if pyg_batch.node_feature_PLM.dtype != torch.float32:
             pyg_batch.node_feature_PLM = pyg_batch.node_feature_PLM.float()
         out = model({"protein": pyg_batch})
-        return {t: out[t].float().reshape(-1) for t in TASKS}
+        result = {t: out[t].float().reshape(-1) for t in TASKS}
+        if completed is not None:
+            completed.append(tuple(batch_ids))
+        return result
     except torch.OutOfMemoryError:
         if len(batch_ids) == 1:
             raise
@@ -148,8 +203,8 @@ def _predict_gnn_batch(model, batch_ids: list[str], feats: dict, emb_table: dict
     if dev.type == "cuda":
         torch.cuda.empty_cache()
     half = len(batch_ids) // 2
-    left = _predict_gnn_batch(model, batch_ids[:half], feats, emb_table, encoder_input_fn, dev)
-    right = _predict_gnn_batch(model, batch_ids[half:], feats, emb_table, encoder_input_fn, dev)
+    left = _predict_gnn_batch(model, batch_ids[:half], feats, emb_table, encoder_input_fn, dev, completed)
+    right = _predict_gnn_batch(model, batch_ids[half:], feats, emb_table, encoder_input_fn, dev, completed)
     return {t: torch.cat([left[t], right[t]], dim=0) for t in TASKS}
 
 
@@ -226,6 +281,11 @@ def run_unizyme(
     if not feats:
         return {}
 
+    if _audit_enabled():
+        _audit("features", rows=len(feats), order=_audit_digest([("ids", list(feats))]),
+               **{name: _audit_digest((key, f[name]) for key, f in feats.items())
+                  for name in ("seq", "coord", "dssp")})
+
     t_t50 = time.perf_counter()
     prott5_dir = os.environ.get("UZ_PROTT5", str(unizyme / "checkpoints" / "prot_t5_xl_half_uniref50-enc"))
     emb_table = embed_all(
@@ -246,16 +306,22 @@ def run_unizyme(
     t_gnn0 = time.perf_counter()
     ids = sorted(feats)
     batches = _gnn_batches(ids, feats)
+    completed = [] if _audit_enabled() else None
     ordered_keys: list[str] = []
     task_chunks: dict[str, list[torch.Tensor]] = {t: [] for t in TASKS}
     with torch.inference_mode():
         for batch_ids in batches:
-            res = _predict_gnn_batch(uz, batch_ids, feats, emb_table, encoder_input, dev)
+            res = _predict_gnn_batch(uz, batch_ids, feats, emb_table, encoder_input, dev, completed)
             ordered_keys.extend(batch_ids)
             for t in TASKS:
                 task_chunks[t].append(res[t])
 
-    stacked = {t: torch.cat(task_chunks[t], dim=0).cpu().tolist() for t in TASKS}
+    stacked = {t: torch.cat(task_chunks[t], dim=0).cpu() for t in TASKS}
+    if completed is not None:
+        _audit("predictions", batches=len(completed), batch_order=_audit_digest([("groups", completed)]),
+               order=_audit_digest([("ids", ordered_keys)]),
+               **{t: _audit_digest([(t, stacked[t])]) for t in TASKS})
+    stacked = {t: values.tolist() for t, values in stacked.items()}
     predictions: dict[str, tuple[float, float, float, float]] = {}
     for idx, key in enumerate(ordered_keys):
         predictions[key] = (
@@ -292,6 +358,7 @@ def main() -> int:
     parser.add_argument("--cpu", action="store_true", help="force CPU execution")
     parser.add_argument("--threads", type=int, default=0, help="CPU threads for torch/ProtT5 (0 = use --cpus)")
     args = parser.parse_args()
+    _configure_diagnostic()
 
     records, skipped = usable(read_fasta(args.fasta), args.max_len)
     for line in skipped:
@@ -326,6 +393,9 @@ def main() -> int:
                     ph_opt, t_opt, tm, sol = pred_map[key]
                     rows.append([key, ph_opt, t_opt, tm, sol, confidence[key]])
 
+    if _audit_enabled():
+        _audit("output", rows=len(rows), order=_audit_digest([("ids", [r[0] for r in rows])]),
+               confidence=_audit_digest((r[0], float(r[-1])) for r in rows))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")

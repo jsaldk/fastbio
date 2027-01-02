@@ -561,12 +561,174 @@ def embed(encoder, sequences: list[str], device, on_cpu: set[str] | None = None)
     return _embed_native(encoder, sequences, device, on_cpu).float()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as src:
+        for chunk in iter(lambda: src.read(4 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _companion_digests(binary):
+    """Fingerprint installed CataPro candidates without loading shared objects.
+
+    The native loader may fall through from CUDA 13 to CUDA 12. Hash all
+    candidates in search order, including optional deployment-specific paths.
+    """
+    base = Path(binary).resolve().parent
+    dirs = [base, base.parent, Path.home() / ".local/share/fastbio/catapro-fast/lib"]
+    if "LD_LIBRARY_PATH" in os.environ:
+        dirs.extend(Path(p) for p in os.environ["LD_LIBRARY_PATH"].split(os.pathsep))
+    names = ("libcatapro_cuda.so", "libcatapro_cuda_cu12.so", "libcatapro_fast.so")
+    candidates = []
+    override = os.environ.get("CATAPRO_CUDA_LIB")
+    if override:
+        # A bare soname is searched via the system loader. Require a specific
+        # path for unambiguous resolution in exact mode.
+        if not Path(override).is_absolute():
+            raise ValueError("use an absolute CATAPRO_CUDA_LIB in exact mode")
+        candidates.append(Path(override))
+    candidates.extend(d / name for d in dirs for name in names if (d / name).is_file())
+    candidates.extend(Path(p) for p in os.environ.get("ENZO_PROTT5_EXACT_LIBS", "").split(os.pathsep) if p)
+    paths = dict.fromkeys(p.resolve(strict=True) for p in candidates)
+    return [(str(p), _sha256_file(p)) for p in paths]
+
+
+def _exact_recipe(binary, weights, max_tokens, runtime, device, inputs):
+    # Include the ordered request. Filtering individual hits changes batch shapes
+    # and can change fp16 rounding in the remaining rows.
+    import json
+
+    controls = [os.environ.get(name) for name in (
+        "CATAPRO_CUDA_MAX_TOKENS", "CATAPRO_DISABLE_GRAPHS", "CATAPRO_DISABLE_AUTOTUNE",
+        "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE")]
+    recipe = ["native-v3", controls, "cuda", "auto", "fp16", EMBEDDING_DIM, max_tokens,
+              _sha256_file(Path(binary)), _sha256_file(weights), _companion_digests(binary),
+              runtime, device, inputs]
+    return hashlib.sha256(json.dumps(recipe, separators=(",", ":")).encode()).hexdigest()
+
+
+def _audit_rows(inputs, table):
+    """Distinguish a changed order, a changed input set and changed FP16 values."""
+    if os.environ.get("ENZO_PROTT5_AUDIT") == "1":
+        ordered = hashlib.sha256()
+        unordered = hashlib.sha256()
+        values = hashlib.sha256()
+        for seq in inputs:
+            ordered.update(hashlib.sha256(seq.encode()).digest())
+        for seq in sorted(inputs):
+            key = hashlib.sha256(seq.encode()).digest()
+            unordered.update(key)
+            values.update(key)
+            values.update(table[seq].contiguous().numpy())
+        warn(f"audit inputs={ordered.hexdigest()} unordered={unordered.hexdigest()} "
+             f"embeddings={values.hexdigest()}")
+    return table
+
+
+def _check_native_mode(stderr):
+    if os.environ.get("CATAPRO_DISABLE_AUTOTUNE") == "1":
+        if "[catapro-fast] autotune=off bucket=" not in stderr:
+            raise RuntimeError("native library did not confirm disabled autotuning")
+    if "FP16 overflow detected" in stderr:
+        raise RuntimeError("native encoder retried with a different precision")
+    if os.environ.get("ENZO_PROTT5_AUDIT") == "1":
+        label = next((line.split("backend=", 1)[1].split()[0] for line in stderr.splitlines()
+                      if line.startswith("[catapro-fast embed] backend=")), "unreported")
+        warn(f"audit_backend={label}")
+
+
+def _read_exact(path, key, inputs):
+    """Fixed-size fp16 rows followed by a digest binding both request and bytes."""
+    import numpy as np
+    import torch
+
+    digest = hashlib.sha256(bytes.fromhex(key))
+    rows = {}
+    try:
+        with path.open("rb") as src:
+            expected = 2 * EMBEDDING_DIM * sum(map(len, inputs)) + digest.digest_size
+            if os.fstat(src.fileno()).st_size != expected:
+                return None
+            for seq in inputs:
+                size = len(seq) * EMBEDDING_DIM
+                row = np.fromfile(src, dtype="<f2", count=size)
+                if row.size != size or not np.isfinite(row).all():
+                    return None
+                digest.update(row)
+                rows[seq] = torch.from_numpy(row.reshape(len(seq), EMBEDDING_DIM))
+            if digest.digest() == src.read(digest.digest_size):
+                return rows
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def _write_exact(path, key, inputs, rows):
+    import numpy as np
+
+    digest = hashlib.sha256(bytes.fromhex(key))
+    partial = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with partial.open("xb") as dest:
+            for seq in inputs:
+                row = rows[seq].contiguous().numpy()
+                if (row.dtype != np.dtype("<f2") or row.shape != (len(seq), EMBEDDING_DIM)
+                        or not np.isfinite(row).all()):
+                    raise ValueError("invalid native embedding for exact cache")
+                digest.update(row)
+                dest.write(row)
+            dest.write(digest.digest())
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _exact_native(inputs, root, binary):
+    """Share one native call across processes for an identical input and runtime."""
+    import fcntl
+    import torch
+
+    runtime = os.environ.get("ENZO_PROTT5_EXACT_RUNTIME")
+    weights_dir = os.environ.get("CATAPRO_WEIGHTS_DIR")
+    if not runtime or not weights_dir:
+        raise ValueError("exact mode requires ENZO_PROTT5_EXACT_RUNTIME and CATAPRO_WEIGHTS_DIR")
+    weights = Path(weights_dir) / "prot_t5_xl_u50.t5enc"
+    max_tokens = int(os.environ.get("ENZO_PROTT5_NATIVE_MAX_TOKENS", NATIVE_PROTT5_MAX_TOKENS))
+    device = (torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
+    key = _exact_recipe(binary, weights, max_tokens, runtime, device, inputs)
+    path = root / "exact-v1" / key[:2] / (key + ".fp16")
+    # Atomic replacement lets warm readers run concurrently.
+    rows = _read_exact(path, key, inputs)
+    if rows is not None:
+        warn(f"exact hit n={len(inputs)}")
+        return rows
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock inode stable across replacements. Process exit releases
+    # flock even if the encoder crashes. Independent requests never share a lock.
+    with path.with_suffix(".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = _read_exact(path, key, inputs)
+        if rows is not None:
+            warn(f"exact hit n={len(inputs)}")
+            return rows
+        warn(f"exact miss n={len(inputs)}")
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+        rows = _embed_missing_native(inputs, binary, True, None, weights=weights, max_tokens=max_tokens)
+        _write_exact(path, key, inputs, rows)
+        return rows
+
+
 def _embed_missing_native(
     missing: list[str],
     binary: str,
     use_gpu: bool,
     cache: EmbeddingCache | None,
     threads: int | None = None,
+    *,
+    weights: Path | None = None,
+    max_tokens: int | None = None,
 ) -> dict:
     """Embed missing sequences with native Rust+C+CUDA catapro-fast (`--per-residue --out-dtype fp16`).
 
@@ -587,7 +749,8 @@ def _embed_missing_native(
     result: dict = {}
     try:
         in_fa.write_text("".join(f">s{i}\n{seq}\n" for i, seq in enumerate(missing)), encoding="utf-8")
-        max_tokens = str(int(os.environ.get("ENZO_PROTT5_NATIVE_MAX_TOKENS", str(NATIVE_PROTT5_MAX_TOKENS))))
+        if max_tokens is None:
+            max_tokens = int(os.environ.get("ENZO_PROTT5_NATIVE_MAX_TOKENS", NATIVE_PROTT5_MAX_TOKENS))
         cmd = [
             binary, "embed",
             "-i", str(in_fa),
@@ -596,8 +759,10 @@ def _embed_missing_native(
             "--out-dtype", "fp16",
             "--device", "cuda" if use_gpu else "cpu",
             "--precision", "auto",
-            "--max-tokens", max_tokens,
+            "--max-tokens", str(max_tokens),
         ]
+        if weights is not None:
+            cmd.extend(["--prott5-weights", str(weights)])
         if not use_gpu:
             n_thr = threads if (threads and threads > 0) else max(1, min(os.cpu_count() or 4, 16))
             cmd.extend(["--threads", str(n_thr)])
@@ -606,6 +771,8 @@ def _embed_missing_native(
         t_inf = time.perf_counter() - t_inf0
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
+        if use_gpu and (weights is not None or os.environ.get("ENZO_PROTT5_AUDIT") == "1"):
+            _check_native_mode(proc.stderr)
         for i, seq in enumerate(missing):
             npy_path = out_dir / f"s{i}.npy"
             if not npy_path.is_file():
@@ -646,6 +813,12 @@ def embed_all(
 
     t0 = time.perf_counter()
     inputs = list(dict.fromkeys(encoder_input(s) for s in sequences))
+    if inputs and os.environ.get("ENZO_PROTT5_EXACT") == "1":
+        binary = _native_prott5_bin()
+        if cache is None or binary is None or use_gpu is False or not torch.cuda.is_available():
+            raise ValueError("exact mode requires a cache directory, catapro-fast and CUDA")
+        return _audit_rows(inputs, _exact_native(inputs, cache.root, binary))
+
     table = {}
     if cache is not None and inputs:
         if len(inputs) == 1:
@@ -676,7 +849,7 @@ def embed_all(
         try:
             native_table = _embed_missing_native(missing, native_bin, gpu, cache, threads=threads)
             table.update(native_table)
-            return table
+            return _audit_rows(inputs, table)
         except (OSError, subprocess.CalledProcessError, ValueError, FileNotFoundError) as exc:
             native_failed = True
             detail = ""

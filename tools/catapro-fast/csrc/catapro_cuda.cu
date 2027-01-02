@@ -1297,7 +1297,12 @@ static int ensure_bucket_initialized(CataproT5CudaEngine *eng, BucketPlan &bp) {
     cudaDataType_t dt = use_f16 ? CUDA_R_16F : (use_bf16 ? CUDA_R_16BF : CUDA_R_32F);
     cublasComputeType_t ct = (eng->precision == CATAPRO_PREC_TF32) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
 
-    bool tune = (T_b >= 1024);
+    // Diagnostic control: keep the first cuBLASLt heuristic instead of
+    // choosing from a fresh timing race for each process and token bucket.
+    const char *disable_tune = getenv("CATAPRO_DISABLE_AUTOTUNE");
+    const bool fixed = disable_tune && strcmp(disable_tune, "1") == 0;
+    if (fixed) fprintf(stderr, "[catapro-fast] autotune=off bucket=%d\n", T_b);
+    const bool tune = (T_b >= 1024) && !fixed;
     void *ws = tune ? eng->d_cublas_ws : nullptr;
 
     cublasStatus_t s;
