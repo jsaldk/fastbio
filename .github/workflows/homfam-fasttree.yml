@@ -1,0 +1,70 @@
+name: FastTree CPU leaf parity
+on:
+  pull_request:
+    paths:
+      - "tools/fasttree-fast/**"
+      - ".github/workflows/homfam-fasttree.yml"
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build FastTree 2.1.8 double precision
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/morgannprice/fasttree/b6fda79241c7f87198da80e70d3e63de9fc8f9f7/old/FastTree-2.1.8.c -o stock.c
+          test "$(git hash-object stock.c)" = e8adc7a8b6a9e898246474f9af28dad6abaa93a5
+          gcc -O3 -ffp-contract=off -DUSE_DOUBLE stock.c -lm -o stock
+      - name: Test both leaf distance paths
+        run: |
+          cd tools/fasttree-fast
+          gcc -O3 -std=gnu11 -ffp-contract=off -fno-fast-math tests/check_leaf_mask.c csrc/ft_leaf_mask.c -o check
+          ./check
+          cargo test --locked --features leaf-mask leaf_mask_matches_ordered_distance
+          cargo build --locked --release --bin fasttree-fast
+          cp target/release/fasttree-fast ../../current
+          cargo build --locked --release --features leaf-mask --bin fasttree-fast
+          cp target/release/fasttree-fast ../../candidate
+      - name: Verify HomFam SDR and freeze one aligned subset
+        run: |
+          set -euo pipefail
+          url=https://github.com/yih0nk/fast-mafft/releases/download/data-v1/fast-mafft-bench-data-v1.tar.gz
+          curl -fsSL --retry 3 "$url" -o homfam.tgz
+          echo "e25921153ef32e0d9a2b0764a8d429e23594618db372d30d99c6411d5a065811  homfam.tgz" | sha256sum -c -
+          tar -xzOf homfam.tgz --wildcards '*/homfam_sdr_sub3k.fa' > sdr.fa
+          echo "b9b6f59972d0c4bdc34e0232e1bf4bde  sdr.fa" | md5sum -c -
+          test "$(grep -c '^>' sdr.fa)" -eq 3000
+          git init -q ref
+          git -C ref fetch --quiet --depth=1 https://github.com/yih0nk/fast-mafft.git 3d962cfc472dea20911c4125571985431954e4e4
+          git -C ref checkout --quiet --detach FETCH_HEAD
+          args=(-C ref/fast-mafft-src/core CC=gcc CFLAGS="-O3 -march=native -ffp-contract=off -std=c99" PREFIX="$PWD/msa")
+          make -s -j4 "${args[@]}" >build.log 2>&1 || { tail -60 build.log; exit 1; }
+          make -s "${args[@]}" install >>build.log 2>&1 || { tail -60 build.log; exit 1; }
+          awk '/^>/ { if (++n>256) exit; print ">s" n; next } { print }' sdr.fa > panel
+          msa/bin/mafft --quiet --thread 1 panel > fixed.fa
+          test "$(grep -c '^>' fixed.fa)" -eq 256
+          sha256sum fixed.fa
+      - name: Compare final Newick against serial stock
+        run: |
+          set -euo pipefail
+          failed=0
+          for run in 0 1 2 3; do
+            order=(stock current candidate)
+            if ((run % 2 == 0)); then order=(candidate current stock); fi
+            for kind in "${order[@]}"; do
+              flags=()
+              if [[ "$kind" != stock ]]; then flags=(-threads 2); fi
+              /usr/bin/time -o perf -f "run=$run $kind wall=%e peak_KiB=%M" "./$kind" "${flags[@]}" fixed.fa > "$kind.$run" 2>stderr.log || { tail stderr.log; exit 1; }
+              cat perf
+              test -s "$kind.$run"
+              sha256sum "$kind.$run"
+            done
+            cmp stock.0 "stock.$run" || failed=1
+            cmp "stock.$run" "candidate.$run" || failed=1
+            cmp "current.$run" "candidate.$run" || failed=1
+          done
+          exit "$failed"

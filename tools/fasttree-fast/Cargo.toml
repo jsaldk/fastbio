@@ -14,6 +14,9 @@ crate-type = ["rlib", "cdylib"]
 name = "fasttree-fast"
 path = "src/main.rs"
 
+[features]
+leaf-mask = []
+
 [dependencies]
 
 [build-dependencies]
