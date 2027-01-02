@@ -88,12 +88,15 @@ fn build_cdf(nlp_row: &[f64]) -> Vec<f32> {
 #[inline]
 fn sample_cdf(rng: &mut Rng, cdf: &[f32]) -> usize {
     let u = rng.next_f32();
-    for (i, &c) in cdf.iter().enumerate() {
-        if u <= c {
-            return i;
-        }
+    let last = cdf.len() - 1;
+    // Branchless lower-bound count: since `cdf` is monotonically non-decreasing with
+    // `cdf[last] == 1.0`, the smallest index `i` with `u <= cdf[i]` equals the number of
+    // entries in `cdf[..last]` strictly less than `u`.
+    let mut idx = 0usize;
+    for &c in &cdf[..last] {
+        idx += usize::from(u > c);
     }
-    cdf.len() - 1
+    idx
 }
 
 pub fn emit(hmm: &HmmProfile, opts: &EmitOpts) -> String {
@@ -167,105 +170,165 @@ pub fn emit(hmm: &HmmProfile, opts: &EmitOpts) -> String {
     }
 
     let mut rng = Rng::new(opts.seed);
-    let mut samples: Vec<(String, Vec<u8>)> = Vec::with_capacity(opts.count);
     let max_len = if opts.profile_mode {
         opts.length.max(1)
     } else {
         usize::MAX
     };
 
+    if !opts.alignment {
+        // Stream FASTA records directly into `out` with a single reusable sequence buffer.
+        let mut seq = Vec::with_capacity(m + 16);
+        let mut hdr_prefix = String::with_capacity(hmm.name.len() + 8);
+        hdr_prefix.push('>');
+        hdr_prefix.push_str(&hmm.name);
+        hdr_prefix.push_str("-sample");
+        let mut num_buf = [0u8; 24];
+        for idx in 1..=opts.count {
+            seq.clear();
+            sample_one_seq(
+                &mut rng,
+                &mut seq,
+                m,
+                k_alpha,
+                chars,
+                &mat_cdf,
+                &ins_cdf,
+                &tr_m,
+                &tr_i,
+                &tr_d,
+                max_len,
+                false,
+            );
+            out.push_str(&hdr_prefix);
+            let mut n = idx;
+            let mut p = num_buf.len();
+            while n > 0 {
+                p -= 1;
+                num_buf[p] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&num_buf[p..]) });
+            out.push('\n');
+            write_wrapped(&mut out, &seq, 60);
+        }
+        return out;
+    }
+
+    let mut samples: Vec<(String, Vec<u8>)> = Vec::with_capacity(opts.count);
     for idx in 1..=opts.count {
         let mut seq = Vec::with_capacity(m + 16);
-        let mut k = 0usize;
-        // 0 = M/B, 1 = I, 2 = D
-        let mut state = 0usize;
-
-        while k < m && seq.len() < max_len {
-            match state {
-                0 => {
-                    let u = rng.next_f32();
-                    let [c0, c1] = tr_m[k];
-                    if u <= c0 {
-                        k += 1;
-                        let a = sample_cdf(&mut rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
-                        seq.push(chars[a]);
-                        state = 0;
-                    } else if u <= c1 {
-                        let a = sample_cdf(&mut rng, &ins_cdf[k * k_alpha..(k + 1) * k_alpha]);
-                        let ch = chars[a];
-                        seq.push(if opts.alignment {
-                            ch.to_ascii_lowercase()
-                        } else {
-                            ch
-                        });
-                        state = 1;
-                    } else {
-                        k += 1;
-                        if opts.alignment {
-                            seq.push(b'-');
-                        }
-                        state = 2;
-                    }
-                }
-                1 => {
-                    let u = rng.next_f32();
-                    if u <= tr_i[k] {
-                        k += 1;
-                        let a = sample_cdf(&mut rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
-                        seq.push(chars[a]);
-                        state = 0;
-                    } else {
-                        let a = sample_cdf(&mut rng, &ins_cdf[k * k_alpha..(k + 1) * k_alpha]);
-                        let ch = chars[a];
-                        seq.push(if opts.alignment {
-                            ch.to_ascii_lowercase()
-                        } else {
-                            ch
-                        });
-                        state = 1;
-                    }
-                }
-                _ => {
-                    let u = rng.next_f32();
-                    if u <= tr_d[k] {
-                        k += 1;
-                        let a = sample_cdf(&mut rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
-                        seq.push(chars[a]);
-                        state = 0;
-                    } else {
-                        k += 1;
-                        if opts.alignment {
-                            seq.push(b'-');
-                        }
-                        state = 2;
-                    }
-                }
-            }
-        }
+        sample_one_seq(
+            &mut rng,
+            &mut seq,
+            m,
+            k_alpha,
+            chars,
+            &mat_cdf,
+            &ins_cdf,
+            &tr_m,
+            &tr_i,
+            &tr_d,
+            max_len,
+            true,
+        );
         samples.push((format!("{}-sample{idx}", hmm.name), seq));
     }
 
-    if opts.alignment {
-        out.push_str("# STOCKHOLM 1.0\n");
-        let w = samples.iter().map(|(n, _)| n.len()).max().unwrap_or(10);
-        for (nm, sq) in &samples {
-            out.push_str(nm);
-            for _ in nm.len()..w + 2 {
-                out.push(' ');
-            }
-            out.push_str(std::str::from_utf8(sq).unwrap_or(""));
-            out.push('\n');
+    out.push_str("# STOCKHOLM 1.0\n");
+    let w = samples.iter().map(|(n, _)| n.len()).max().unwrap_or(10);
+    for (nm, sq) in &samples {
+        out.push_str(nm);
+        for _ in nm.len()..w + 2 {
+            out.push(' ');
         }
-        out.push_str("//\n");
-    } else {
-        for (nm, sq) in &samples {
-            out.push('>');
-            out.push_str(nm);
-            out.push('\n');
-            write_wrapped(&mut out, sq, 60);
+        out.push_str(std::str::from_utf8(sq).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str("//\n");
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sample_one_seq(
+    rng: &mut Rng,
+    seq: &mut Vec<u8>,
+    m: usize,
+    k_alpha: usize,
+    chars: &[u8],
+    mat_cdf: &[f32],
+    ins_cdf: &[f32],
+    tr_m: &[[f32; 2]],
+    tr_i: &[f32],
+    tr_d: &[f32],
+    max_len: usize,
+    alignment: bool,
+) {
+    let mut k = 0usize;
+    let mut state = 0usize;
+    while k < m && seq.len() < max_len {
+        match state {
+            0 => {
+                let u = rng.next_f32();
+                let [c0, c1] = tr_m[k];
+                if u <= c0 {
+                    k += 1;
+                    let a = sample_cdf(rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
+                    seq.push(chars[a]);
+                    state = 0;
+                } else if u <= c1 {
+                    let a = sample_cdf(rng, &ins_cdf[k * k_alpha..(k + 1) * k_alpha]);
+                    let ch = chars[a];
+                    seq.push(if alignment {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    });
+                    state = 1;
+                } else {
+                    k += 1;
+                    if alignment {
+                        seq.push(b'-');
+                    }
+                    state = 2;
+                }
+            }
+            1 => {
+                let u = rng.next_f32();
+                if u <= tr_i[k] {
+                    k += 1;
+                    let a = sample_cdf(rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
+                    seq.push(chars[a]);
+                    state = 0;
+                } else {
+                    let a = sample_cdf(rng, &ins_cdf[k * k_alpha..(k + 1) * k_alpha]);
+                    let ch = chars[a];
+                    seq.push(if alignment {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    });
+                    state = 1;
+                }
+            }
+            _ => {
+                let u = rng.next_f32();
+                if u <= tr_d[k] {
+                    k += 1;
+                    let a = sample_cdf(rng, &mat_cdf[k * k_alpha..(k + 1) * k_alpha]);
+                    seq.push(chars[a]);
+                    state = 0;
+                } else {
+                    k += 1;
+                    if alignment {
+                        seq.push(b'-');
+                    }
+                    state = 2;
+                }
+            }
         }
     }
-    out
 }
 
 fn write_wrapped(out: &mut String, seq: &[u8], width: usize) {

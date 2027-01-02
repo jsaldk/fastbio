@@ -417,36 +417,37 @@ fn align_one_cpu(
     )
 }
 
-fn align_batch8_cpu(
+fn align_batch8_indexed(
     scratch: &mut BatchScratch,
-    chunk: &[SeqRecord],
+    seqs: &[SeqRecord],
+    idxs: &[usize],
     alph: Alphabet,
     tbl: &ModelTables,
     trim: bool,
     simd: i32,
 ) -> Vec<AlignedSeq> {
     let m = tbl.m_len;
-    if chunk.len() < 8 || m == 0 {
-        return chunk
+    if idxs.len() < 8 || m == 0 {
+        return idxs
             .iter()
-            .map(|rec| align_one_cpu(&mut scratch.single, rec, alph, tbl, trim, simd))
+            .map(|&idx| align_one_cpu(&mut scratch.single, &seqs[idx], alph, tbl, trim, simd))
             .collect();
     }
 
     let mut seq_lens = [0i32; 8];
     let mut max_len = 0usize;
-    for (s, rec) in chunk.iter().enumerate() {
-        let len = rec.seq.len();
+    for (s, &idx) in idxs.iter().enumerate() {
+        let len = seqs[idx].seq.len();
         seq_lens[s] = len as i32;
         if len > max_len {
             max_len = len;
         }
     }
     if max_len == 0 {
-        return chunk
+        return idxs
             .iter()
-            .map(|rec| AlignedSeq {
-                name: rec.name.clone(),
+            .map(|&idx| AlignedSeq {
+                name: seqs[idx].name.clone(),
                 match_ch: vec![b'-'; m],
                 ins_data: Vec::new(),
                 ins_runs: Vec::new(),
@@ -458,10 +459,11 @@ fn align_batch8_cpu(
     let enc_needed = max_len * 8;
     scratch.enc.clear();
     scratch.enc.resize(enc_needed, tbl.k_alpha as u8);
+    let enc_lut = alph.encode_lut();
     let k_max = tbl.k_alpha as u8;
-    for (s, rec) in chunk.iter().enumerate() {
-        for (i, &b) in rec.seq.iter().enumerate() {
-            scratch.enc[i * 8 + s] = alph.encode(b).min(k_max);
+    for (s, &idx) in idxs.iter().enumerate() {
+        for (i, &b) in seqs[idx].seq.iter().enumerate() {
+            scratch.enc[i * 8 + s] = enc_lut[b as usize].min(k_max);
         }
     }
 
@@ -498,9 +500,9 @@ fn align_batch8_cpu(
 
     let tb = &scratch.tb[..tb_needed];
     let mut out = Vec::with_capacity(8);
-    for (s, rec) in chunk.iter().enumerate() {
+    for (s, &idx) in idxs.iter().enumerate() {
         out.push(traceback_from_tb(
-            rec,
+            &seqs[idx],
             m,
             tb,
             8,
@@ -573,18 +575,26 @@ pub fn align_sequences(
     }
 
     if ffi::resolve_simd(opts.simd) >= ffi::SIMD_AVX2 && seqs.len() >= 8 {
-        let chunks: Vec<&[SeqRecord]> = seqs.chunks(8).collect();
+        // Pair sequences of similar length into lockstep 8-wide AVX2 batches so short sequences
+        // do not pay the full DP cost of much longer neighbors; scatter back to original order.
+        let mut order: Vec<usize> = (0..seqs.len()).collect();
+        if seqs.len() >= 16 {
+            order.sort_by_key(|&idx| seqs[idx].seq.len());
+        }
+        let chunks: Vec<&[usize]> = order.chunks(8).collect();
         let nested = pool::parallel_map_with_state(
             &chunks,
             opts.cpu,
             || BatchScratch::new(tbl.m_len),
-            |scratch, chunk| align_batch8_cpu(scratch, chunk, alph, &tbl, opts.trim, opts.simd),
+            |scratch, idxs| align_batch8_indexed(scratch, seqs, idxs, alph, &tbl, opts.trim, opts.simd),
         );
-        let mut flat = Vec::with_capacity(seqs.len());
-        for group in nested {
-            flat.extend(group);
+        let mut out: Vec<Option<AlignedSeq>> = (0..seqs.len()).map(|_| None).collect();
+        for (idxs, group) in chunks.into_iter().zip(nested.into_iter()) {
+            for (&orig_idx, aln) in idxs.iter().zip(group.into_iter()) {
+                out[orig_idx] = Some(aln);
+            }
         }
-        return Ok(flat);
+        return Ok(out.into_iter().map(|v| v.unwrap()).collect());
     }
 
     Ok(pool::parallel_map_with_state(

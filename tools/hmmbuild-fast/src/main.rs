@@ -4,12 +4,17 @@ use hmmbuild_fast::emit::{emit, EmitOpts};
 use hmmbuild_fast::fasta::read_fasta;
 use hmmbuild_fast::ffi::{self, Device};
 use hmmbuild_fast::hmm::HmmProfile;
-use hmmbuild_fast::msa::read_msas;
+use hmmbuild_fast::msa::{
+    open_and_detect_format, parse_stockholm_block_flat, read_aligned_fasta_flat_reader,
+    read_msas_from_reader, split_stockholm_blocks, FlatMsa,
+};
 use hmmbuild_fast::pool;
-use hmmbuild_fast::profile_build::{build_profile, BuildOpts, EffnMode, PriorMode, WeightMode};
+use hmmbuild_fast::profile_build::{
+    build_profile_flat, BuildOpts, EffnMode, PriorMode, WeightMode,
+};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process;
 
@@ -173,39 +178,106 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
 
     let hmm_out = Path::new(&pos[0]);
     let msa_path = Path::new(&pos[1]);
-    let msas = read_msas(msa_path, informat.as_deref())?;
+    let default_name = msa_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed")
+        .to_string();
+    let (fmt, mut stream, file_len) = open_and_detect_format(msa_path, informat.as_deref())?;
 
-    let mut out_text = String::with_capacity(msas.len() * 16_384);
-    let mut summary = String::new();
-    summary.push_str("# hmmbuild :: profile HMM construction (hmmbuild-fast 0.2.0)\n");
-    summary.push_str("# idx  name                 nseq  alen  mlen     eff_n\n");
-
-    let built: Vec<Result<(String, String, usize, usize, usize, f64), String>> =
-        if msas.len() > 1 && opts.cpu > 1 {
-            let indexed: Vec<(usize, &hmmbuild_fast::msa::Msa)> = msas.iter().enumerate().collect();
-            pool::parallel_map_with_state(
-                &indexed,
-                opts.cpu,
-                || (),
-                |_, &(idx, msa)| {
-                    let mut local_opts = opts.clone();
-                    local_opts.cpu = 1;
-                    if idx > 0 {
-                        local_opts.name = None;
-                    }
-                    build_profile(msa, &local_opts).map(|prof| {
-                        (
-                            prof.to_hmmer3_string(),
-                            prof.name,
-                            prof.nseq,
-                            msa.alen(),
-                            prof.length,
-                            prof.effn,
-                        )
-                    })
-                },
-            )
-        } else {
+    type BuiltRow = (String, String, usize, usize, usize, f64);
+    let built: Vec<Result<BuiltRow, String>> = match fmt.as_str() {
+        "fasta" | "afa" | "a2m" => {
+            let flat = read_aligned_fasta_flat_reader(stream, default_name, file_len, msa_path)?;
+            let alen = flat.alen();
+            vec![build_profile_flat(&flat, &opts).map(|prof| {
+                (
+                    prof.to_hmmer3_string(),
+                    prof.name,
+                    prof.nseq,
+                    alen,
+                    prof.length,
+                    prof.effn,
+                )
+            })]
+        }
+        "stockholm" | "pfam" | "sto" => {
+            let mut raw = Vec::with_capacity(file_len);
+            stream
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("failed to read MSA '{}': {e}", msa_path.display()))?;
+            let blocks = split_stockholm_blocks(&raw);
+            if blocks.is_empty() {
+                return Err(format!("no alignments found in '{}'", msa_path.display()));
+            }
+            let multi = blocks.len() > 1;
+            let indexed: Vec<(usize, &[u8])> = blocks.into_iter().enumerate().collect();
+            let parsed_built: Vec<Result<Option<BuiltRow>, String>> =
+                if multi && opts.cpu > 1 {
+                    pool::parallel_map_with_state(
+                        &indexed,
+                        opts.cpu,
+                        || (),
+                        |_, &(idx, blk)| {
+                            let Some(flat) = parse_stockholm_block_flat(blk, &default_name)? else {
+                                return Ok(None);
+                            };
+                            let mut local_opts = opts.clone();
+                            local_opts.cpu = 1;
+                            if idx > 0 {
+                                local_opts.name = None;
+                            }
+                            let alen = flat.alen();
+                            build_profile_flat(&flat, &local_opts).map(|prof| {
+                                Some((
+                                    prof.to_hmmer3_string(),
+                                    prof.name,
+                                    prof.nseq,
+                                    alen,
+                                    prof.length,
+                                    prof.effn,
+                                ))
+                            })
+                        },
+                    )
+                } else {
+                    indexed
+                        .into_iter()
+                        .map(|(idx, blk)| {
+                            let Some(flat) = parse_stockholm_block_flat(blk, &default_name)? else {
+                                return Ok(None);
+                            };
+                            let mut local_opts = opts.clone();
+                            if multi && idx > 0 {
+                                local_opts.name = None;
+                            }
+                            let alen = flat.alen();
+                            build_profile_flat(&flat, &local_opts).map(|prof| {
+                                Some((
+                                    prof.to_hmmer3_string(),
+                                    prof.name,
+                                    prof.nseq,
+                                    alen,
+                                    prof.length,
+                                    prof.effn,
+                                ))
+                            })
+                        })
+                        .collect()
+                };
+            let mut rows = Vec::with_capacity(parsed_built.len());
+            for item in parsed_built {
+                if let Some(row) = item? {
+                    rows.push(Ok(row));
+                }
+            }
+            if rows.is_empty() {
+                return Err(format!("no alignments found in '{}'", msa_path.display()));
+            }
+            rows
+        }
+        _ => {
+            let msas = read_msas_from_reader(stream, &default_name, Some(&fmt), msa_path)?;
             msas.iter()
                 .enumerate()
                 .map(|(idx, msa)| {
@@ -213,19 +285,27 @@ fn run_hmmbuild(args: &[String]) -> Result<(), String> {
                     if msas.len() > 1 && idx > 0 {
                         local_opts.name = None;
                     }
-                    build_profile(msa, &local_opts).map(|prof| {
+                    let flat = FlatMsa::from_msa(msa);
+                    let alen = flat.alen();
+                    build_profile_flat(&flat, &local_opts).map(|prof| {
                         (
                             prof.to_hmmer3_string(),
                             prof.name,
                             prof.nseq,
-                            msa.alen(),
+                            alen,
                             prof.length,
                             prof.effn,
                         )
                     })
                 })
                 .collect()
-        };
+        }
+    };
+
+    let mut out_text = String::with_capacity(built.len() * 16_384);
+    let mut summary = String::new();
+    summary.push_str("# hmmbuild :: profile HMM construction (hmmbuild-fast 0.2.0)\n");
+    summary.push_str("# idx  name                 nseq  alen  mlen     eff_n\n");
 
     for (idx, res) in built.into_iter().enumerate() {
         let (hmm_str, name, nseq, alen, mlen, effn) = res?;

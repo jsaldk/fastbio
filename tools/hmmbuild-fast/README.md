@@ -59,6 +59,32 @@ All v0.2.0 outputs match v0.1.0 SHA-256 bit-for-bit across `--simd {auto,avx2,sc
 - **Flat sparse inserts & zero-alloc formatter**: replaces per-sequence `Vec<Vec<u8>>` insert tables and per-row temporary buffers with compact `(slot, start, len)` runs written straight into a single pre-allocated byte buffer.
 - **Parallel multi-MSA `hmmbuild`**: distributes multi-family builds (e.g. `multi_50`) across `--cpu` worker threads with single-threaded inner builds and deterministic output ordering.
 
+## 10WH Streaming Flat-MSA, Slice-by-8 CRC32 & Batched DP Optimization
+
+Replaces `Vec<Vec<u8>>` + column-major `cols_cm` materialization on the CPU `hmmbuild` path with a
+contiguous `FlatMsa` streaming FASTA reader and zero-copy parallel multi-Stockholm block parser,
+adds 256-byte alphabet LUTs, parallel slice-by-8 CRC32 with exact GF(2) `crc32_combine`, row-major
+Henikoff PB weighting (zero `cols_cm` allocation on CPU), fixed-block deterministic parallel
+match/transition/insert counting, length-sorted 8-way AVX2 `hmmalign` pairing with hoisted `k==1`
+and `v_row_max` tracking, and branchless zero-intermediate `hmmemit` streaming.
+
+Measured on a 32-core AMD EPYC 7371 (AVX2, `--device cpu`, median of 3 interleaved repeats on
+local NVMe; 100% SHA-256 byte-exact parity across all 17 cases):
+
+```text
+Workload                 Threads   Before (s)   After (s)   Speedup   RSS (MiB)          RSS Cut
+hmmbuild aliBLAT 14.8k   1         0.1024       0.0509      2.01x     15.54 -> 6.64      2.34x
+hmmbuild aliBLAT 14.8k   8         0.1000       0.0254      3.93x     15.52 -> 6.65      2.33x
+hmmbuild x8 118.3k×263   1         1.0738       0.3795      2.83x     102.43 -> 35.64    2.87x
+hmmbuild x8 118.3k×263   8         1.0785       0.1205      8.95x     101.84 -> 33.12    3.07x
+hmmbuild x8 118.3k×263   16        1.0593       0.1020      10.38x    102.38 -> 33.16    3.09x
+hmmbuild sdr3k 3k×1446   8         0.0647       0.0283      2.28x     12.62 -> 7.14      1.77x
+hmmbuild multi_50 sto    16        0.1282       0.0665      1.93x     50.13 -> 42.02     1.19x
+hmmalign 5k mixed        1         0.6191       0.4744      1.31x     8.10 -> 8.56       0.95x
+hmmalign 5k mixed        16        0.0683       0.0515      1.33x     13.55 -> 14.54     0.93x
+hmmemit -N 20000         1         0.1351       0.0655      2.06x     14.64 -> 8.14      1.80x
+```
+
 ## Scope & Limitations (v0.2.0)
 
 - `hmmbuild` supports Stockholm (including multi-MSA), aligned FASTA, and Clustal inputs with `--fast`/`--hand`, `--symfrac`, `--wpb`/`--wnone`/`--wgiven`, `--eent`/`--enone`/`--eset`/`--ere`, `--plaplace`/`--pnone`, and analytic HMMER3-scale E-value calibration (`STATS LOCAL MSV/VITERBI/FORWARD`). It does not yet implement full 9-component Dirichlet mixtures, `--wgsc`/`--wblosum`, or Gumbel/Exp-tail simulation fitting.
