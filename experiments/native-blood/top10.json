@@ -1,0 +1,62 @@
+[
+  {
+    "path": "tools/bowtie2-fast/src/sam.rs",
+    "name": "push_u64",
+    "sha256": "5f0457fb2637a2107fd4c9726885427669ebc1e05247d006d19589e6fddbb6e6",
+    "score": 2.0175
+  },
+  {
+    "path": "tools/blastmask-fast/src/format.rs",
+    "name": "push_u32",
+    "sha256": "57f8b3e2f775d46b1a84860b19df8b606c2a6e671dd028d646a0821f23ec22b6",
+    "score": 1.9469
+  },
+  {
+    "path": "tools/trimmomatic-fast/src/pipeline.rs",
+    "name": "push_usize_ascii",
+    "sha256": "591ed02584985312517d0d2d29a75820c84c0289d03ce5ce5fe7339c8611374e",
+    "score": 1.9408
+  },
+  {
+    "path": "tools/windowmasker-fast/src/format.rs",
+    "name": "push_u32",
+    "sha256": "57f8b3e2f775d46b1a84860b19df8b606c2a6e671dd028d646a0821f23ec22b6",
+    "score": 1.9243
+  },
+  {
+    "path": "tools/gffread-fast/src/extract.rs",
+    "name": "push_u32",
+    "sha256": "57f8b3e2f775d46b1a84860b19df8b606c2a6e671dd028d646a0821f23ec22b6",
+    "score": 1.9023
+  },
+  {
+    "path": "tools/ufasta-fast/src/fasta.rs",
+    "name": "push_u64",
+    "sha256": "bd6b6dbccde6b52153de92221b7540db0d5ecbadd0b1f7eb00300248d62ddf3f",
+    "score": 1.7336
+  },
+  {
+    "path": "tools/sga-fast/src/overlap.rs",
+    "name": "push_usize",
+    "sha256": "739c6bb3b1a8aff00cb1e496750a778d98c2c8733b8a8b79618066ff090aacbe",
+    "score": 1.7318
+  },
+  {
+    "path": "tools/mummer-fast/src/delta.rs",
+    "name": "push_u64",
+    "sha256": "2328daf676403a8194682170a755a45e14717f1c6a3725c42f5caeb174687f30",
+    "score": 1.7224
+  },
+  {
+    "path": "tools/kaiju-fast/src/classify.rs",
+    "name": "write_u64_ascii",
+    "sha256": "8b2b2ec1ccd3a3455f0f2557cfc28f0be06712311ea20d82330b7ac22b7922ca",
+    "score": 1.709
+  },
+  {
+    "path": "tools/snap-fast/src/sam.rs",
+    "name": "push_u64",
+    "sha256": "2328daf676403a8194682170a755a45e14717f1c6a3725c42f5caeb174687f30",
+    "score": 1.6963
+  }
+]

@@ -1,0 +1,832 @@
+{
+  "run": "https://github.com/jsaldk/fastbio/actions/runs/52096470170",
+  "commit": "4cdf0122d820309bacd97a7e5a20b0723ec89390",
+  "jobs": {
+    "gffread": {
+      "id": 161087149595,
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "3db741e2311b40f0576399287c559e812b3021e82635bc2debf3397bf397d407",
+      "bytes": {
+        "rust": 741792,
+        "blood": 736480,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "gffread",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            1517102
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "365b4258a07e91542663c78ae1f75b888bfa9a34c7509be8951310bff411200c"
+          ],
+          "speedup": 0.9716,
+          "wins": 0,
+          "median_ms": {
+            "rust": 16.9008,
+            "blood": 17.3655
+          },
+          "pairs_ns": [
+            {"rust": 17372856, "blood": 17596924},
+            {"blood": 17516605, "rust": 16856036},
+            {"rust": 16787374, "blood": 17293391},
+            {"blood": 17233595, "rust": 16698878},
+            {"rust": 16841179, "blood": 17309620},
+            {"blood": 17301340, "rust": 16842426},
+            {"rust": 16945475, "blood": 17421287},
+            {"blood": 17701638, "rust": 16981412},
+            {"rust": 16798573, "blood": 17274142},
+            {"blood": 17298041, "rust": 17081927},
+            {"rust": 17532712, "blood": 18330532},
+            {"blood": 17955625, "rust": 17093415}
+          ]
+        },
+        {
+          "name": "gffread",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            1519052
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "d3c596711c3b40af23dabf2e3fbb7f495351b0f5584fb28210122adcbaa0ba3d"
+          ],
+          "speedup": 0.9697,
+          "wins": 0,
+          "median_ms": {
+            "rust": 17.0028,
+            "blood": 17.6321
+          },
+          "pairs_ns": [
+            {"blood": 18150886, "rust": 17580468},
+            {"rust": 17434395, "blood": 17620318},
+            {"blood": 18099713, "rust": 17132893},
+            {"rust": 17005290, "blood": 17643913},
+            {"blood": 17932746, "rust": 17227100},
+            {"rust": 17505901, "blood": 17886429},
+            {"blood": 17644448, "rust": 16914561},
+            {"rust": 16903671, "blood": 17415291},
+            {"blood": 17313418, "rust": 17000368},
+            {"rust": 16905422, "blood": 17280381},
+            {"blood": 17436836, "rust": 16947113},
+            {"rust": 16818407, "blood": 17359391}
+          ]
+        }
+      ]
+    },
+    "blastmask": {
+      "id": 161087149841,
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "f42a6dafc13013b006d3adaf745d63b43b7a0760789f50590cb0acff52a63926",
+      "bytes": {
+        "rust": 534072,
+        "blood": 530536,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "blastmask",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            82890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "415a0b872c5757f2e24d18f7d9f944caab89f66cd72df779ed0a069110a90edd"
+          ],
+          "speedup": 1.0005,
+          "wins": 10,
+          "median_ms": {
+            "rust": 94.5095,
+            "blood": 94.357
+          },
+          "pairs_ns": [
+            {"rust": 94542438, "blood": 94501912},
+            {"blood": 94932466, "rust": 97381898},
+            {"rust": 94114509, "blood": 94428716},
+            {"blood": 102186495, "rust": 94642214},
+            {"rust": 97315103, "blood": 94160626},
+            {"blood": 93791052, "rust": 94476556},
+            {"rust": 93995539, "blood": 93968998},
+            {"blood": 94285219, "rust": 94312309},
+            {"rust": 93865476, "blood": 93812767},
+            {"blood": 94095845, "rust": 94229073},
+            {"rust": 94728606, "blood": 94678593},
+            {"blood": 94499057, "rust": 94839253}
+          ]
+        },
+        {
+          "name": "blastmask",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            82890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bbc1dc5d5d28114ee6a3ba5898a6c619809b8883f73f2062704ca9d7d6bc83ac"
+          ],
+          "speedup": 1.0019,
+          "wins": 6,
+          "median_ms": {
+            "rust": 94.9687,
+            "blood": 94.6238
+          },
+          "pairs_ns": [
+            {"blood": 94814116, "rust": 119865889},
+            {"rust": 94266153, "blood": 94375667},
+            {"blood": 93833356, "rust": 97850313},
+            {"rust": 94339210, "blood": 94401456},
+            {"blood": 94617509, "rust": 97428767},
+            {"rust": 94464283, "blood": 95987426},
+            {"blood": 94665007, "rust": 95083649},
+            {"rust": 94853750, "blood": 95104748},
+            {"blood": 94729679, "rust": 95735726},
+            {"rust": 94196052, "blood": 94297842},
+            {"blood": 94630033, "rust": 94291099},
+            {"rust": 96369550, "blood": 94138475}
+          ]
+        }
+      ]
+    },
+    "ufasta": {
+      "id": 161087149846,
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "cb3ceedca63bed32a6bad7087c6fbf6b17f5ff2f290b3753a28b6c3f4233b8f5",
+      "bytes": {
+        "rust": 631776,
+        "blood": 631296,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "ufasta",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            5824502
+          ],
+          "sha256": [
+            "979d63179c87a33006455794cd4efd9428ac14d737b2a8e73fb74925816f4a8b"
+          ],
+          "speedup": 0.7984,
+          "wins": 0,
+          "median_ms": {
+            "rust": 19.3383,
+            "blood": 24.4856
+          },
+          "pairs_ns": [
+            {"rust": 22744034, "blood": 26638918},
+            {"blood": 24639916, "rust": 19036024},
+            {"rust": 19390158, "blood": 24024047},
+            {"blood": 24468853, "rust": 19393383},
+            {"rust": 19106734, "blood": 24689915},
+            {"blood": 25000467, "rust": 19682245},
+            {"rust": 19833430, "blood": 24047351},
+            {"blood": 23983134, "rust": 19286455},
+            {"rust": 20414625, "blood": 24636360},
+            {"blood": 24502345, "rust": 19011109},
+            {"rust": 18690968, "blood": 23612230},
+            {"blood": 23730717, "rust": 19147268}
+          ]
+        },
+        {
+          "name": "ufasta",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            5825027
+          ],
+          "sha256": [
+            "d0001a8aaaeaee4f362cb86854847c3047e826ba91a619d7f96fe0bd66e578b8"
+          ],
+          "speedup": 0.7871,
+          "wins": 0,
+          "median_ms": {
+            "rust": 19.1148,
+            "blood": 24.3965
+          },
+          "pairs_ns": [
+            {"blood": 24732093, "rust": 21146757},
+            {"rust": 19545953, "blood": 24619139},
+            {"blood": 24616936, "rust": 19139790},
+            {"rust": 19089897, "blood": 25086242},
+            {"blood": 24948923, "rust": 19364211},
+            {"rust": 19054889, "blood": 24068089},
+            {"blood": 24462848, "rust": 19975422},
+            {"rust": 19306849, "blood": 24330159},
+            {"blood": 23776386, "rust": 18452258},
+            {"rust": 18908636, "blood": 23232481},
+            {"blood": 24045505, "rust": 18814197},
+            {"rust": 17995895, "blood": 23587142}
+          ]
+        }
+      ]
+    },
+    "trimmomatic": {
+      "id": 161087149852,
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "614bedeaba0f56779c6beacac9dff76cc3680be90b577355d4aab825873a5fcf",
+      "bytes": {
+        "rust": 741448,
+        "blood": 741544,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "trimmomatic",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            14568890,
+            1518890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "f7a18257e90c93b86c5f9c8b0c18dc4e5528c25f6b87dbf57bb37658dd71e7a4",
+            "b842373eadf59396fcf304ad5c81a56bc1cab71cd1856863253dee4b1d0bf9f5"
+          ],
+          "speedup": 0.7543,
+          "wins": 0,
+          "median_ms": {
+            "rust": 20.9976,
+            "blood": 27.8849
+          },
+          "pairs_ns": [
+            {"rust": 21229970, "blood": 28149253},
+            {"blood": 28217061, "rust": 21419928},
+            {"rust": 21569179, "blood": 27942433},
+            {"blood": 28139164, "rust": 21041254},
+            {"rust": 20710630, "blood": 27484098},
+            {"blood": 27834038, "rust": 20806281},
+            {"rust": 20871514, "blood": 27797018},
+            {"blood": 27775699, "rust": 20953969},
+            {"rust": 20937308, "blood": 27999731},
+            {"blood": 27493617, "rust": 20820608},
+            {"rust": 21159998, "blood": 27909200},
+            {"blood": 27860508, "rust": 21041875}
+          ]
+        },
+        {
+          "name": "trimmomatic",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            14568890,
+            1518890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "81f415c37921f8d6e2080e61f5a56c63efb9c25621b4774fd5004b96a911f447",
+            "b842373eadf59396fcf304ad5c81a56bc1cab71cd1856863253dee4b1d0bf9f5"
+          ],
+          "speedup": 0.7519,
+          "wins": 0,
+          "median_ms": {
+            "rust": 20.8032,
+            "blood": 27.7515
+          },
+          "pairs_ns": [
+            {"blood": 27781659, "rust": 20826439},
+            {"rust": 20779951, "blood": 29993722},
+            {"blood": 29166441, "rust": 22014480},
+            {"rust": 20979758, "blood": 27802498},
+            {"blood": 27739450, "rust": 21050061},
+            {"rust": 20637381, "blood": 27698313},
+            {"blood": 27480441, "rust": 20718004},
+            {"rust": 20910397, "blood": 27889743},
+            {"blood": 27675950, "rust": 20944061},
+            {"rust": 20630198, "blood": 27480121},
+            {"blood": 27504847, "rust": 20714508},
+            {"rust": 20564835, "blood": 27763625}
+          ]
+        }
+      ]
+    },
+    "kaiju": {
+      "id": 161087149900,
+      "cpu": "Intel(R) Xeon(R) 6973P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "a0f3b470039952dd0226241506e6b548715cdce069f63621f48469e1b634432f",
+      "bytes": {
+        "rust": 1229248,
+        "blood": 1228704,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "kaiju",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            69130
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "b7206932baf3394dc4f5c06c9f7ba8f9b7d63ff65fb0c5ea2c18802ecef42796"
+          ],
+          "speedup": 0.9867,
+          "wins": 0,
+          "median_ms": {
+            "rust": 4.1926,
+            "blood": 4.2666
+          },
+          "pairs_ns": [
+            {"rust": 4399123, "blood": 4431315},
+            {"blood": 4323942, "rust": 4270839},
+            {"rust": 4204557, "blood": 4246297},
+            {"blood": 4332352, "rust": 4188481},
+            {"rust": 4202385, "blood": 4234365},
+            {"blood": 4250333, "rust": 4189162},
+            {"rust": 4184336, "blood": 4269593},
+            {"blood": 4238479, "rust": 4196114},
+            {"rust": 4233745, "blood": 4278142},
+            {"blood": 4249567, "rust": 4172011},
+            {"rust": 4182500, "blood": 4263560},
+            {"blood": 4280554, "rust": 4170577}
+          ]
+        },
+        {
+          "name": "kaiju",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            69130
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "b7206932baf3394dc4f5c06c9f7ba8f9b7d63ff65fb0c5ea2c18802ecef42796"
+          ],
+          "speedup": 0.9764,
+          "wins": 0,
+          "median_ms": {
+            "rust": 4.1616,
+            "blood": 4.2721
+          },
+          "pairs_ns": [
+            {"blood": 4314639, "rust": 4220164},
+            {"rust": 4197608, "blood": 4248303},
+            {"blood": 4291879, "rust": 4151399},
+            {"rust": 4214955, "blood": 4261104},
+            {"blood": 4314138, "rust": 4148680},
+            {"rust": 4150559, "blood": 4286197},
+            {"blood": 4221962, "rust": 4204320},
+            {"rust": 4171728, "blood": 4278699},
+            {"blood": 4243085, "rust": 4148976},
+            {"rust": 4176032, "blood": 4248405},
+            {"blood": 4265471, "rust": 4149257},
+            {"rust": 4135737, "blood": 4279184}
+          ]
+        }
+      ]
+    },
+    "snap": {
+      "id": 161087149910,
+      "cpu": "Intel(R) Xeon(R) 6973P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "1fb1ae06b53a052218aa67aeca16024d622da9eda5e2fa1144830db4b813b24d",
+      "bytes": {
+        "rust": 693296,
+        "blood": 694088,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "snap",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            2255666
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "fdcb718167080f34eeb0f4d28400ea1853fc41771a5a8e073c68873380385c83"
+          ],
+          "speedup": 0.8769,
+          "wins": 0,
+          "median_ms": {
+            "rust": 6.4909,
+            "blood": 7.4398
+          },
+          "pairs_ns": [
+            {"rust": 6851631, "blood": 7704660},
+            {"blood": 7637042, "rust": 6802698},
+            {"rust": 6674080, "blood": 7465550},
+            {"blood": 7452956, "rust": 6568153},
+            {"rust": 6516205, "blood": 7408954},
+            {"blood": 7461723, "rust": 6487821},
+            {"rust": 6493960, "blood": 7465207},
+            {"blood": 7416109, "rust": 6486381},
+            {"rust": 6480824, "blood": 7426632},
+            {"blood": 7358498, "rust": 6462168},
+            {"rust": 6437933, "blood": 7402492},
+            {"blood": 7406821, "rust": 6484990}
+          ]
+        },
+        {
+          "name": "snap",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            2255695
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "adfc9e05be5bf75b89a68a0ec9cbd6f5b8ca471b1028e8bdb0f01b082711996c"
+          ],
+          "speedup": 0.8626,
+          "wins": 0,
+          "median_ms": {
+            "rust": 6.5458,
+            "blood": 7.5266
+          },
+          "pairs_ns": [
+            {"blood": 7800608, "rust": 6618707},
+            {"rust": 6581716, "blood": 7629779},
+            {"blood": 7496596, "rust": 6602296},
+            {"rust": 6560158, "blood": 7601936},
+            {"blood": 7547381, "rust": 6677457},
+            {"rust": 6502258, "blood": 7617686},
+            {"blood": 7505832, "rust": 6541338},
+            {"rust": 6414005, "blood": 7432874},
+            {"blood": 7470989, "rust": 6443784},
+            {"rust": 6392301, "blood": 7468055},
+            {"blood": 7485753, "rust": 6453717},
+            {"rust": 6550282, "blood": 7648834}
+          ]
+        }
+      ]
+    },
+    "bowtie2": {
+      "id": 161087149941,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "b2692678bec8ea0c7f39f73e3b02c6666454df86a3c8245b645d24ecc17f7e63",
+      "bytes": {
+        "rust": 933632,
+        "blood": 922320,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "bowtie2",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            476785
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "ab71286bdad64183d896d5624523b33f49db87fa10e3e8bc44f568ecc2898c11"
+          ],
+          "speedup": 0.9521,
+          "wins": 1,
+          "median_ms": {
+            "rust": 10.2739,
+            "blood": 10.8024
+          },
+          "pairs_ns": [
+            {"rust": 11525759, "blood": 11398650},
+            {"blood": 11037049, "rust": 10222969},
+            {"rust": 10324885, "blood": 10827997},
+            {"blood": 11173535, "rust": 10673046},
+            {"rust": 10804807, "blood": 11285872},
+            {"blood": 10776766, "rust": 10475469},
+            {"rust": 10609944, "blood": 10891045},
+            {"blood": 10561956, "rust": 9537007},
+            {"rust": 9568443, "blood": 10063997},
+            {"blood": 9974641, "rust": 9436583},
+            {"rust": 9305069, "blood": 9985862},
+            {"blood": 10202614, "rust": 9651697}
+          ]
+        },
+        {
+          "name": "bowtie2",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            476794
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bc373ef19a448ee1337dc6985641847c97f3e6a0a4f41db32a2e39bd972e3a20"
+          ],
+          "speedup": 0.949,
+          "wins": 1,
+          "median_ms": {
+            "rust": 9.4609,
+            "blood": 9.9976
+          },
+          "pairs_ns": [
+            {"blood": 10106179, "rust": 9602273},
+            {"rust": 9420067, "blood": 10035441},
+            {"blood": 9969224, "rust": 9450182},
+            {"rust": 9369360, "blood": 10026036},
+            {"blood": 10150781, "rust": 9609934},
+            {"rust": 9572958, "blood": 10188189},
+            {"blood": 9744171, "rust": 9280027},
+            {"rust": 9954464, "blood": 9948242},
+            {"blood": 9795498, "rust": 9458846},
+            {"rust": 9729014, "blood": 10145582},
+            {"blood": 9946870, "rust": 9328930},
+            {"rust": 9462982, "blood": 9781201}
+          ]
+        }
+      ]
+    },
+    "windowmasker": {
+      "id": 161087149961,
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "a0eda9c942bf5a0809583da450f32ad75b7e8482f326ae27151057d8b7249998",
+      "bytes": {
+        "rust": 593656,
+        "blood": 592376,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "windowmasker",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            35326
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "541c1ea906850de216c18fa7b6d37bd7fdc1b5e2a7fb422dfb1f0bae0f8b8e8d"
+          ],
+          "speedup": 0.9711,
+          "wins": 1,
+          "median_ms": {
+            "rust": 4.6894,
+            "blood": 4.8099
+          },
+          "pairs_ns": [
+            {"rust": 4852281, "blood": 4828715},
+            {"blood": 4803597, "rust": 4661593},
+            {"rust": 4616394, "blood": 4816196},
+            {"blood": 4838199, "rust": 4749556},
+            {"rust": 4722594, "blood": 4828024},
+            {"blood": 4794143, "rust": 4753210},
+            {"rust": 4718669, "blood": 4905391},
+            {"blood": 4826902, "rust": 4668743},
+            {"rust": 4605878, "blood": 4751648},
+            {"blood": 4786250, "rust": 4710056},
+            {"rust": 4631306, "blood": 4765629},
+            {"blood": 4789957, "rust": 4644977}
+          ]
+        },
+        {
+          "name": "windowmasker",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            35253
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "5b683950d1906ec6767c087f9475f1a636b2354b174bb21e3fa0a5cbe068b5d4"
+          ],
+          "speedup": 0.9772,
+          "wins": 2,
+          "median_ms": {
+            "rust": 4.6784,
+            "blood": 4.7998
+          },
+          "pairs_ns": [
+            {"blood": 4826532, "rust": 4667331},
+            {"rust": 4621902, "blood": 4727842},
+            {"blood": 4697107, "rust": 4714272},
+            {"rust": 4678318, "blood": 4814233},
+            {"blood": 4732790, "rust": 4678418},
+            {"rust": 4640000, "blood": 4750536},
+            {"blood": 4785279, "rust": 4640291},
+            {"rust": 4632999, "blood": 4908125},
+            {"blood": 4874475, "rust": 4734543},
+            {"rust": 4737897, "blood": 4818750},
+            {"blood": 4767692, "rust": 4740682},
+            {"rust": 5131713, "blood": 4831709}
+          ]
+        }
+      ]
+    },
+    "sga": {
+      "id": 161087150006,
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+      "bytes": {
+        "rust": 601728,
+        "blood": 594240,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "sga",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            329217
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "8ce5ef939d507b8a95992266cc24d8f2b8fc3deeca2b2ac69967ecfe0e43f0bc"
+          ],
+          "speedup": 0.9633,
+          "wins": 0,
+          "median_ms": {
+            "rust": 20.5633,
+            "blood": 21.3146
+          },
+          "pairs_ns": [
+            {"rust": 20917015, "blood": 21085179},
+            {"blood": 20957925, "rust": 20136491},
+            {"rust": 20204471, "blood": 20870813},
+            {"blood": 21188763, "rust": 20431272},
+            {"rust": 20569985, "blood": 21372997},
+            {"blood": 21370846, "rust": 20938610},
+            {"rust": 20556521, "blood": 21512643},
+            {"blood": 21751702, "rust": 20802571},
+            {"rust": 20846027, "blood": 21258329},
+            {"blood": 21186413, "rust": 20522758},
+            {"rust": 20324866, "blood": 21818179},
+            {"blood": 21640186, "rust": 20780257}
+          ]
+        },
+        {
+          "name": "sga",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            0,
+            329432
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "d069f3c331584659e48d61bb4db13f92e7b98c250c33e29e2b58469d2c5421a1"
+          ],
+          "speedup": 0.9717,
+          "wins": 0,
+          "median_ms": {
+            "rust": 20.3906,
+            "blood": 21.0059
+          },
+          "pairs_ns": [
+            {"blood": 20864785, "rust": 20293568},
+            {"rust": 20276805, "blood": 20835840},
+            {"blood": 21083597, "rust": 20456466},
+            {"rust": 20382107, "blood": 21307393},
+            {"blood": 20865133, "rust": 20474538},
+            {"rust": 20110041, "blood": 21213805},
+            {"blood": 21175882, "rust": 20580024},
+            {"rust": 20559595, "blood": 20990112},
+            {"blood": 21113307, "rust": 20399006},
+            {"rust": 20473005, "blood": 21021603},
+            {"blood": 20896050, "rust": 20302462},
+            {"rust": 20123100, "blood": 20859762}
+          ]
+        }
+      ]
+    },
+    "mummer": {
+      "id": 161087150016,
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "d5547d7130c3126266a1420d69cccd8f6c744658a6678841f73dea070be664ff",
+      "bytes": {
+        "rust": 938112,
+        "blood": 944720,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "mummer",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            2095473
+          ],
+          "sha256": [
+            "8f9567f205cb3b0a63bc49fe6bb51063793a0b045a1dfdbd5ce5b894bf6b0270"
+          ],
+          "speedup": 0.8998,
+          "wins": 0,
+          "median_ms": {
+            "rust": 48.8881,
+            "blood": 54.8118
+          },
+          "pairs_ns": [
+            {"rust": 52860732, "blood": 56724008},
+            {"blood": 55445446, "rust": 49731450},
+            {"rust": 48872619, "blood": 53534244},
+            {"blood": 53899764, "rust": 48413089},
+            {"rust": 49208224, "blood": 53785311},
+            {"blood": 54847498, "rust": 49651851},
+            {"rust": 48692379, "blood": 55781871},
+            {"blood": 59528352, "rust": 48893721},
+            {"rust": 48755915, "blood": 54776021},
+            {"blood": 71355984, "rust": 48882554},
+            {"rust": 48503605, "blood": 53803639},
+            {"blood": 53632312, "rust": 49417668}
+          ]
+        },
+        {
+          "name": "mummer",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "output_bytes": [
+            2095857
+          ],
+          "sha256": [
+            "9e07db2bcffbc678565900feced189237168301176bd6d7e4c74595a6587ff09"
+          ],
+          "speedup": 0.9011,
+          "wins": 0,
+          "median_ms": {
+            "rust": 48.7169,
+            "blood": 53.897
+          },
+          "pairs_ns": [
+            {"blood": 55143482, "rust": 49654775},
+            {"rust": 48679559, "blood": 54431222},
+            {"blood": 54624873, "rust": 48935985},
+            {"rust": 48745188, "blood": 53716608},
+            {"blood": 53825432, "rust": 48717997},
+            {"rust": 50088787, "blood": 53905442},
+            {"blood": 53888587, "rust": 48521091},
+            {"rust": 48715794, "blood": 53756999},
+            {"blood": 53794516, "rust": 48695333},
+            {"rust": 48549224, "blood": 53835266},
+            {"blood": 54243470, "rust": 48655113},
+            {"rust": 49309095, "blood": 55025145}
+          ]
+        }
+      ]
+    }
+  }
+}

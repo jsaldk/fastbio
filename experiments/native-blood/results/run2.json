@@ -1,0 +1,2536 @@
+{
+  "run": "https://github.com/jsaldk/fastbio/actions/runs/52096862527",
+  "commit": "d4b124aeb8215a3d6dafd7f8a6c43da5e0930a8d",
+  "jobs": {
+    "standalone": {
+      "id": 161088426023,
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "sizes_edges": 128,
+      "sizes": [
+        {
+          "case": "short",
+          "input_sha256": "3e7082880f89c81859363121b33ea300ad59f7e3951133023aafd7ea2f9fcf13",
+          "output_sha256": "979d63179c87a33006455794cd4efd9428ac14d737b2a8e73fb74925816f4a8b",
+          "speedup": 1.1753,
+          "wins": 12,
+          "median_ms": {
+            "rust": 18.814,
+            "blood": 16.0165
+          },
+          "pairs_ns": [
+            {"blood": 18391134, "rust": 20695593, "packed": 16393528},
+            {"blood": 15965213, "packed": 16407330, "rust": 19451250},
+            {"rust": 19627536, "blood": 16712032, "packed": 15562730},
+            {"rust": 18916411, "packed": 15931643, "blood": 16370467},
+            {"packed": 16002047, "blood": 15594416, "rust": 18809714},
+            {"packed": 16111469, "rust": 18818261, "blood": 16298772},
+            {"blood": 15861881, "rust": 18943919, "packed": 15982696},
+            {"blood": 16338502, "packed": 16406593, "rust": 18323589},
+            {"rust": 18335825, "blood": 16067804, "packed": 15580891},
+            {"rust": 18012596, "packed": 14987815, "blood": 14667468},
+            {"packed": 15335752, "blood": 15185580, "rust": 17859973},
+            {"packed": 15234632, "rust": 18590023, "blood": 14649606}
+          ],
+          "vs_packed": 1.0059
+        },
+        {
+          "case": "medium",
+          "input_sha256": "832e478743c54b049e81a7f68182cda6c7d84d1e29a0b9501ec8236d129ad883",
+          "output_sha256": "0b9f4b7bb3e44d7ef85ace35efc57c5831613ae6fd448cb65593180a01a1f658",
+          "speedup": 1.2035,
+          "wins": 12,
+          "median_ms": {
+            "rust": 7.3421,
+            "blood": 6.0704
+          },
+          "pairs_ns": [
+            {"blood": 6952603, "rust": 7910586, "packed": 7020697},
+            {"blood": 6396637, "packed": 6817396, "rust": 7359592},
+            {"rust": 7325683, "blood": 6134927, "packed": 6606253},
+            {"rust": 7257883, "packed": 6541730, "blood": 6031891},
+            {"packed": 6684634, "blood": 5926401, "rust": 7335489},
+            {"packed": 6592005, "rust": 7214378, "blood": 5992842},
+            {"blood": 6014263, "rust": 7398868, "packed": 6669912},
+            {"blood": 6035786, "packed": 6533867, "rust": 7247753},
+            {"rust": 7523878, "blood": 6142762, "packed": 6807169},
+            {"rust": 7579691, "packed": 6955273, "blood": 6320727},
+            {"packed": 6783091, "blood": 6105022, "rust": 7348679},
+            {"packed": 6600448, "rust": 7263337, "blood": 5874830}
+          ],
+          "vs_packed": 1.1002
+        },
+        {
+          "case": "wrapped",
+          "input_sha256": "e77725929ec71143094a452ab42ea783b970226061546a5b27dc6de2b1c49303",
+          "output_sha256": "54f82efb01ba3be240bc50d7e8fb92d7c79633d0d20bf1767c0bca7e27e53996",
+          "speedup": 1.0427,
+          "wins": 12,
+          "median_ms": {
+            "rust": 8.7908,
+            "blood": 8.4675
+          },
+          "pairs_ns": [
+            {"blood": 9073020, "rust": 9351634, "packed": 8902802},
+            {"blood": 8966015, "packed": 8882831, "rust": 9284303},
+            {"rust": 9188435, "blood": 8829004, "packed": 8572102},
+            {"rust": 9083865, "packed": 8472135, "blood": 8639691},
+            {"packed": 8466853, "blood": 8519002, "rust": 8816970},
+            {"packed": 8272480, "rust": 8764625, "blood": 8345790},
+            {"blood": 8178791, "rust": 8558916, "packed": 7715536},
+            {"blood": 8147922, "packed": 7990525, "rust": 8587986},
+            {"rust": 8662312, "blood": 8225673, "packed": 8102746},
+            {"rust": 8896751, "packed": 8324035, "blood": 8518810},
+            {"packed": 8311792, "blood": 8316122, "rust": 8632309},
+            {"packed": 8157985, "rust": 8762145, "blood": 8416116}
+          ],
+          "vs_packed": 0.981
+        },
+        {
+          "case": "long",
+          "input_sha256": "0f0cff467931636900326c36d207641c7a3d8cea08b7f3b9f5566d5366e8c98b",
+          "output_sha256": "739894e29b5673ddd1b830a962d72ebbf1c94a3bd699289f8ac072632960ae6f",
+          "speedup": 1.05,
+          "wins": 11,
+          "median_ms": {
+            "rust": 4.1569,
+            "blood": 3.9529
+          },
+          "pairs_ns": [
+            {"blood": 4744708, "rust": 4483321, "packed": 4526193},
+            {"blood": 4198069, "packed": 4361490, "rust": 4233143},
+            {"rust": 4250297, "blood": 4191428, "packed": 4344300},
+            {"rust": 4195915, "packed": 4243478, "blood": 4070517},
+            {"packed": 4220315, "blood": 3886411, "rust": 4161940},
+            {"packed": 4194758, "rust": 4130181, "blood": 3841679},
+            {"blood": 3792633, "rust": 4081945, "packed": 4087262},
+            {"blood": 3718911, "packed": 3986324, "rust": 4063934},
+            {"rust": 4094528, "blood": 3783170, "packed": 4013335},
+            {"rust": 4109390, "packed": 4134526, "blood": 3870656},
+            {"packed": 4106401, "blood": 4025862, "rust": 4180391},
+            {"packed": 4195217, "rust": 4151827, "blood": 4019439}
+          ],
+          "vs_packed": 1.0523
+        }
+      ],
+      "batches": [
+        {
+          "name": "bowtie2",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 0.9961,
+            "wins": 4,
+            "median_ms": {
+              "rust": 1.0127,
+              "blood": 1.0151
+            },
+            "pairs_ns": [
+              {"blood": 1010483, "rust": 1040512},
+              {"rust": 1032541, "blood": 1047315},
+              {"blood": 1012234, "rust": 1003715},
+              {"rust": 995608, "blood": 1011182},
+              {"blood": 1020079, "rust": 997255},
+              {"rust": 1012251, "blood": 1013369},
+              {"blood": 1031900, "rust": 992841},
+              {"rust": 1045906, "blood": 1016016},
+              {"blood": 1008846, "rust": 1028354},
+              {"rust": 1013205, "blood": 1014133},
+              {"blood": 1025545, "rust": 1051237},
+              {"rust": 1010497, "blood": 1017286}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0161,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.3396,
+              "blood": 5.2477
+            },
+            "pairs_ns": [
+              {"blood": 5348597, "rust": 5424581},
+              {"rust": 5451878, "blood": 5326636},
+              {"blood": 5261512, "rust": 5291289},
+              {"rust": 5306076, "blood": 5233962},
+              {"blood": 5190524, "rust": 5354832},
+              {"rust": 5367004, "blood": 5336245},
+              {"blood": 5208905, "rust": 5324282},
+              {"rust": 5370872, "blood": 5295468},
+              {"blood": 5222635, "rust": 5316817},
+              {"rust": 5265574, "blood": 5166849},
+              {"blood": 5316937, "rust": 5383430},
+              {"rust": 5272008, "blood": 5131983}
+            ]
+          }
+        },
+        {
+          "name": "bowtie2",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.6086,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.2673,
+              "blood": 3.2743
+            },
+            "pairs_ns": [
+              {"blood": 3314866, "rust": 5280808},
+              {"rust": 5270248, "blood": 3273878},
+              {"blood": 3285346, "rust": 5254285},
+              {"rust": 5270027, "blood": 3256399},
+              {"blood": 3263845, "rust": 5272904},
+              {"rust": 5345645, "blood": 3322281},
+              {"blood": 3268207, "rust": 5234923},
+              {"rust": 5230450, "blood": 3274719},
+              {"blood": 3270836, "rust": 5259956},
+              {"rust": 5329017, "blood": 3298419},
+              {"blood": 3269596, "rust": 5264547},
+              {"rust": 5262475, "blood": 3296808}
+            ]
+          },
+          "wall": {
+            "speedup": 1.2498,
+            "wins": 12,
+            "median_ms": {
+              "rust": 10.4788,
+              "blood": 8.3981
+            },
+            "pairs_ns": [
+              {"blood": 8561210, "rust": 10708436},
+              {"rust": 10470610, "blood": 8426444},
+              {"blood": 8407845, "rust": 10502269},
+              {"rust": 10423050, "blood": 8214715},
+              {"blood": 8177851, "rust": 10377604},
+              {"rust": 10531305, "blood": 8361941},
+              {"blood": 8246705, "rust": 10327374},
+              {"rust": 10414776, "blood": 8456689},
+              {"blood": 8383889, "rust": 10417463},
+              {"rust": 10495412, "blood": 8406784},
+              {"blood": 8389491, "rust": 10487044},
+              {"rust": 10509015, "blood": 8410076}
+            ]
+          }
+        },
+        {
+          "name": "bowtie2",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 2.3423,
+            "wins": 12,
+            "median_ms": {
+              "rust": 7.6522,
+              "blood": 3.2594
+            },
+            "pairs_ns": [
+              {"blood": 3322335, "rust": 7594496},
+              {"rust": 7771922, "blood": 3260336},
+              {"blood": 3279556, "rust": 7654885},
+              {"rust": 7648795, "blood": 3267185},
+              {"blood": 3225325, "rust": 7558393},
+              {"rust": 7670092, "blood": 3250323},
+              {"blood": 3241137, "rust": 7652922},
+              {"rust": 7633986, "blood": 3282743},
+              {"blood": 3234555, "rust": 7697436},
+              {"rust": 7724482, "blood": 3253125},
+              {"blood": 3258368, "rust": 7616186},
+              {"rust": 7651490, "blood": 3292538}
+            ]
+          },
+          "wall": {
+            "speedup": 1.4861,
+            "wins": 12,
+            "median_ms": {
+              "rust": 14.286,
+              "blood": 9.5591
+            },
+            "pairs_ns": [
+              {"blood": 9795690, "rust": 14102409},
+              {"rust": 14315324, "blood": 9821934},
+              {"blood": 9474257, "rust": 14277096},
+              {"rust": 14460371, "blood": 9670235},
+              {"blood": 9538875, "rust": 14093812},
+              {"rust": 14377062, "blood": 9696949},
+              {"blood": 9579332, "rust": 14186806},
+              {"rust": 14320311, "blood": 9637372},
+              {"blood": 9532418, "rust": 14294951},
+              {"rust": 14390332, "blood": 9510533},
+              {"blood": 9380076, "rust": 14072389},
+              {"rust": 14043581, "blood": 9449189}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 1.0272,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.0441,
+              "blood": 1.0171
+            },
+            "pairs_ns": [
+              {"blood": 1023823, "rust": 1055477},
+              {"rust": 1042442, "blood": 1028023},
+              {"blood": 1036769, "rust": 1046136},
+              {"rust": 1066301, "blood": 1013303},
+              {"blood": 1006768, "rust": 1042315},
+              {"rust": 1047055, "blood": 1029450},
+              {"blood": 1009970, "rust": 1041208},
+              {"rust": 1039373, "blood": 1009604},
+              {"blood": 1020813, "rust": 1046237},
+              {"rust": 1034967, "blood": 1013337},
+              {"blood": 1040824, "rust": 1045668},
+              {"rust": 1041844, "blood": 1007656}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0207,
+            "wins": 12,
+            "median_ms": {
+              "rust": 5.3852,
+              "blood": 5.2854
+            },
+            "pairs_ns": [
+              {"blood": 5370103, "rust": 5427817},
+              {"rust": 5447296, "blood": 5411577},
+              {"blood": 5314850, "rust": 5343173},
+              {"rust": 5520338, "blood": 5300935},
+              {"blood": 5229222, "rust": 5351355},
+              {"rust": 5536256, "blood": 5190000},
+              {"blood": 5240413, "rust": 5338951},
+              {"rust": 5369085, "blood": 5311292},
+              {"blood": 5217385, "rust": 5381670},
+              {"rust": 5388736, "blood": 5269845},
+              {"blood": 5350074, "rust": 5377746},
+              {"rust": 5399109, "blood": 5247929}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.5653,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.2469,
+              "blood": 2.0667
+            },
+            "pairs_ns": [
+              {"blood": 2071485, "rust": 3311652},
+              {"rust": 3238129, "blood": 2066445},
+              {"blood": 2129101, "rust": 3219534},
+              {"rust": 3258160, "blood": 2055082},
+              {"blood": 2054458, "rust": 3293169},
+              {"rust": 3218593, "blood": 2061230},
+              {"blood": 2078546, "rust": 3248074},
+              {"rust": 3231819, "blood": 2066850},
+              {"blood": 2066608, "rust": 3270684},
+              {"rust": 3229681, "blood": 2071839},
+              {"blood": 2139149, "rust": 3253459},
+              {"rust": 3245757, "blood": 2056437}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1814,
+            "wins": 11,
+            "median_ms": {
+              "rust": 7.9839,
+              "blood": 6.7646
+            },
+            "pairs_ns": [
+              {"blood": 6863842, "rust": 8130335},
+              {"rust": 8057151, "blood": 8523927},
+              {"blood": 6717253, "rust": 7915347},
+              {"rust": 7966203, "blood": 6651958},
+              {"blood": 6625713, "rust": 7991760},
+              {"rust": 7871526, "blood": 6715784},
+              {"blood": 6693286, "rust": 8071206},
+              {"rust": 7960968, "blood": 6787010},
+              {"blood": 6755053, "rust": 8039403},
+              {"rust": 7974679, "blood": 6774240},
+              {"blood": 6899001, "rust": 7976047},
+              {"rust": 8103441, "blood": 6796992}
+            ]
+          }
+        },
+        {
+          "name": "blastmask",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.4881,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.3193,
+              "blood": 2.2256
+            },
+            "pairs_ns": [
+              {"blood": 2310927, "rust": 3330306},
+              {"rust": 3345664, "blood": 2319957},
+              {"blood": 2297341, "rust": 3331055},
+              {"rust": 3340252, "blood": 2235762},
+              {"blood": 2204992, "rust": 3279607},
+              {"rust": 3322374, "blood": 2229902},
+              {"blood": 2217764, "rust": 3373246},
+              {"rust": 3275367, "blood": 2199804},
+              {"blood": 2221373, "rust": 3316182},
+              {"rust": 3277408, "blood": 2219301},
+              {"blood": 2211580, "rust": 3308608},
+              {"rust": 3286623, "blood": 2229737}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1652,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.4723,
+              "blood": 7.2453
+            },
+            "pairs_ns": [
+              {"blood": 7536033, "rust": 8807526},
+              {"rust": 8938683, "blood": 7770438},
+              {"blood": 7758342, "rust": 8541419},
+              {"rust": 8661194, "blood": 7434239},
+              {"blood": 7241198, "rust": 8438349},
+              {"rust": 8506335, "blood": 7171737},
+              {"blood": 7330529, "rust": 8535549},
+              {"rust": 8320783, "blood": 7175392},
+              {"blood": 7249486, "rust": 8422751},
+              {"rust": 8396530, "blood": 7117609},
+              {"blood": 7116985, "rust": 8346883},
+              {"rust": 8409036, "blood": 7141847}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.1345,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.1726,
+              "blood": 1.0315
+            },
+            "pairs_ns": [
+              {"blood": 1047736, "rust": 1178110},
+              {"rust": 1184603, "blood": 1015517},
+              {"blood": 1019682, "rust": 1173022},
+              {"rust": 1180512, "blood": 1030833},
+              {"blood": 1018576, "rust": 1172266},
+              {"rust": 1159905, "blood": 1056115},
+              {"blood": 1046200, "rust": 1186100},
+              {"rust": 1140612, "blood": 1039847},
+              {"blood": 1031012, "rust": 1193018},
+              {"rust": 1169945, "blood": 1037599},
+              {"blood": 1013784, "rust": 1150992},
+              {"rust": 1161226, "blood": 1032039}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0331,
+            "wins": 11,
+            "median_ms": {
+              "rust": 5.4701,
+              "blood": 5.2973
+            },
+            "pairs_ns": [
+              {"blood": 5492446, "rust": 5438692},
+              {"rust": 5582874, "blood": 5310507},
+              {"blood": 5283998, "rust": 5581471},
+              {"rust": 5529141, "blood": 5276998},
+              {"blood": 5278211, "rust": 5418803},
+              {"rust": 5474511, "blood": 5362173},
+              {"blood": 5350493, "rust": 5463032},
+              {"rust": 5479301, "blood": 5255750},
+              {"blood": 5202169, "rust": 5556736},
+              {"rust": 5423397, "blood": 5312092},
+              {"blood": 5208257, "rust": 5402817},
+              {"rust": 5465741, "blood": 5312666}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.8286,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.0268,
+              "blood": 3.2833
+            },
+            "pairs_ns": [
+              {"blood": 4578256, "rust": 6296748},
+              {"rust": 6111946, "blood": 3332896},
+              {"blood": 3325086, "rust": 6042029},
+              {"rust": 6027785, "blood": 3292394},
+              {"blood": 3280426, "rust": 6092587},
+              {"rust": 5974274, "blood": 3251652},
+              {"blood": 3256611, "rust": 6025754},
+              {"rust": 5991309, "blood": 3283628},
+              {"blood": 3308644, "rust": 5991240},
+              {"rust": 5977908, "blood": 3273032},
+              {"blood": 3282996, "rust": 6111512},
+              {"rust": 5986399, "blood": 3282488}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3313,
+            "wins": 12,
+            "median_ms": {
+              "rust": 11.1732,
+              "blood": 8.3716
+            },
+            "pairs_ns": [
+              {"blood": 10961285, "rust": 12664023},
+              {"rust": 11251448, "blood": 8527232},
+              {"blood": 8366753, "rust": 11134053},
+              {"rust": 11167713, "blood": 8288116},
+              {"blood": 8254532, "rust": 11139401},
+              {"rust": 11029300, "blood": 8329921},
+              {"blood": 8261596, "rust": 11038595},
+              {"rust": 11232364, "blood": 8447747},
+              {"blood": 8376432, "rust": 11155784},
+              {"rust": 11208643, "blood": 8326039},
+              {"blood": 8404619, "rust": 11395370},
+              {"rust": 11178643, "blood": 8423919}
+            ]
+          }
+        },
+        {
+          "name": "trimmomatic",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 3.0938,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.9102,
+              "blood": 3.2045
+            },
+            "pairs_ns": [
+              {"blood": 3156991, "rust": 9844148},
+              {"rust": 9931251, "blood": 3193576},
+              {"blood": 3164724, "rust": 9889092},
+              {"rust": 9823792, "blood": 3262937},
+              {"blood": 3202967, "rust": 9952976},
+              {"rust": 9883209, "blood": 3295533},
+              {"blood": 3202281, "rust": 9934877},
+              {"rust": 10053641, "blood": 3253147},
+              {"blood": 3221632, "rust": 9943838},
+              {"rust": 9830903, "blood": 3174065},
+              {"blood": 3206071, "rust": 9876926},
+              {"rust": 9998208, "blood": 3267473}
+            ]
+          },
+          "wall": {
+            "speedup": 1.7524,
+            "wins": 12,
+            "median_ms": {
+              "rust": 16.4299,
+              "blood": 9.334
+            },
+            "pairs_ns": [
+              {"blood": 9265208, "rust": 16262883},
+              {"rust": 16341501, "blood": 9336352},
+              {"blood": 9157426, "rust": 16435442},
+              {"rust": 16424376, "blood": 9485539},
+              {"blood": 9331702, "rust": 16667636},
+              {"rust": 16523209, "blood": 9605346},
+              {"blood": 9439478, "rust": 16566550},
+              {"rust": 16586309, "blood": 9503644},
+              {"blood": 9237238, "rust": 16207305},
+              {"rust": 16121160, "blood": 9170484},
+              {"blood": 9242933, "rust": 15910593},
+              {"rust": 16610430, "blood": 9567609}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 1.0146,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.0476,
+              "blood": 1.0255
+            },
+            "pairs_ns": [
+              {"blood": 1044197, "rust": 1045306},
+              {"rust": 1053072, "blood": 1046676},
+              {"blood": 1002135, "rust": 1053746},
+              {"rust": 1075754, "blood": 1005000},
+              {"blood": 1040570, "rust": 1053803},
+              {"rust": 1034364, "blood": 1017768},
+              {"blood": 1024586, "rust": 1035955},
+              {"rust": 1045114, "blood": 1026451},
+              {"blood": 1032335, "rust": 1045640},
+              {"rust": 1061158, "blood": 1031640},
+              {"blood": 1012568, "rust": 1049466},
+              {"rust": 1026595, "blood": 1015440}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0112,
+            "wins": 9,
+            "median_ms": {
+              "rust": 5.3109,
+              "blood": 5.264
+            },
+            "pairs_ns": [
+              {"blood": 5473681, "rust": 5541061},
+              {"rust": 5351849, "blood": 5379778},
+              {"blood": 5296403, "rust": 5290129},
+              {"rust": 5309415, "blood": 5208957},
+              {"blood": 5411941, "rust": 5288761},
+              {"rust": 5312460, "blood": 5259190},
+              {"blood": 5189215, "rust": 5290649},
+              {"rust": 5316676, "blood": 5273542},
+              {"blood": 5263930, "rust": 5330148},
+              {"rust": 5300390, "blood": 5264115},
+              {"blood": 5109707, "rust": 5323320},
+              {"rust": 5305303, "blood": 5138131}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.5741,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.2961,
+              "blood": 2.0654
+            },
+            "pairs_ns": [
+              {"blood": 2156195, "rust": 3307322},
+              {"rust": 3294041, "blood": 2064970},
+              {"blood": 2093192, "rust": 3295270},
+              {"rust": 3296834, "blood": 2121718},
+              {"blood": 2116911, "rust": 3327180},
+              {"rust": 3298880, "blood": 2065123},
+              {"blood": 2053115, "rust": 3310011},
+              {"rust": 3301781, "blood": 2065770},
+              {"blood": 2058632, "rust": 3235973},
+              {"rust": 3213748, "blood": 2087071},
+              {"blood": 2051261, "rust": 3229521},
+              {"rust": 3244716, "blood": 2061467}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1845,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.0559,
+              "blood": 6.7726
+            },
+            "pairs_ns": [
+              {"blood": 7099297, "rust": 8146270},
+              {"rust": 8250164, "blood": 6768532},
+              {"blood": 6876210, "rust": 8101388},
+              {"rust": 8097175, "blood": 6881099},
+              {"blood": 6944910, "rust": 8202400},
+              {"rust": 8048760, "blood": 6719066},
+              {"blood": 6751847, "rust": 8063011},
+              {"rust": 7928397, "blood": 6571477},
+              {"blood": 6776586, "rust": 8041148},
+              {"rust": 7887875, "blood": 6815625},
+              {"blood": 6619405, "rust": 7903590},
+              {"rust": 7888540, "blood": 6671772}
+            ]
+          }
+        },
+        {
+          "name": "windowmasker",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.4926,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.3261,
+              "blood": 2.2301
+            },
+            "pairs_ns": [
+              {"blood": 2252526, "rust": 3334227},
+              {"rust": 3307778, "blood": 2231324},
+              {"blood": 2276958, "rust": 3312129},
+              {"rust": 3328971, "blood": 2269768},
+              {"blood": 2219113, "rust": 3326755},
+              {"rust": 3314172, "blood": 2183739},
+              {"blood": 2186245, "rust": 3321795},
+              {"rust": 3343465, "blood": 2235179},
+              {"blood": 2188171, "rust": 3341699},
+              {"rust": 3332463, "blood": 2270603},
+              {"blood": 2196259, "rust": 3325473},
+              {"rust": 3319613, "blood": 2228810}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1526,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.4425,
+              "blood": 7.2917
+            },
+            "pairs_ns": [
+              {"blood": 7375893, "rust": 8502915},
+              {"rust": 8483729, "blood": 7447098},
+              {"blood": 7437471, "rust": 8570488},
+              {"rust": 8625416, "blood": 8274055},
+              {"blood": 7326029, "rust": 8436026},
+              {"rust": 8311113, "blood": 7103325},
+              {"blood": 7126902, "rust": 8360199},
+              {"rust": 8228048, "blood": 7196685},
+              {"blood": 7040352, "rust": 8448988},
+              {"rust": 8522513, "blood": 7318889},
+              {"blood": 7066054, "rust": 8333530},
+              {"rust": 8363760, "blood": 7264600}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "small",
+          "input_sha256": "cf132443f99c3ee7e6d998804807bbd18c8bad9899f4bdd0da41e06c1f61650a",
+          "output_sha256": "43446bfd4f5116d9a57708f5e62c54b2f6ed00403ad9d3184686e2f884148338",
+          "inner": {
+            "speedup": 1.0345,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.0483,
+              "blood": 1.0166
+            },
+            "pairs_ns": [
+              {"blood": 1011953, "rust": 1052976},
+              {"rust": 1043512, "blood": 1031806},
+              {"blood": 1016234, "rust": 1053253},
+              {"rust": 1064612, "blood": 1016981},
+              {"blood": 1029498, "rust": 1069518},
+              {"rust": 1046387, "blood": 1013392},
+              {"blood": 1005495, "rust": 1051892},
+              {"rust": 1044766, "blood": 1007323},
+              {"blood": 1017167, "rust": 1040999},
+              {"rust": 1045028, "blood": 1013592},
+              {"blood": 1036208, "rust": 1042634},
+              {"rust": 1050187, "blood": 1038898}
+            ]
+          },
+          "wall": {
+            "speedup": 1.0111,
+            "wins": 10,
+            "median_ms": {
+              "rust": 5.3322,
+              "blood": 5.2834
+            },
+            "pairs_ns": [
+              {"blood": 5291403, "rust": 5356611},
+              {"rust": 5325583, "blood": 5327171},
+              {"blood": 5291110, "rust": 5334610},
+              {"rust": 5461206, "blood": 5228171},
+              {"blood": 5245582, "rust": 5300416},
+              {"rust": 5474117, "blood": 5393605},
+              {"blood": 5203873, "rust": 5393032},
+              {"rust": 5329730, "blood": 5267434},
+              {"blood": 5286264, "rust": 5230029},
+              {"rust": 5312442, "blood": 5250962},
+              {"blood": 5280440, "rust": 5284107},
+              {"rust": 5371912, "blood": 5325264}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "mixed",
+          "input_sha256": "6f70cd2c69dfddd3eb1d9930999ad32b56b712b164d7884fe244ef44003a426f",
+          "output_sha256": "f0633881b684c89455302afbfa10014ce44cb8e287061f1b49dcc2437654a53a",
+          "inner": {
+            "speedup": 1.5654,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.2506,
+              "blood": 2.0757
+            },
+            "pairs_ns": [
+              {"blood": 2093611, "rust": 3260631},
+              {"rust": 3233245, "blood": 2079709},
+              {"blood": 2052986, "rust": 3255617},
+              {"rust": 3269797, "blood": 2085657},
+              {"blood": 2097308, "rust": 3229104},
+              {"rust": 3219832, "blood": 2044842},
+              {"blood": 2063875, "rust": 3292921},
+              {"rust": 3221955, "blood": 2068031},
+              {"blood": 2092865, "rust": 3270017},
+              {"rust": 3254442, "blood": 2075539},
+              {"blood": 2057559, "rust": 3223842},
+              {"rust": 3246673, "blood": 2075916}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1862,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.0263,
+              "blood": 6.7897
+            },
+            "pairs_ns": [
+              {"blood": 6872863, "rust": 8084092},
+              {"rust": 8057842, "blood": 6793149},
+              {"blood": 6635539, "rust": 8024874},
+              {"rust": 8027789, "blood": 6750289},
+              {"blood": 6733556, "rust": 7834869},
+              {"rust": 7937483, "blood": 6620850},
+              {"blood": 6667549, "rust": 7951928},
+              {"rust": 7957025, "blood": 6851850},
+              {"blood": 6868941, "rust": 8147749},
+              {"rust": 8045559, "blood": 6884923},
+              {"blood": 6786259, "rust": 8073559},
+              {"rust": 7989877, "blood": 6799480}
+            ]
+          }
+        },
+        {
+          "name": "gffread",
+          "case": "wide",
+          "input_sha256": "870c9fb960b4506404feea74c3c96d93eea78448f8c2dce1a799ff1ea6a95cc6",
+          "output_sha256": "281b24908ea77cef360f661cb9dd6afe94bd9c566eb8024c891119e38bac55ed",
+          "inner": {
+            "speedup": 1.4944,
+            "wins": 12,
+            "median_ms": {
+              "rust": 3.365,
+              "blood": 2.269
+            },
+            "pairs_ns": [
+              {"blood": 2294927, "rust": 3482151},
+              {"rust": 3329965, "blood": 2253202},
+              {"blood": 2260299, "rust": 3374298},
+              {"rust": 3311515, "blood": 2277604},
+              {"blood": 2235932, "rust": 3361743},
+              {"rust": 3413735, "blood": 2282059},
+              {"blood": 2329020, "rust": 3400544},
+              {"rust": 3379028, "blood": 2238680},
+              {"blood": 2278014, "rust": 3343874},
+              {"rust": 3359664, "blood": 2279526},
+              {"blood": 2221943, "rust": 3352677},
+              {"rust": 3368171, "blood": 2212742}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1626,
+            "wins": 12,
+            "median_ms": {
+              "rust": 8.761,
+              "blood": 7.5169
+            },
+            "pairs_ns": [
+              {"blood": 7781358, "rust": 9088772},
+              {"rust": 8808477, "blood": 7751135},
+              {"blood": 7551226, "rust": 8739834},
+              {"rust": 8642432, "blood": 7441275},
+              {"blood": 7467381, "rust": 8790319},
+              {"rust": 8810256, "blood": 7631439},
+              {"blood": 7600203, "rust": 8894058},
+              {"rust": 8754983, "blood": 7561999},
+              {"blood": 7482633, "rust": 8707574},
+              {"rust": 8766985, "blood": 7427967},
+              {"blood": 7412165, "rust": 8549096},
+              {"rust": 8583232, "blood": 7074207}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.7497,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.8038,
+              "blood": 1.0288
+            },
+            "pairs_ns": [
+              {"blood": 1006524, "rust": 1929518},
+              {"rust": 1950100, "blood": 1012720},
+              {"blood": 1040464, "rust": 1813006},
+              {"rust": 1703557, "blood": 1028842},
+              {"blood": 1036034, "rust": 1925950},
+              {"rust": 1933852, "blood": 1018801},
+              {"blood": 1020819, "rust": 1791427},
+              {"rust": 1886336, "blood": 1031715},
+              {"blood": 1028750, "rust": 1794668},
+              {"rust": 1757453, "blood": 1034550},
+              {"blood": 1018004, "rust": 1716510},
+              {"rust": 1730356, "blood": 1034027}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1581,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.0168,
+              "blood": 5.2084
+            },
+            "pairs_ns": [
+              {"blood": 5148425, "rust": 6196927},
+              {"rust": 6203337, "blood": 5189687},
+              {"blood": 5262301, "rust": 5956377},
+              {"rust": 5977341, "blood": 5345901},
+              {"blood": 5233693, "rust": 6082407},
+              {"rust": 6186465, "blood": 5262879},
+              {"blood": 5105345, "rust": 6028164},
+              {"rust": 6081699, "blood": 5213405},
+              {"blood": 5174040, "rust": 5951793},
+              {"rust": 5890887, "blood": 5186792},
+              {"blood": 5221090, "rust": 5985338},
+              {"rust": 6005443, "blood": 5203434}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.4113,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.6488,
+              "blood": 3.2974
+            },
+            "pairs_ns": [
+              {"blood": 3303134, "rust": 4603594},
+              {"rust": 4666150, "blood": 3312619},
+              {"blood": 3296009, "rust": 4668091},
+              {"rust": 4709934, "blood": 3331022},
+              {"blood": 3319399, "rust": 4721563},
+              {"rust": 4631485, "blood": 3256437},
+              {"blood": 3288272, "rust": 4621811},
+              {"rust": 4575307, "blood": 3284800},
+              {"blood": 3297254, "rust": 4615233},
+              {"rust": 4671890, "blood": 3297500},
+              {"blood": 3251840, "rust": 4619416},
+              {"rust": 4672734, "blood": 3336908}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1703,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.7843,
+              "blood": 8.3983
+            },
+            "pairs_ns": [
+              {"blood": 8445529, "rust": 9870293},
+              {"rust": 9898415, "blood": 8437748},
+              {"blood": 8402820, "rust": 9797637},
+              {"rust": 9882325, "blood": 8442946},
+              {"blood": 8342885, "rust": 9973815},
+              {"rust": 9733992, "blood": 8276845},
+              {"blood": 8310542, "rust": 9725708},
+              {"rust": 9698709, "blood": 8305651},
+              {"blood": 8393863, "rust": 9659663},
+              {"rust": 9729566, "blood": 8410711},
+              {"blood": 8211243, "rust": 9771005},
+              {"rust": 9851278, "blood": 8417024}
+            ]
+          }
+        },
+        {
+          "name": "ufasta",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 1.9701,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.223,
+              "blood": 3.1656
+            },
+            "pairs_ns": [
+              {"blood": 3188166, "rust": 6220632},
+              {"rust": 6219579, "blood": 3129976},
+              {"blood": 3417048, "rust": 6219405},
+              {"rust": 6278715, "blood": 3244054},
+              {"blood": 3150095, "rust": 6233953},
+              {"rust": 6246189, "blood": 3160523},
+              {"blood": 3168724, "rust": 6224789},
+              {"rust": 6231267, "blood": 3162464},
+              {"blood": 3114614, "rust": 6197973},
+              {"rust": 6185883, "blood": 3140226},
+              {"blood": 3224177, "rust": 6221265},
+              {"rust": 6361723, "blood": 3172918}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3497,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.4154,
+              "blood": 9.2223
+            },
+            "pairs_ns": [
+              {"blood": 9294397, "rust": 12425561},
+              {"rust": 12382490, "blood": 9099761},
+              {"blood": 9310050, "rust": 12251323},
+              {"rust": 12647688, "blood": 9560301},
+              {"blood": 9028085, "rust": 12488700},
+              {"rust": 12476041, "blood": 9268194},
+              {"blood": 9176348, "rust": 12405334},
+              {"rust": 12479579, "blood": 9067225},
+              {"blood": 8962834, "rust": 12286382},
+              {"rust": 12324187, "blood": 9049431},
+              {"blood": 9361998, "rust": 12342395},
+              {"rust": 12528726, "blood": 9298020}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.7247,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.776,
+              "blood": 1.0307
+            },
+            "pairs_ns": [
+              {"blood": 1046188, "rust": 1803873},
+              {"rust": 1803194, "blood": 1029219},
+              {"blood": 1034482, "rust": 1784643},
+              {"rust": 1760972, "blood": 1034081},
+              {"blood": 1042257, "rust": 1942596},
+              {"rust": 1754531, "blood": 1002434},
+              {"blood": 1030437, "rust": 1715661},
+              {"rust": 1767283, "blood": 1039088},
+              {"blood": 1020050, "rust": 1787893},
+              {"rust": 1916694, "blood": 1022980},
+              {"blood": 1030891, "rust": 1756212},
+              {"rust": 1733015, "blood": 1015019}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1503,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.0805,
+              "blood": 5.2477
+            },
+            "pairs_ns": [
+              {"blood": 5406770, "rust": 6175249},
+              {"rust": 6172171, "blood": 5409751},
+              {"blood": 5251893, "rust": 6158249},
+              {"rust": 6113776, "blood": 5343506},
+              {"blood": 5243476, "rust": 6212831},
+              {"rust": 5934225, "blood": 5156747},
+              {"blood": 5292696, "rust": 5965199},
+              {"rust": 6063512, "blood": 5230664},
+              {"blood": 5141473, "rust": 6043232},
+              {"rust": 6097445, "blood": 5201875},
+              {"blood": 5299410, "rust": 6006018},
+              {"rust": 5944139, "blood": 5169426}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.4086,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.6604,
+              "blood": 3.2975
+            },
+            "pairs_ns": [
+              {"blood": 3322978, "rust": 4701759},
+              {"rust": 4603077, "blood": 3271728},
+              {"blood": 3307263, "rust": 4670448},
+              {"rust": 4616547, "blood": 3344633},
+              {"blood": 3290335, "rust": 4723117},
+              {"rust": 4665425, "blood": 3270359},
+              {"blood": 3369685, "rust": 4716766},
+              {"rust": 4616257, "blood": 3273480},
+              {"blood": 3304638, "rust": 4635929},
+              {"rust": 4610690, "blood": 3281622},
+              {"blood": 3271433, "rust": 4730257},
+              {"rust": 4655439, "blood": 3323278}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1732,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.9021,
+              "blood": 8.4047
+            },
+            "pairs_ns": [
+              {"blood": 8473039, "rust": 10076218},
+              {"rust": 9754171, "blood": 8335365},
+              {"blood": 8337074, "rust": 9951459},
+              {"rust": 9853111, "blood": 8520510},
+              {"blood": 8334205, "rust": 10003118},
+              {"rust": 9951067, "blood": 8464785},
+              {"blood": 8517621, "rust": 10027108},
+              {"rust": 9782194, "blood": 8417320},
+              {"blood": 8403108, "rust": 9838830},
+              {"rust": 9773052, "blood": 8355031},
+              {"blood": 8332140, "rust": 10007281},
+              {"rust": 9818267, "blood": 8406251}
+            ]
+          }
+        },
+        {
+          "name": "sga",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 1.9713,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.2031,
+              "blood": 3.1627
+            },
+            "pairs_ns": [
+              {"blood": 3175782, "rust": 6248165},
+              {"rust": 6270229, "blood": 3179750},
+              {"blood": 3168354, "rust": 6194711},
+              {"rust": 6205268, "blood": 3163960},
+              {"blood": 3106944, "rust": 6201023},
+              {"rust": 6186307, "blood": 3108165},
+              {"blood": 3105619, "rust": 6156358},
+              {"rust": 6171161, "blood": 3064371},
+              {"blood": 3130317, "rust": 6199051},
+              {"rust": 6230091, "blood": 3161499},
+              {"blood": 3204518, "rust": 6241657},
+              {"rust": 6216909, "blood": 3224023}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3698,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.2855,
+              "blood": 8.9593
+            },
+            "pairs_ns": [
+              {"blood": 9174821, "rust": 12549929},
+              {"rust": 12407563, "blood": 9042021},
+              {"blood": 9035794, "rust": 12318382},
+              {"rust": 12237768, "blood": 8986000},
+              {"blood": 8932572, "rust": 12189768},
+              {"rust": 12151710, "blood": 8846671},
+              {"blood": 8894607, "rust": 12218764},
+              {"rust": 12225527, "blood": 8931102},
+              {"blood": 8873879, "rust": 12252596},
+              {"rust": 12572045, "blood": 9171357},
+              {"blood": 8925900, "rust": 12367036},
+              {"rust": 12468553, "blood": 9338683}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.7278,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.7669,
+              "blood": 1.019
+            },
+            "pairs_ns": [
+              {"blood": 1026328, "rust": 1687360},
+              {"rust": 1733870, "blood": 1018581},
+              {"blood": 1014887, "rust": 1775533},
+              {"rust": 1688659, "blood": 1008645},
+              {"blood": 1019493, "rust": 1696964},
+              {"rust": 1709345, "blood": 1035185},
+              {"blood": 1013524, "rust": 1791313},
+              {"rust": 1773296, "blood": 1035058},
+              {"blood": 1023666, "rust": 1804616},
+              {"rust": 1773498, "blood": 1016853},
+              {"blood": 1042172, "rust": 1908866},
+              {"rust": 1760449, "blood": 1010429}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1563,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.0671,
+              "blood": 5.2634
+            },
+            "pairs_ns": [
+              {"blood": 5359658, "rust": 6068676},
+              {"rust": 6075849, "blood": 5248541},
+              {"blood": 5276754, "rust": 6033691},
+              {"rust": 5957352, "blood": 5222576},
+              {"blood": 5183552, "rust": 6007273},
+              {"rust": 5907152, "blood": 5295500},
+              {"blood": 5256931, "rust": 6122705},
+              {"rust": 6065541, "blood": 5269919},
+              {"blood": 5306953, "rust": 6129033},
+              {"rust": 6136869, "blood": 5144686},
+              {"blood": 5289921, "rust": 6124014},
+              {"rust": 5973321, "blood": 5157888}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.4081,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.6463,
+              "blood": 3.2958
+            },
+            "pairs_ns": [
+              {"blood": 3420293, "rust": 4653129},
+              {"rust": 4618262, "blood": 3254464},
+              {"blood": 3256318, "rust": 4686577},
+              {"rust": 4650252, "blood": 3339519},
+              {"blood": 3298715, "rust": 4689007},
+              {"rust": 4661800, "blood": 3261891},
+              {"blood": 3330721, "rust": 4632072},
+              {"rust": 4659523, "blood": 3282214},
+              {"blood": 3335724, "rust": 4642379},
+              {"rust": 4607784, "blood": 3309304},
+              {"blood": 3292820, "rust": 4600666},
+              {"rust": 4642135, "blood": 3254954}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1651,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.9123,
+              "blood": 8.4575
+            },
+            "pairs_ns": [
+              {"blood": 8710362, "rust": 10014070},
+              {"rust": 9748166, "blood": 8278968},
+              {"blood": 8258236, "rust": 10115444},
+              {"rust": 10061688, "blood": 8657042},
+              {"blood": 8524205, "rust": 9969463},
+              {"rust": 9887955, "blood": 8339899},
+              {"blood": 8499253, "rust": 9839076},
+              {"rust": 9975981, "blood": 8431266},
+              {"blood": 8605858, "rust": 9936574},
+              {"rust": 9785256, "blood": 8483648},
+              {"blood": 8428269, "rust": 9698811},
+              {"rust": 9709803, "blood": 8314142}
+            ]
+          }
+        },
+        {
+          "name": "mummer",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 1.9743,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.2025,
+              "blood": 3.1329
+            },
+            "pairs_ns": [
+              {"blood": 3125843, "rust": 6210420},
+              {"rust": 6141095, "blood": 3103094},
+              {"blood": 3100971, "rust": 6117199},
+              {"rust": 6227853, "blood": 3135873},
+              {"blood": 3108832, "rust": 6225937},
+              {"rust": 6203656, "blood": 3129931},
+              {"blood": 3217781, "rust": 6347000},
+              {"rust": 6358751, "blood": 3361632},
+              {"blood": 3285506, "rust": 6170307},
+              {"rust": 6201331, "blood": 3147240},
+              {"blood": 3115276, "rust": 6155643},
+              {"rust": 6178460, "blood": 3142650}
+            ]
+          },
+          "wall": {
+            "speedup": 1.351,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.3288,
+              "blood": 9.1493
+            },
+            "pairs_ns": [
+              {"blood": 8928715, "rust": 12149498},
+              {"rust": 12197092, "blood": 8955133},
+              {"blood": 8944649, "rust": 12163846},
+              {"rust": 12330160, "blood": 9159638},
+              {"blood": 9058960, "rust": 12154410},
+              {"rust": 12360078, "blood": 9115387},
+              {"blood": 9340021, "rust": 13006316},
+              {"rust": 13048148, "blood": 9768117},
+              {"blood": 9527631, "rust": 12334734},
+              {"rust": 12327481, "blood": 9188154},
+              {"blood": 9162215, "rust": 12266516},
+              {"rust": 12462171, "blood": 9138977}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.7038,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.7638,
+              "blood": 1.0246
+            },
+            "pairs_ns": [
+              {"blood": 1006423, "rust": 1724180},
+              {"rust": 1752298, "blood": 1019092},
+              {"blood": 1030470, "rust": 1985283},
+              {"rust": 1953963, "blood": 1298192},
+              {"blood": 1317501, "rust": 2170224},
+              {"rust": 1987290, "blood": 1250738},
+              {"blood": 1016783, "rust": 1769577},
+              {"rust": 1694714, "blood": 1028875},
+              {"blood": 1020230, "rust": 1786967},
+              {"rust": 1757940, "blood": 1016015},
+              {"blood": 1029257, "rust": 1743947},
+              {"rust": 1692501, "blood": 1005477}
+            ]
+          },
+          "wall": {
+            "speedup": 1.148,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.1376,
+              "blood": 5.3317
+            },
+            "pairs_ns": [
+              {"blood": 5330231, "rust": 6127052},
+              {"rust": 6086564, "blood": 5266657},
+              {"blood": 5333213, "rust": 6885903},
+              {"rust": 6806313, "blood": 6414285},
+              {"blood": 6406304, "rust": 7249834},
+              {"rust": 7183844, "blood": 6266282},
+              {"blood": 5272549, "rust": 6149154},
+              {"rust": 6025992, "blood": 5304910},
+              {"blood": 5220798, "rust": 6148099},
+              {"rust": 6069462, "blood": 5258252},
+              {"blood": 5344028, "rust": 6084786},
+              {"rust": 6035260, "blood": 5351333}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.4061,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.6331,
+              "blood": 3.2878
+            },
+            "pairs_ns": [
+              {"blood": 3539770, "rust": 4645198},
+              {"rust": 4620924, "blood": 3288772},
+              {"blood": 3297606, "rust": 4630012},
+              {"rust": 4674669, "blood": 3292524},
+              {"blood": 3281470, "rust": 4656763},
+              {"rust": 4636135, "blood": 3331379},
+              {"blood": 3286835, "rust": 4638594},
+              {"rust": 4617036, "blood": 3281016},
+              {"blood": 3257081, "rust": 4645035},
+              {"rust": 4592862, "blood": 3270420},
+              {"blood": 3261893, "rust": 4626051},
+              {"rust": 4614383, "blood": 3365173}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1728,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.8186,
+              "blood": 8.3539
+            },
+            "pairs_ns": [
+              {"blood": 8740661, "rust": 9930373},
+              {"rust": 9922178, "blood": 8443833},
+              {"blood": 8371293, "rust": 9798779},
+              {"rust": 9791206, "blood": 8414464},
+              {"blood": 8335752, "rust": 9865587},
+              {"rust": 9860320, "blood": 8528739},
+              {"blood": 8287462, "rust": 9838341},
+              {"rust": 9871448, "blood": 8368867},
+              {"blood": 8259800, "rust": 9737795},
+              {"rust": 9754843, "blood": 8286451},
+              {"blood": 8303497, "rust": 9695619},
+              {"rust": 9699633, "blood": 8338991}
+            ]
+          }
+        },
+        {
+          "name": "kaiju",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 1.9625,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.2004,
+              "blood": 3.1563
+            },
+            "pairs_ns": [
+              {"blood": 3206675, "rust": 6180533},
+              {"rust": 6190003, "blood": 3138351},
+              {"blood": 3163983, "rust": 6229475},
+              {"rust": 6225663, "blood": 3204009},
+              {"blood": 3225509, "rust": 6226881},
+              {"rust": 6298483, "blood": 3211954},
+              {"blood": 3140404, "rust": 6167742},
+              {"rust": 6210734, "blood": 3135471},
+              {"blood": 3148705, "rust": 6300227},
+              {"rust": 6166342, "blood": 3189088},
+              {"blood": 3112261, "rust": 6131558},
+              {"rust": 6115878, "blood": 3128823}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3558,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.4014,
+              "blood": 9.1913
+            },
+            "pairs_ns": [
+              {"blood": 9293337, "rust": 12334318},
+              {"rust": 12439522, "blood": 9240562},
+              {"blood": 9032468, "rust": 12508757},
+              {"rust": 12541160, "blood": 9422670},
+              {"blood": 9395950, "rust": 12572659},
+              {"rust": 12474248, "blood": 9207554},
+              {"blood": 9270333, "rust": 12332957},
+              {"rust": 12363282, "blood": 9091276},
+              {"blood": 9175049, "rust": 12448561},
+              {"rust": 12305918, "blood": 8985211},
+              {"blood": 8956684, "rust": 12210510},
+              {"rust": 12062128, "blood": 8842922}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "small",
+          "input_sha256": "734debbe58f6a44c04d69e2fb863f116d33a68bc00460ddc1a39e4ba6906cd5f",
+          "output_sha256": "211549f0724b76837d94eb9c343ec890b7aff18344054cd20410fc97cc0b9da4",
+          "inner": {
+            "speedup": 1.7391,
+            "wins": 12,
+            "median_ms": {
+              "rust": 1.7824,
+              "blood": 1.022
+            },
+            "pairs_ns": [
+              {"blood": 1018392, "rust": 1749834},
+              {"rust": 1903088, "blood": 1026205},
+              {"blood": 1007074, "rust": 1897708},
+              {"rust": 1741574, "blood": 1041690},
+              {"blood": 1007324, "rust": 1779150},
+              {"rust": 1806590, "blood": 1008964},
+              {"blood": 1047066, "rust": 1801145},
+              {"rust": 1785573, "blood": 1050095},
+              {"blood": 1025622, "rust": 1766547},
+              {"rust": 1888287, "blood": 1046015},
+              {"blood": 1011286, "rust": 1775679},
+              {"rust": 1698488, "blood": 1014915}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1583,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.0763,
+              "blood": 5.2029
+            },
+            "pairs_ns": [
+              {"blood": 5203777, "rust": 6043598},
+              {"rust": 6171507, "blood": 5333982},
+              {"blood": 5192362, "rust": 6179358},
+              {"rust": 6091204, "blood": 5299018},
+              {"blood": 5199822, "rust": 6019095},
+              {"rust": 6109824, "blood": 5172854},
+              {"blood": 5202117, "rust": 6064110},
+              {"rust": 6096399, "blood": 5283285},
+              {"blood": 5217529, "rust": 6008297},
+              {"rust": 6088537, "blood": 5253359},
+              {"blood": 5148225, "rust": 6031123},
+              {"rust": 5912645, "blood": 5149222}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "mixed",
+          "input_sha256": "f8e85e4113686b8ea15d91f38234d7b30234ccf5960b6d3dcfefb8844a587436",
+          "output_sha256": "9836985a376a3d3039c386c0ffe9f3b669445e40dbd0d35d3e16c781d23f8b4a",
+          "inner": {
+            "speedup": 1.4111,
+            "wins": 12,
+            "median_ms": {
+              "rust": 4.6665,
+              "blood": 3.3158
+            },
+            "pairs_ns": [
+              {"blood": 3313513, "rust": 4729449},
+              {"rust": 4706365, "blood": 3288152},
+              {"blood": 3279532, "rust": 4661063},
+              {"rust": 4712680, "blood": 3256621},
+              {"blood": 3332441, "rust": 4593610},
+              {"rust": 4671838, "blood": 3331336},
+              {"blood": 3320984, "rust": 4655153},
+              {"rust": 4681051, "blood": 3297650},
+              {"blood": 3318976, "rust": 4683994},
+              {"rust": 4608533, "blood": 3323225},
+              {"blood": 3286305, "rust": 4636625},
+              {"rust": 4638378, "blood": 3318059}
+            ]
+          },
+          "wall": {
+            "speedup": 1.1752,
+            "wins": 12,
+            "median_ms": {
+              "rust": 9.8032,
+              "blood": 8.3465
+            },
+            "pairs_ns": [
+              {"blood": 8475512, "rust": 10062929},
+              {"rust": 9978866, "blood": 8489627},
+              {"blood": 8365576, "rust": 9916573},
+              {"rust": 9783454, "blood": 8326682},
+              {"blood": 8479686, "rust": 9761712},
+              {"rust": 9822850, "blood": 8443870},
+              {"blood": 8278650, "rust": 9894174},
+              {"rust": 9751466, "blood": 8384602},
+              {"blood": 8304869, "rust": 9858150},
+              {"rust": 9760314, "blood": 8249182},
+              {"blood": 8314224, "rust": 9723959},
+              {"rust": 9662944, "blood": 8327493}
+            ]
+          }
+        },
+        {
+          "name": "snap",
+          "case": "wide",
+          "input_sha256": "0f17df21aa844e945e4f810b0486b96825ccb7b54ce28ebdda5087acb329938a",
+          "output_sha256": "fda6bcae5a4cd4c007d3d0c52529e330e818481d2b63df905843777f70ccf3ab",
+          "inner": {
+            "speedup": 1.9566,
+            "wins": 12,
+            "median_ms": {
+              "rust": 6.2458,
+              "blood": 3.1906
+            },
+            "pairs_ns": [
+              {"blood": 3141907, "rust": 6254218},
+              {"rust": 6170778, "blood": 3237782},
+              {"blood": 3154286, "rust": 6231016},
+              {"rust": 6490787, "blood": 3194744},
+              {"blood": 3194842, "rust": 6260939},
+              {"rust": 6368844, "blood": 3299649},
+              {"blood": 3226293, "rust": 6223892},
+              {"rust": 6174434, "blood": 3186383},
+              {"blood": 3163960, "rust": 6245354},
+              {"rust": 6246299, "blood": 3218476},
+              {"blood": 3175391, "rust": 6203343},
+              {"rust": 6254636, "blood": 3168224}
+            ]
+          },
+          "wall": {
+            "speedup": 1.3629,
+            "wins": 12,
+            "median_ms": {
+              "rust": 12.5993,
+              "blood": 9.3158
+            },
+            "pairs_ns": [
+              {"blood": 9019228, "rust": 12295651},
+              {"rust": 12395060, "blood": 9294750},
+              {"blood": 9212367, "rust": 12656780},
+              {"rust": 13032337, "blood": 9433586},
+              {"blood": 9334428, "rust": 13009872},
+              {"rust": 13260869, "blood": 9612733},
+              {"blood": 9323099, "rust": 12334121},
+              {"rust": 12541913, "blood": 9418565},
+              {"blood": 9308444, "rust": 12818806},
+              {"rust": 12734757, "blood": 9346736},
+              {"blood": 9301407, "rust": 12474585},
+              {"rust": 12469825, "blood": 9236828}
+            ]
+          }
+        }
+      ]
+    },
+    "windowmasker": {
+      "id": 161088426230,
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "a0eda9c942bf5a0809583da450f32ad75b7e8482f326ae27151057d8b7249998",
+      "bytes": {
+        "rust": 593656,
+        "blood": 592376,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "windowmasker",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "49e61162bab32b76032dd862d1b297ea201fad70ba8bc30b1f2df898934731c3"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            35326
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "541c1ea906850de216c18fa7b6d37bd7fdc1b5e2a7fb422dfb1f0bae0f8b8e8d"
+          ],
+          "speedup": 0.9796,
+          "wins": 1,
+          "median_ms": {
+            "rust": 5.4593,
+            "blood": 5.5779
+          },
+          "pairs_ns": [
+            {"rust": 5491615, "blood": 5602012},
+            {"blood": 5549204, "rust": 5454125},
+            {"rust": 5497898, "blood": 5609154},
+            {"blood": 5571825, "rust": 5454767},
+            {"rust": 5447864, "blood": 5566355},
+            {"blood": 5564292, "rust": 5463824},
+            {"rust": 5497105, "blood": 5615967},
+            {"blood": 5571574, "rust": 5432465},
+            {"rust": 5584699, "blood": 5537892},
+            {"blood": 5585020, "rust": 5433587},
+            {"rust": 5553501, "blood": 5629683},
+            {"blood": 5583897, "rust": 5445971}
+          ]
+        },
+        {
+          "name": "windowmasker",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "09f2d6ea3c8d7a66b48c474286f8436028aabf78813580105ee857fb76d75105"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            35253
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "5b683950d1906ec6767c087f9475f1a636b2354b174bb21e3fa0a5cbe068b5d4"
+          ],
+          "speedup": 0.9857,
+          "wins": 1,
+          "median_ms": {
+            "rust": 5.5416,
+            "blood": 5.6448
+          },
+          "pairs_ns": [
+            {"blood": 5564281, "rust": 5448165},
+            {"rust": 5578357, "blood": 5581754},
+            {"blood": 5545897, "rust": 5600438},
+            {"rust": 5531399, "blood": 5609486},
+            {"blood": 5685578, "rust": 5604437},
+            {"rust": 5689975, "blood": 5731222},
+            {"blood": 5674928, "rust": 5535467},
+            {"rust": 5524057, "blood": 5701958},
+            {"blood": 5614756, "rust": 5533804},
+            {"rust": 5741582, "blood": 5891081},
+            {"blood": 5677272, "rust": 5543022},
+            {"rust": 5540236, "blood": 5573819}
+          ]
+        }
+      ]
+    },
+    "trimmomatic": {
+      "id": 161088426241,
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "614bedeaba0f56779c6beacac9dff76cc3680be90b577355d4aab825873a5fcf",
+      "bytes": {
+        "rust": 741448,
+        "blood": 741544,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "trimmomatic",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "f7a18257e90c93b86c5f9c8b0c18dc4e5528c25f6b87dbf57bb37658dd71e7a4",
+            "ref.fa": "86a6f47650724778961c74235f8c4f2c496c450ab19a320e440547f6c95238df"
+          },
+          "stderr_sha256": "bd6a7283d785aea6bf94770d69d1c407072cb5f2e6703f15b7a507edb44eea16",
+          "output_bytes": [
+            0,
+            14568890,
+            1518890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "f7a18257e90c93b86c5f9c8b0c18dc4e5528c25f6b87dbf57bb37658dd71e7a4",
+            "b842373eadf59396fcf304ad5c81a56bc1cab71cd1856863253dee4b1d0bf9f5"
+          ],
+          "speedup": 0.7458,
+          "wins": 0,
+          "median_ms": {
+            "rust": 16.5367,
+            "blood": 22.1222
+          },
+          "pairs_ns": [
+            {"rust": 16382670, "blood": 22122821},
+            {"blood": 21800274, "rust": 16552707},
+            {"rust": 16523953, "blood": 22211395},
+            {"blood": 21951313, "rust": 16570834},
+            {"rust": 16395208, "blood": 22121650},
+            {"blood": 21815107, "rust": 16456201},
+            {"rust": 16462120, "blood": 22170313},
+            {"blood": 22033467, "rust": 16874784},
+            {"rust": 16595931, "blood": 22198466},
+            {"blood": 22256454, "rust": 16549472},
+            {"rust": 16488469, "blood": 22179748},
+            {"blood": 21960957, "rust": 16732729}
+          ]
+        },
+        {
+          "name": "trimmomatic",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "81f415c37921f8d6e2080e61f5a56c63efb9c25621b4774fd5004b96a911f447",
+            "ref.fa": "35e65e9208dfc70c37db18883faaabd6ceccfcfd6a6240b63f9affee39e39ec4"
+          },
+          "stderr_sha256": "bd6a7283d785aea6bf94770d69d1c407072cb5f2e6703f15b7a507edb44eea16",
+          "output_bytes": [
+            0,
+            14568890,
+            1518890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "81f415c37921f8d6e2080e61f5a56c63efb9c25621b4774fd5004b96a911f447",
+            "b842373eadf59396fcf304ad5c81a56bc1cab71cd1856863253dee4b1d0bf9f5"
+          ],
+          "speedup": 0.7484,
+          "wins": 0,
+          "median_ms": {
+            "rust": 16.1615,
+            "blood": 21.6671
+          },
+          "pairs_ns": [
+            {"blood": 21737480, "rust": 16184090},
+            {"rust": 17556112, "blood": 22855749},
+            {"blood": 22647625, "rust": 17537103},
+            {"rust": 16378393, "blood": 21884071},
+            {"blood": 21518889, "rust": 16644886},
+            {"rust": 16112111, "blood": 22095821},
+            {"blood": 21621965, "rust": 16033813},
+            {"rust": 16108546, "blood": 21526150},
+            {"blood": 21329633, "rust": 16138882},
+            {"rust": 16035515, "blood": 21481923},
+            {"blood": 21569345, "rust": 16215357},
+            {"rust": 16010908, "blood": 21712141}
+          ]
+        }
+      ]
+    },
+    "kaiju": {
+      "id": 161088426243,
+      "cpu": "Intel(R) Xeon(R) 6973P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "a0f3b470039952dd0226241506e6b548715cdce069f63621f48469e1b634432f",
+      "bytes": {
+        "rust": 1229248,
+        "blood": 1228704,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "kaiju",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "dict.fa": "18118d1a923d170615f65834242bee6048921c2a98852b1151ea0649ed961a49",
+            "in.fa": "02cfea1e14dbe747b0be634089bb63fd68f6e62aea688be21195691704e80987"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            69130
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "b7206932baf3394dc4f5c06c9f7ba8f9b7d63ff65fb0c5ea2c18802ecef42796"
+          ],
+          "speedup": 0.9817,
+          "wins": 0,
+          "median_ms": {
+            "rust": 4.1965,
+            "blood": 4.2589
+          },
+          "pairs_ns": [
+            {"rust": 4285447, "blood": 4316623},
+            {"blood": 4326247, "rust": 4209880},
+            {"rust": 4212816, "blood": 4294138},
+            {"blood": 4293122, "rust": 4222235},
+            {"rust": 4206413, "blood": 4272229},
+            {"blood": 4240164, "rust": 4209424},
+            {"rust": 4186646, "blood": 4246127},
+            {"blood": 4245483, "rust": 4154245},
+            {"rust": 4167310, "blood": 4270503},
+            {"blood": 4235874, "rust": 4160867},
+            {"rust": 4157571, "blood": 4242937},
+            {"blood": 4247257, "rust": 4152772}
+          ]
+        },
+        {
+          "name": "kaiju",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "dict.fa": "342ba534e82cbd728608fcce3ee0a1da44da52dd06e1d053f93a8c268d73c9b4",
+            "in.fa": "ec3bdb02ba76810392a7ac14114f86197e35a817d7fbd03d517ecfd20b3f565a"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            69130
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "b7206932baf3394dc4f5c06c9f7ba8f9b7d63ff65fb0c5ea2c18802ecef42796"
+          ],
+          "speedup": 0.9825,
+          "wins": 0,
+          "median_ms": {
+            "rust": 4.1759,
+            "blood": 4.2434
+          },
+          "pairs_ns": [
+            {"blood": 4270223, "rust": 4176896},
+            {"rust": 4205290, "blood": 4235589},
+            {"blood": 4240752, "rust": 4176114},
+            {"rust": 4162042, "blood": 4232751},
+            {"blood": 4253557, "rust": 4152982},
+            {"rust": 4157722, "blood": 4247427},
+            {"blood": 4236747, "rust": 4159395},
+            {"rust": 4129976, "blood": 4258009},
+            {"blood": 4246032, "rust": 4182828},
+            {"rust": 4178632, "blood": 4257013},
+            {"blood": 4231971, "rust": 4175601},
+            {"rust": 4213786, "blood": 4226930}
+          ]
+        }
+      ]
+    },
+    "ufasta": {
+      "id": 161088426252,
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "cb3ceedca63bed32a6bad7087c6fbf6b17f5ff2f290b3753a28b6c3f4233b8f5",
+      "bytes": {
+        "rust": 631776,
+        "blood": 631296,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "ufasta",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "sizes.fa": "3e7082880f89c81859363121b33ea300ad59f7e3951133023aafd7ea2f9fcf13"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            5824502
+          ],
+          "sha256": [
+            "979d63179c87a33006455794cd4efd9428ac14d737b2a8e73fb74925816f4a8b"
+          ],
+          "speedup": 0.7806,
+          "wins": 0,
+          "median_ms": {
+            "rust": 16.2707,
+            "blood": 20.8141
+          },
+          "pairs_ns": [
+            {"rust": 16153713, "blood": 22420005},
+            {"blood": 20790953, "rust": 16745664},
+            {"rust": 16367976, "blood": 20815489},
+            {"blood": 20718613, "rust": 16305541},
+            {"rust": 16233543, "blood": 20927538},
+            {"blood": 20902791, "rust": 16301746},
+            {"rust": 16260093, "blood": 20812705},
+            {"blood": 20776811, "rust": 16190048},
+            {"rust": 16520175, "blood": 21062811},
+            {"blood": 21060998, "rust": 16260384},
+            {"rust": 16215145, "blood": 20797863},
+            {"blood": 20751132, "rust": 16280944}
+          ]
+        },
+        {
+          "name": "ufasta",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "sizes.fa": "9b65fb9a6b46c240dcb171ee48cc41a22d92bb43e58f709b61ab3e8280d9dba8"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            5825027
+          ],
+          "sha256": [
+            "d0001a8aaaeaee4f362cb86854847c3047e826ba91a619d7f96fe0bd66e578b8"
+          ],
+          "speedup": 0.7809,
+          "wins": 0,
+          "median_ms": {
+            "rust": 16.148,
+            "blood": 20.8006
+          },
+          "pairs_ns": [
+            {"blood": 20663240, "rust": 16136627},
+            {"rust": 16146022, "blood": 20776420},
+            {"blood": 20969391, "rust": 16288827},
+            {"rust": 16145230, "blood": 21188000},
+            {"blood": 20676570, "rust": 16255716},
+            {"rust": 16114694, "blood": 21027028},
+            {"blood": 20824774, "rust": 16295236},
+            {"rust": 16149918, "blood": 20557721},
+            {"blood": 20612664, "rust": 16096567},
+            {"rust": 16079431, "blood": 20654126},
+            {"blood": 20868118, "rust": 16635989},
+            {"rust": 16658793, "blood": 21227279}
+          ]
+        }
+      ]
+    },
+    "sga": {
+      "id": 161088426257,
+      "cpu": "Intel(R) Xeon(R) 6973P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "c8b68d88abbe895d5fd3b817ae76e298314e0faea69a076367ce2ea8de6faf69",
+      "bytes": {
+        "rust": 601728,
+        "blood": 594240,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "sga",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "28ac489e43ad354f895a1c7b162ab92f403184dd892c842dfc24456a5a2ffe7b"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            329217
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "8ce5ef939d507b8a95992266cc24d8f2b8fc3deeca2b2ac69967ecfe0e43f0bc"
+          ],
+          "speedup": 0.9676,
+          "wins": 0,
+          "median_ms": {
+            "rust": 15.2996,
+            "blood": 15.7626
+          },
+          "pairs_ns": [
+            {"rust": 15441702, "blood": 15882759},
+            {"blood": 16337192, "rust": 15333911},
+            {"rust": 15372795, "blood": 15747566},
+            {"blood": 15738044, "rust": 15266123},
+            {"rust": 15260266, "blood": 15794872},
+            {"blood": 16266720, "rust": 15308232},
+            {"rust": 15237458, "blood": 15764469},
+            {"blood": 15730044, "rust": 15214946},
+            {"rust": 15235467, "blood": 15740360},
+            {"blood": 16271068, "rust": 15326256},
+            {"rust": 15341777, "blood": 15609419},
+            {"blood": 15760811, "rust": 15290974}
+          ]
+        },
+        {
+          "name": "sga",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "b4727ae345eca95a1dbc986fd171304aa81b721d7b1c0e592c3bd9515bd4d09e"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            329432
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "d069f3c331584659e48d61bb4db13f92e7b98c250c33e29e2b58469d2c5421a1"
+          ],
+          "speedup": 0.9701,
+          "wins": 0,
+          "median_ms": {
+            "rust": 15.2807,
+            "blood": 15.7371
+          },
+          "pairs_ns": [
+            {"blood": 15755469, "rust": 15396493},
+            {"rust": 15518815, "blood": 15765130},
+            {"blood": 15726491, "rust": 15315833},
+            {"rust": 15211462, "blood": 15671214},
+            {"blood": 15821440, "rust": 15325088},
+            {"rust": 15295823, "blood": 15961670},
+            {"blood": 15646146, "rust": 15320154},
+            {"rust": 15242027, "blood": 15759896},
+            {"blood": 15673757, "rust": 15200717},
+            {"rust": 15136966, "blood": 15666278},
+            {"blood": 15741674, "rust": 15170807},
+            {"rust": 15265633, "blood": 15732455}
+          ]
+        }
+      ]
+    },
+    "snap": {
+      "id": 161088426280,
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "1fb1ae06b53a052218aa67aeca16024d622da9eda5e2fa1144830db4b813b24d",
+      "bytes": {
+        "rust": 693296,
+        "blood": 694088,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "snap",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "e7718798e1c0dcd036c2b005bad8e435419f415a5cf3db88aa0b3d5b76b40d0d",
+            "ref.fa": "86a6f47650724778961c74235f8c4f2c496c450ab19a320e440547f6c95238df"
+          },
+          "stderr_sha256": "518bcac144af1d2371e0657c569ccaa1cd4feb99c26d8a1b80ead21a76b08a0e",
+          "output_bytes": [
+            0,
+            2255666
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "fdcb718167080f34eeb0f4d28400ea1853fc41771a5a8e073c68873380385c83"
+          ],
+          "speedup": 0.8705,
+          "wins": 0,
+          "median_ms": {
+            "rust": 8.5554,
+            "blood": 9.8617
+          },
+          "pairs_ns": [
+            {"rust": 8632184, "blood": 9854936},
+            {"blood": 10070447, "rust": 8440728},
+            {"rust": 8409451, "blood": 9761377},
+            {"blood": 9774506, "rust": 8559405},
+            {"rust": 8534519, "blood": 9868406},
+            {"blood": 9700035, "rust": 8489501},
+            {"rust": 8461198, "blood": 9918531},
+            {"blood": 10163636, "rust": 8690480},
+            {"rust": 8655128, "blood": 9785212},
+            {"blood": 9685984, "rust": 8643611},
+            {"rust": 8551473, "blood": 9877380},
+            {"blood": 9920824, "rust": 8729508}
+          ]
+        },
+        {
+          "name": "snap",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "0f32990e16eacedb816d7dd52394e66bf562922c07cefa071d25cf24cab67736",
+            "ref.fa": "35e65e9208dfc70c37db18883faaabd6ceccfcfd6a6240b63f9affee39e39ec4"
+          },
+          "stderr_sha256": "518bcac144af1d2371e0657c569ccaa1cd4feb99c26d8a1b80ead21a76b08a0e",
+          "output_bytes": [
+            0,
+            2255695
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "adfc9e05be5bf75b89a68a0ec9cbd6f5b8ca471b1028e8bdb0f01b082711996c"
+          ],
+          "speedup": 0.8752,
+          "wins": 0,
+          "median_ms": {
+            "rust": 8.649,
+            "blood": 9.8602
+          },
+          "pairs_ns": [
+            {"blood": 9835186, "rust": 8708487},
+            {"rust": 8853183, "blood": 10023708},
+            {"blood": 9944088, "rust": 8688238},
+            {"rust": 8529020, "blood": 9759944},
+            {"blood": 9858261, "rust": 8535239},
+            {"rust": 8645263, "blood": 9862117},
+            {"blood": 9951159, "rust": 8808036},
+            {"rust": 8652775, "blood": 9942055},
+            {"blood": 10389262, "rust": 8445435},
+            {"rust": 8463433, "blood": 9697711},
+            {"blood": 9790830, "rust": 8587547},
+            {"rust": 8792934, "blood": 9776288}
+          ]
+        }
+      ]
+    },
+    "bowtie2": {
+      "id": 161088426304,
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "b2692678bec8ea0c7f39f73e3b02c6666454df86a3c8245b645d24ecc17f7e63",
+      "bytes": {
+        "rust": 933632,
+        "blood": 922320,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "bowtie2",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "caf4620925f5751a461ab63b3a1658e4d346698e88e462fc40b0715106fc5411",
+            "ref.fa": "86a6f47650724778961c74235f8c4f2c496c450ab19a320e440547f6c95238df"
+          },
+          "stderr_sha256": "0711a8b86fd5b30097ca71a879a6bb5c25f3358e3649cbfc63cdae9532a54f52",
+          "output_bytes": [
+            0,
+            476785
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "ab71286bdad64183d896d5624523b33f49db87fa10e3e8bc44f568ecc2898c11"
+          ],
+          "speedup": 0.955,
+          "wins": 0,
+          "median_ms": {
+            "rust": 8.5052,
+            "blood": 8.9139
+          },
+          "pairs_ns": [
+            {"rust": 8929288, "blood": 9303094},
+            {"blood": 9304536, "rust": 8786234},
+            {"rust": 8693096, "blood": 9051920},
+            {"blood": 9008696, "rust": 8551375},
+            {"rust": 8538376, "blood": 8892603},
+            {"blood": 8869248, "rust": 8460340},
+            {"rust": 8485798, "blood": 8827265},
+            {"blood": 8836600, "rust": 8468792},
+            {"rust": 8462353, "blood": 8971921},
+            {"blood": 8913084, "rust": 8495201},
+            {"rust": 8407842, "blood": 8805844},
+            {"blood": 8914666, "rust": 8515261}
+          ]
+        },
+        {
+          "name": "bowtie2",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fq": "4f7211665446e3966344b04ec7eeb4e848e9aca6f7084d8f7358b5fc748782bd",
+            "ref.fa": "35e65e9208dfc70c37db18883faaabd6ceccfcfd6a6240b63f9affee39e39ec4"
+          },
+          "stderr_sha256": "0711a8b86fd5b30097ca71a879a6bb5c25f3358e3649cbfc63cdae9532a54f52",
+          "output_bytes": [
+            0,
+            476794
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bc373ef19a448ee1337dc6985641847c97f3e6a0a4f41db32a2e39bd972e3a20"
+          ],
+          "speedup": 0.957,
+          "wins": 0,
+          "median_ms": {
+            "rust": 8.4842,
+            "blood": 8.8521
+          },
+          "pairs_ns": [
+            {"blood": 8932202, "rust": 8540959},
+            {"rust": 8760126, "blood": 8851051},
+            {"blood": 8848697, "rust": 8475132},
+            {"rust": 8414912, "blood": 8836099},
+            {"blood": 8866464, "rust": 8494171},
+            {"rust": 8538376, "blood": 8785854},
+            {"blood": 8823270, "rust": 8530184},
+            {"rust": 8484605, "blood": 8917550},
+            {"blood": 8853064, "rust": 8457916},
+            {"rust": 8436734, "blood": 8861807},
+            {"blood": 8907174, "rust": 8483855},
+            {"rust": 8443655, "blood": 8809099}
+          ]
+        }
+      ]
+    },
+    "gffread": {
+      "id": 161088426345,
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "3db741e2311b40f0576399287c559e812b3021e82635bc2debf3397bf397d407",
+      "bytes": {
+        "rust": 741792,
+        "blood": 736480,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "gffread",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.gtf": "755c8623ed63eed391e36faae32a1b2b468a9293d71f3f8a4d9d73ef2bf81bc6"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            1517102
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "365b4258a07e91542663c78ae1f75b888bfa9a34c7509be8951310bff411200c"
+          ],
+          "speedup": 0.9198,
+          "wins": 0,
+          "median_ms": {
+            "rust": 25.3954,
+            "blood": 27.4758
+          },
+          "pairs_ns": [
+            {"rust": 25073741, "blood": 27184165},
+            {"blood": 27432784, "rust": 25018528},
+            {"rust": 25714831, "blood": 27347092},
+            {"blood": 28339265, "rust": 25212073},
+            {"rust": 25183028, "blood": 26835086},
+            {"blood": 27807440, "rust": 25428301},
+            {"rust": 25383697, "blood": 27765742},
+            {"blood": 27518816, "rust": 25243352},
+            {"rust": 26996340, "blood": 27167964},
+            {"blood": 27096328, "rust": 25407021},
+            {"rust": 26025738, "blood": 29108305},
+            {"blood": 27830194, "rust": 26076694}
+          ]
+        },
+        {
+          "name": "gffread",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.gtf": "179ab4c69563bc32b77346eb47736b6bc715269e30f94d485d52b6b9adfa6345"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            1519052
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "d3c596711c3b40af23dabf2e3fbb7f495351b0f5584fb28210122adcbaa0ba3d"
+          ],
+          "speedup": 0.9346,
+          "wins": 0,
+          "median_ms": {
+            "rust": 26.2936,
+            "blood": 27.9968
+          },
+          "pairs_ns": [
+            {"blood": 27986609, "rust": 24968412},
+            {"rust": 25408543, "blood": 27917889},
+            {"blood": 27386346, "rust": 25687951},
+            {"rust": 26603228, "blood": 28076598},
+            {"blood": 27941494, "rust": 27204823},
+            {"rust": 28151851, "blood": 28638749},
+            {"blood": 28775488, "rust": 26293583},
+            {"rust": 26211078, "blood": 28660310},
+            {"blood": 27271479, "rust": 25394076},
+            {"rust": 26293714, "blood": 28006937},
+            {"blood": 27715057, "rust": 26297932},
+            {"rust": 26414141, "blood": 28471184}
+          ]
+        }
+      ]
+    },
+    "blastmask": {
+      "id": 161088426350,
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "f42a6dafc13013b006d3adaf745d63b43b7a0760789f50590cb0acff52a63926",
+      "bytes": {
+        "rust": 534072,
+        "blood": 530536,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "blastmask",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "930c92ee23dd162be0bdab481319f6359275f4c532a71a3f23d199f556f935d8"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            82890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "415a0b872c5757f2e24d18f7d9f944caab89f66cd72df779ed0a069110a90edd"
+          ],
+          "speedup": 1.0125,
+          "wins": 10,
+          "median_ms": {
+            "rust": 67.5898,
+            "blood": 66.6883
+          },
+          "pairs_ns": [
+            {"rust": 67866994, "blood": 67310675},
+            {"blood": 67079534, "rust": 70508378},
+            {"rust": 67955358, "blood": 73964620},
+            {"blood": 68164336, "rust": 67418619},
+            {"rust": 67661427, "blood": 66605760},
+            {"blood": 66667579, "rust": 67443491},
+            {"rust": 67222255, "blood": 66739451},
+            {"blood": 66484346, "rust": 67518100},
+            {"rust": 67732043, "blood": 66493089},
+            {"blood": 66597105, "rust": 67303792},
+            {"rust": 67710425, "blood": 66709084},
+            {"blood": 66509350, "rust": 67395029}
+          ]
+        },
+        {
+          "name": "blastmask",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.fa": "4b2e2d438f8c6f15d31e3daf1882d9d4ccfac9ad734a5b618859c600ea7fe894"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            0,
+            82890
+          ],
+          "sha256": [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bbc1dc5d5d28114ee6a3ba5898a6c619809b8883f73f2062704ca9d7d6bc83ac"
+          ],
+          "speedup": 1.0088,
+          "wins": 11,
+          "median_ms": {
+            "rust": 67.486,
+            "blood": 66.9114
+          },
+          "pairs_ns": [
+            {"blood": 66830970, "rust": 67443514},
+            {"rust": 67091332, "blood": 66682036},
+            {"blood": 66911344, "rust": 67368419},
+            {"rust": 67476512, "blood": 66851521},
+            {"blood": 66911381, "rust": 68128938},
+            {"rust": 67494693, "blood": 66923816},
+            {"blood": 66798193, "rust": 67983215},
+            {"rust": 67810949, "blood": 67025546},
+            {"blood": 66919431, "rust": 67483517},
+            {"rust": 67488540, "blood": 67571413},
+            {"blood": 66811262, "rust": 67478951},
+            {"rust": 67768629, "blood": 67373997}
+          ]
+        }
+      ]
+    },
+    "mummer": {
+      "id": 161088426452,
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "blood": "blood 0.0.24 (store vintage #e480e909)",
+      "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "lock_sha256": "d5547d7130c3126266a1420d69cccd8f6c744658a6678841f73dea070be664ff",
+      "bytes": {
+        "rust": 938112,
+        "blood": 944720,
+        "libfbdec.so": 76648
+      },
+      "cli": [
+        {
+          "name": "mummer",
+          "seed": 17,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.delta": "8f9567f205cb3b0a63bc49fe6bb51063793a0b045a1dfdbd5ce5b894bf6b0270"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            2095473
+          ],
+          "sha256": [
+            "8f9567f205cb3b0a63bc49fe6bb51063793a0b045a1dfdbd5ce5b894bf6b0270"
+          ],
+          "speedup": 0.9289,
+          "wins": 0,
+          "median_ms": {
+            "rust": 32.0964,
+            "blood": 34.8723
+          },
+          "pairs_ns": [
+            {"rust": 32538271, "blood": 35434532},
+            {"blood": 34953560, "rust": 31611972},
+            {"rust": 31764812, "blood": 35584632},
+            {"blood": 35531055, "rust": 33459968},
+            {"rust": 33385483, "blood": 35094457},
+            {"blood": 34843327, "rust": 32371960},
+            {"rust": 32214757, "blood": 34348915},
+            {"blood": 34224747, "rust": 33729540},
+            {"rust": 31733370, "blood": 34901202},
+            {"blood": 34811494, "rust": 31748904},
+            {"rust": 31977996, "blood": 34434084},
+            {"blood": 34112262, "rust": 31694152}
+          ]
+        },
+        {
+          "name": "mummer",
+          "seed": 42,
+          "coverage": true,
+          "stderr_variants": 1,
+          "input_sha256": {
+            "in.delta": "9e07db2bcffbc678565900feced189237168301176bd6d7e4c74595a6587ff09"
+          },
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "output_bytes": [
+            2095857
+          ],
+          "sha256": [
+            "9e07db2bcffbc678565900feced189237168301176bd6d7e4c74595a6587ff09"
+          ],
+          "speedup": 0.924,
+          "wins": 0,
+          "median_ms": {
+            "rust": 31.5954,
+            "blood": 34.1963
+          },
+          "pairs_ns": [
+            {"blood": 34288724, "rust": 31930618},
+            {"rust": 31559712, "blood": 34251475},
+            {"blood": 33778047, "rust": 31008314},
+            {"rust": 31631000, "blood": 34137761},
+            {"blood": 33680364, "rust": 31216984},
+            {"rust": 31450484, "blood": 34162563},
+            {"blood": 34157189, "rust": 32895603},
+            {"rust": 31855245, "blood": 34195366},
+            {"blood": 34197328, "rust": 31460311},
+            {"rust": 31329133, "blood": 36062257},
+            {"blood": 35789255, "rust": 32939535},
+            {"rust": 33013018, "blood": 35544154}
+          ]
+        }
+      ]
+    }
+  }
+}

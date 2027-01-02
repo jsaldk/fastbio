@@ -1,0 +1,68 @@
+name: Native Blood comparison
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Which comparisons to run
+        type: choice
+        default: all
+        options: [all, standalone]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: ${{ fromJSON(inputs.scope == 'all' && '["bowtie2","blastmask","trimmomatic","windowmasker","gffread","ufasta","sga","mummer","kaiju","snap","standalone"]' || '["standalone"]') }}
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CLANG: clang-18
+      BLOOD_CPU: x86-64-v3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ${{ matrix.tool == 'standalone' && 'tools' || format('tools/{0}-fast', matrix.tool) }}
+            experiments/native-blood
+      - name: Verify and install the pinned toolchain in runner scratch
+        run: |
+          cd "$RUNNER_TEMP"
+          clang-18 --version
+          f=blood-0.0.24-linux-x86_64.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.24/$f" -o "$f"
+          echo "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  $f" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v0.0.24/tools/install/install.sh" -o install.sh
+          echo '274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3  install.sh' | sha256sum -c -
+          sh install.sh --version 0.0.24 --archive "$PWD/$f" --checksums "$PWD/SHA256SUMS" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Compare release commands
+        if: matrix.tool != 'standalone'
+        run: |
+          blood --version
+          rustc --version
+          lscpu | grep 'Model name'
+          python3 experiments/native-blood/run.py "${{ matrix.tool }}"
+      - name: Compare native batches with each stock formatter
+        if: matrix.tool == 'standalone'
+        run: |
+          blood --version
+          rustc --version
+          lscpu | grep 'Model name'
+          python3 -B experiments/native-blood/test_runner.py
+          python3 experiments/native-blood/batch.py
+      - name: Check out the optional Rust control for sizes
+        if: matrix.tool == 'standalone'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 94c892b05030081758675853a1fde265c4715126
+          path: control
+          sparse-checkout: tools/ufasta-fast
+      - name: Compare a standalone Blood command with both Rust versions
+        if: matrix.tool == 'standalone'
+        run: python3 experiments/native-blood/sizes.py --packed control
