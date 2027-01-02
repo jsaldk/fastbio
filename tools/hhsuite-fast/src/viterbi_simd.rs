@@ -62,6 +62,9 @@ pub struct Workspace {
     ttr: Vec<f32>,
     row: Vec<f32>,
     bt: Vec<u8>,
+    bt_i: Vec<i32>,
+    bt_j: Vec<i32>,
+    bt_s: Vec<u8>,
 }
 
 /// Template view handed to the batch kernels: emissions rows 0..=l (20 floats each) and
@@ -123,7 +126,9 @@ pub fn align_batch(q: &QProfile, ts: &[TView], local: bool, shift: f32, pen_q: f
             _ => panic!("align_batch: unsupported width {w}"),
         }
     }
-    (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
+    (0..ts.len())
+        .map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane], &mut ws.bt_i, &mut ws.bt_j, &mut ws.bt_s))
+        .collect()
 }
 
 /// Align up to `width` templates with excluded cells (`CELL_OFF = 0x80` bit in backtrace matrix).
@@ -167,7 +172,6 @@ pub fn align_batch_cell_off(
     if ws.bt.len() < bt_len {
         ws.bt.resize(bt_len, 0);
     }
-    ws.bt[..bt_len].fill(0);
     let pw = crate::params::VITERBI_PATH_WIDTH;
     for (lane, ex_list) in excluded.iter().enumerate() {
         let lt = ts[lane].l as i32;
@@ -175,11 +179,15 @@ pub fn align_batch_cell_off(
         for p in *ex_list {
             for step in 1..p.nsteps as usize {
                 let (i, j) = (p.i[step], p.j[step]);
-                for ii in (i - pw).max(1)..=(i + pw).min(lq) {
-                    ws.bt[(ii as usize * rows + j as usize) * w + lane] |= 0x80;
+                if j >= 1 && j <= lt {
+                    for ii in (i - pw).max(1)..=(i + pw).min(lq) {
+                        ws.bt[(ii as usize * rows + j as usize) * w + lane] |= 0x80;
+                    }
                 }
-                for jj in (j - pw).max(1)..=(j + pw).min(lt) {
-                    ws.bt[(i as usize * rows + jj as usize) * w + lane] |= 0x80;
+                if i >= 1 && i <= lq {
+                    for jj in (j - pw).max(1)..=(j + pw).min(lt) {
+                        ws.bt[(i as usize * rows + jj as usize) * w + lane] |= 0x80;
+                    }
                 }
             }
         }
@@ -195,20 +203,41 @@ pub fn align_batch_cell_off(
             _ => panic!("align_batch_cell_off: unsupported width {w}"),
         }
     }
-    (0..ts.len()).map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane])).collect()
+    (0..ts.len())
+        .map(|lane| backtrace(&ws.bt, rows, w, lane, score[lane], i2[lane], j2[lane], &mut ws.bt_i, &mut ws.bt_j, &mut ws.bt_s))
+        .collect()
 }
 
 /// Viterbi::Backtrace over the lane-interleaved byte matrix.
-fn backtrace(bt: &[u8], rows: usize, w: usize, lane: usize, score: f32, bi: i32, bj: i32) -> VitOut {
+#[allow(clippy::too_many_arguments)]
+fn backtrace(
+    bt: &[u8],
+    rows: usize,
+    w: usize,
+    lane: usize,
+    score: f32,
+    bi: i32,
+    bj: i32,
+    ws_i: &mut Vec<i32>,
+    ws_j: &mut Vec<i32>,
+    ws_s: &mut Vec<u8>,
+) -> VitOut {
     let cap = (bi + bj + 2) as usize;
-    let mut out = VitOut { score, i2: bi, j2: bj, i_steps: vec![0; cap], j_steps: vec![0; cap], states: vec![0; cap], ..Default::default() };
+    if ws_i.len() < cap {
+        ws_i.resize(cap, 0);
+        ws_j.resize(cap, 0);
+        ws_s.resize(cap, 0);
+    }
     let get = |i: i32, j: i32| bt[(i as usize * rows + j as usize) * w + lane];
     let (mut i, mut j, mut state, mut step, mut matched) = (bi, bj, S_MM, 0usize, 0);
+    ws_i[0] = 0;
+    ws_j[0] = 0;
+    ws_s[0] = 0;
     while state != S_STOP {
         step += 1;
-        out.states[step] = state;
-        out.i_steps[step] = i;
-        out.j_steps[step] = j;
+        ws_s[step] = state;
+        ws_i[step] = i;
+        ws_j[step] = j;
         match state {
             S_MM => {
                 matched += 1;
@@ -245,10 +274,17 @@ fn backtrace(bt: &[u8], rows: usize, w: usize, lane: usize, score: f32, bi: i32,
             _ => panic!("Viterbi backtrace: invalid state {state} at ({i},{j})"),
         }
     }
-    out.states[step] = S_MM;
-    out.nsteps = step as i32;
-    out.matched_cols = matched;
-    out
+    ws_s[step] = S_MM;
+    VitOut {
+        score,
+        i2: bi,
+        j2: bj,
+        nsteps: step as i32,
+        matched_cols: matched,
+        i_steps: ws_i[..=step].to_vec(),
+        j_steps: ws_j[..=step].to_vec(),
+        states: ws_s[..=step].to_vec(),
+    }
 }
 
 macro_rules! dp_kernel {
@@ -299,7 +335,10 @@ macro_rules! dp_kernel {
                 let mut d_mi = neg;
                 let mut d_dg = neg;
                 let mut d_gd = neg;
-                $store(row, $set1((-(i as i32)) as f32 * pen_q));
+                let mut left_mm = $set1((-(i as i32)) as f32 * pen_q);
+                let mut left_gd = neg;
+                let mut left_im = neg;
+                $store(row, left_mm);
                 for x in 1..5 {
                     $store(row.add(x * W), neg);
                 }
@@ -312,11 +351,8 @@ macro_rules! dp_kernel {
                 let q_i2m = $set1(qtr1[T_I2M]);
                 let q_i2i = $set1(qtr0[T_I2I]);
                 let q_m2i = $set1(qtr0[T_M2I]);
-                let qp = &q.p[i * 20..i * 20 + 20];
-                let mut qv: [$vf; 20] = [$set1(0.0); 20];
-                for a in 0..20 {
-                    qv[a] = $set1(qp[a]);
-                }
+                let qp = q.p.as_ptr().add(i * 20);
+                let iv = $seti(i as i32);
                 let find_max = local || i == q.lq;
                 let btrow = bt.add(i * rows * W);
                 for j in 1..=lmax {
@@ -351,29 +387,28 @@ macro_rules! dp_kernel {
                     code = $imax(code, { let $am = m; let $av = mi_c; $ande });
                     s_mm = { let $ma = s_mm; let $mb = v; $maxe };
 
-                    // ScalarProd20Vec
+                    // ScalarProd20Vec: broadcast directly from L1-resident qp (zero stack spills)
                     let tpj = tp.add(j * 20 * W);
-                    let mut r0 = $mul($load(tpj), qv[0]);
-                    let mut r1 = $mul($load(tpj.add(W)), qv[1]);
-                    let mut r2 = $mul($load(tpj.add(2 * W)), qv[2]);
-                    let mut r3 = $mul($load(tpj.add(3 * W)), qv[3]);
+                    let mut r0 = $mul($load(tpj), $set1(*qp));
+                    let mut r1 = $mul($load(tpj.add(W)), $set1(*qp.add(1)));
+                    let mut r2 = $mul($load(tpj.add(2 * W)), $set1(*qp.add(2)));
+                    let mut r3 = $mul($load(tpj.add(3 * W)), $set1(*qp.add(3)));
                     let mut a = 4;
                     while a < 20 {
-                        r0 = $add($mul($load(tpj.add(a * W)), qv[a]), r0);
-                        r1 = $add($mul($load(tpj.add((a + 1) * W)), qv[a + 1]), r1);
-                        r2 = $add($mul($load(tpj.add((a + 2) * W)), qv[a + 2]), r2);
-                        r3 = $add($mul($load(tpj.add((a + 3) * W)), qv[a + 3]), r3);
+                        r0 = $add($mul($load(tpj.add(a * W)), $set1(*qp.add(a))), r0);
+                        r1 = $add($mul($load(tpj.add((a + 1) * W)), $set1(*qp.add(a + 1))), r1);
+                        r2 = $add($mul($load(tpj.add((a + 2) * W)), $set1(*qp.add(a + 2))), r2);
+                        r3 = $add($mul($load(tpj.add((a + 3) * W)), $set1(*qp.add(a + 3))), r3);
                         a += 4;
                     }
                     let dot = $add($add(r0, r1), $add(r2, r3));
                     let si = $add($log2(dot), shift_v);
                     s_mm = $add(s_mm, si);
 
-                    let cj1 = row.add((j - 1) * 5 * W);
                     let cj = row.add(j * 5 * W);
-                    let mm_j1 = $load(cj1);
-                    let gd_j1 = $load(cj1.add(3 * W));
-                    let im_j1 = $load(cj1.add(4 * W));
+                    let mm_j1 = left_mm;
+                    let gd_j1 = left_gd;
+                    let im_j1 = left_im;
                     let mm_j = $load(cj);
                     let dg_j = $load(cj.add(W));
                     let mi_j = $load(cj.add(2 * W));
@@ -400,31 +435,35 @@ macro_rules! dp_kernel {
                     code = $ixor(code, { let $am = { let $ga = a1; let $gb = c1; $gte }; let $av = b64; $ande });
                     let s_mi = { let $ma = a1; let $mb = c1; $maxe };
 
-                    let (s_mm, s_gd, s_im, s_dg, s_mi) = if $cell_off {
+                    let (s_mm_f, s_gd_f, s_im_f, s_dg_f, s_mi_f) = if $cell_off {
                         let co = { let $lbp = btrow.add(j * W); let $lneg = neg; $lcoe };
                         ($add(s_mm, co), $add(s_gd, co), $add(s_im, co), $add(s_dg, co), $add(s_mi, co))
                     } else {
                         (s_mm, s_gd, s_im, s_dg, s_mi)
                     };
+                    s_mm = s_mm_f;
+                    left_mm = s_mm_f;
+                    left_gd = s_gd_f;
+                    left_im = s_im_f;
 
-                    $store(cj, s_mm);
-                    $store(cj.add(W), s_dg);
-                    $store(cj.add(2 * W), s_mi);
-                    $store(cj.add(3 * W), s_gd);
-                    $store(cj.add(4 * W), s_im);
+                    $store(cj, s_mm_f);
+                    $store(cj.add(W), s_dg_f);
+                    $store(cj.add(2 * W), s_mi_f);
+                    $store(cj.add(3 * W), s_gd_f);
+                    $store(cj.add(4 * W), s_im_f);
                     { let $bp = btrow.add(j * W); let $bv = code; $sbe; }
 
                     if find_max {
                         let m = { let $ga = s_mm; let $gb = score; $gte };
                         j2v = { let $sm = m; let $sa = $seti(j as i32); let $sb = j2v; $sele };
-                        i2v = { let $sm = m; let $sa = $seti(i as i32); let $sb = i2v; $sele };
+                        i2v = { let $sm = m; let $sa = iv; let $sb = i2v; $sele };
                         score = { let $ma = s_mm; let $mb = score; $maxe };
                     }
                 }
                 if !local {
                     let m = { let $ga = s_mm; let $gb = score; $gte };
                     j2v = { let $sm = m; let $sa = $seti(lmax as i32); let $sb = j2v; $sele };
-                    i2v = { let $sm = m; let $sa = $seti(i as i32); let $sb = i2v; $sele };
+                    i2v = { let $sm = m; let $sa = iv; let $sb = i2v; $sele };
                     score = { let $ma = s_mm; let $mb = score; $maxe };
                 }
             }

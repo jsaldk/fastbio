@@ -1317,6 +1317,33 @@ impl Alignment {
         pb: &[f32; 20],
         sim: &[[f32; 20]; 20],
     ) {
+        self.frequencies_and_transitions_impl(q, use_global_weights, par, maxseqdis, false, pb, sim);
+    }
+
+    /// Template variant: caps stored display sequences at `maxseqdis` while still populating
+    /// `kfirst` and all secondary-structure tracks regardless of their position.
+    pub(crate) fn frequencies_and_transitions_template(
+        &mut self,
+        q: &mut Hmm,
+        use_global_weights: bool,
+        par: &Parameters,
+        maxseqdis: usize,
+        pb: &[f32; 20],
+        sim: &[[f32; 20]; 20],
+    ) {
+        self.frequencies_and_transitions_impl(q, use_global_weights, par, maxseqdis, true, pb, sim);
+    }
+
+    fn frequencies_and_transitions_impl(
+        &mut self,
+        q: &mut Hmm,
+        use_global_weights: bool,
+        par: &Parameters,
+        maxseqdis: usize,
+        template_cap: bool,
+        pb: &[f32; 20],
+        sim: &[[f32; 20]; 20],
+    ) {
         let big_l = self.l;
         let n_in = self.n_in;
         q.resize(big_l);
@@ -1466,24 +1493,43 @@ impl Alignment {
                 q.seq.push(first_seq);
             }
         }
+        let mut ss_rem = (self.kss_dssp >= 0) as u8
+            + (self.ksa_dssp >= 0) as u8
+            + (self.kss_pred >= 0) as u8
+            + (self.kss_conf >= 0) as u8;
         for k in 0..n_in {
             if self.display[k] == 0 {
                 continue;
             }
-            if n as usize >= maxseqdis {
-                if par.mark {
-                    eprintln!("WARNING: maximum number {maxseqdis} of sequences for display of alignment exceeded");
-                }
-                break;
-            }
             let ki = k as i32;
+            let is_ss = ki == self.kss_dssp
+                || ki == self.ksa_dssp
+                || ki == self.kss_pred
+                || ki == self.kss_conf;
+            if !template_cap {
+                if n as usize >= maxseqdis {
+                    if par.mark {
+                        eprintln!("WARNING: maximum number {maxseqdis} of sequences for display of alignment exceeded");
+                    }
+                    break;
+                }
+            } else if !is_ss && n as usize >= maxseqdis && (ki != self.kfirst || q.nfirst >= 0) {
+                if ss_rem == 0 && (self.kfirst < 0 || q.nfirst >= 0) {
+                    break;
+                }
+                continue;
+            }
             let nn = if ki == self.kss_dssp {
+                ss_rem -= 1;
                 q.nss_dssp
             } else if ki == self.ksa_dssp {
+                ss_rem -= 1;
                 q.nsa_dssp
             } else if ki == self.kss_pred {
+                ss_rem -= 1;
                 q.nss_pred
             } else if ki == self.kss_conf {
+                ss_rem -= 1;
                 q.nss_conf
             } else {
                 if ki == self.kfirst {

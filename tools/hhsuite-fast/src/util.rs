@@ -40,7 +40,7 @@ pub fn fpow2(x: f32) -> f32 {
     f32::from_bits((y.to_bits() as i32).wrapping_add(lx << 23) as u32)
 }
 
-struct Log2Tables {
+pub(crate) struct Log2Tables {
     lg2: [f32; 1025],
     diff: [f32; 1025],
 }
@@ -112,26 +112,34 @@ fn log2_tables() -> &'static Log2Tables {
     }
 }
 
-/// `fast_log2` evaluated from an upstream call site in `site`'s translation unit: if no
-/// table exists yet, this call builds it with that unit's variant (upstream's inline static).
 #[inline]
-pub fn fast_log2_at(site: Log2Site, x: f32) -> f32 {
-    fast_log2_init(site);
-    fast_log2(x)
+pub(crate) fn log2_tables_at(site: Log2Site) -> &'static Log2Tables {
+    &LOG2.get_or_init(|| (site, build_log2(site))).1
 }
 
-/// `fast_log2`: table-interpolated log2 (max dev 1.5e-5). Returns -100000 for x <= 0.
-#[inline]
-pub fn fast_log2(x: f32) -> f32 {
+#[inline(always)]
+pub(crate) fn fast_log2_with(t: &Log2Tables, x: f32) -> f32 {
     if x <= 0.0 {
         return -100000.0;
     }
-    let t = log2_tables();
     let bits = x.to_bits() as i32;
     let a = ((bits & 0x7F80_0000) >> 23) - 0x7f;
     let b = ((bits & 0x007F_E000) >> 13) as usize;
     let c = bits & 0x0000_1FFF;
     a as f32 + t.lg2[b] + t.diff[b] * c as f32
+}
+
+/// `fast_log2` evaluated from an upstream call site in `site`'s translation unit: if no
+/// table exists yet, this call builds it with that unit's variant (upstream's inline static).
+#[inline]
+pub fn fast_log2_at(site: Log2Site, x: f32) -> f32 {
+    fast_log2_with(log2_tables_at(site), x)
+}
+
+/// `fast_log2`: table-interpolated log2 (max dev 1.5e-5). Returns -100000 for x <= 0.
+#[inline]
+pub fn fast_log2(x: f32) -> f32 {
+    fast_log2_with(log2_tables(), x)
 }
 
 /// `safe_log2`: `1.442695041 * log(x)` in double precision from a float argument (`logf`).
