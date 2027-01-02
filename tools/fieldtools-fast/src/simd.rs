@@ -224,14 +224,23 @@ mod x86 {
         (t[0] + t[1]) + (t[2] + t[3])
     }
 
-    /// 4 lane terms of a point target starting at atom `i` (fused r2).
+    /// 4 lane terms of a point target starting at atom `i` (fused r2) using hoisted target coords.
     #[inline(always)]
-    unsafe fn point_terms4(xs: *const f32, ys: *const f32, zs: *const f32, qs: *const f64, i: usize, g: &TargetGeom) -> (__m256d, __m256d, __m256d) {
-        let dx = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xs.add(i))), _mm256_set1_pd(g.tx));
-        let dy = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(ys.add(i))), _mm256_set1_pd(g.ty));
-        let dz = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zs.add(i))), _mm256_set1_pd(g.tz));
+    unsafe fn point_terms4_hoisted(
+        xs: *const f32,
+        ys: *const f32,
+        zs: *const f32,
+        qs: *const f64,
+        i: usize,
+        tx: __m256d,
+        ty: __m256d,
+        tz: __m256d,
+    ) -> (__m256d, __m256d) {
+        let dx = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xs.add(i))), tx);
+        let dy = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(ys.add(i))), ty);
+        let dz = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zs.add(i))), tz);
         let r2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
-        (_mm256_loadu_pd(qs.add(i)), r2, dx)
+        (_mm256_loadu_pd(qs.add(i)), r2)
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -239,16 +248,43 @@ mod x86 {
         let n = xs.len();
         let nb = n / 4 * 4;
         let (xp, yp, zp, qp) = (xs.as_ptr(), ys.as_ptr(), zs.as_ptr(), qs.as_ptr());
+        let (tx, ty, tz) = (_mm256_set1_pd(g.tx), _mm256_set1_pd(g.ty), _mm256_set1_pd(g.tz));
         let mut af = _mm256_setzero_pd();
         let mut ae = _mm256_setzero_pd();
         let mut i = 0;
-        while i < nb {
-            let (q, r2, _) = point_terms4(xp, yp, zp, qp, i, g);
-            af = _mm256_add_pd(af, _mm256_div_pd(q, r2));
-            if energy {
+        if energy {
+            while i + 8 <= nb {
+                let (q0, r2_0) = point_terms4_hoisted(xp, yp, zp, qp, i, tx, ty, tz);
+                let (q1, r2_1) = point_terms4_hoisted(xp, yp, zp, qp, i + 4, tx, ty, tz);
+                let f0 = _mm256_div_pd(q0, r2_0);
+                let f1 = _mm256_div_pd(q1, r2_1);
+                let e0 = _mm256_div_pd(q0, _mm256_sqrt_pd(r2_0));
+                let e1 = _mm256_div_pd(q1, _mm256_sqrt_pd(r2_1));
+                af = _mm256_add_pd(af, f0);
+                af = _mm256_add_pd(af, f1);
+                ae = _mm256_add_pd(ae, e0);
+                ae = _mm256_add_pd(ae, e1);
+                i += 8;
+            }
+            if i < nb {
+                let (q, r2) = point_terms4_hoisted(xp, yp, zp, qp, i, tx, ty, tz);
+                af = _mm256_add_pd(af, _mm256_div_pd(q, r2));
                 ae = _mm256_add_pd(ae, _mm256_div_pd(q, _mm256_sqrt_pd(r2)));
             }
-            i += 4;
+        } else {
+            while i + 8 <= nb {
+                let (q0, r2_0) = point_terms4_hoisted(xp, yp, zp, qp, i, tx, ty, tz);
+                let (q1, r2_1) = point_terms4_hoisted(xp, yp, zp, qp, i + 4, tx, ty, tz);
+                let f0 = _mm256_div_pd(q0, r2_0);
+                let f1 = _mm256_div_pd(q1, r2_1);
+                af = _mm256_add_pd(af, f0);
+                af = _mm256_add_pd(af, f1);
+                i += 8;
+            }
+            if i < nb {
+                let (q, r2) = point_terms4_hoisted(xp, yp, zp, qp, i, tx, ty, tz);
+                af = _mm256_add_pd(af, _mm256_div_pd(q, r2));
+            }
         }
         super::finish_point_fp64(xs, ys, zs, qs, g, energy, nb, hsum4(af), if energy { hsum4(ae) } else { 0.0 })
     }
@@ -258,22 +294,40 @@ mod x86 {
         let n = xs.len();
         let nb = n / 4 * 4;
         let (xp, yp, zp, qp) = (xs.as_ptr(), ys.as_ptr(), zs.as_ptr(), qs.as_ptr());
+        let (tx, ty, tz) = (_mm256_set1_pd(g.tx), _mm256_set1_pd(g.ty), _mm256_set1_pd(g.tz));
+        let (vx, vy, vz) = (_mm256_set1_pd(g.vx), _mm256_set1_pd(g.vy), _mm256_set1_pd(g.vz));
         let mut af = _mm256_setzero_pd();
         let mut i = 0;
-        while i < nb {
-            let dx = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xp.add(i))), _mm256_set1_pd(g.tx));
-            let dy = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(yp.add(i))), _mm256_set1_pd(g.ty));
-            let dz = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zp.add(i))), _mm256_set1_pd(g.tz));
+        while i + 8 <= nb {
+            let dx0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xp.add(i))), tx);
+            let dy0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(yp.add(i))), ty);
+            let dz0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zp.add(i))), tz);
+            let dx1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xp.add(i + 4))), tx);
+            let dy1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(yp.add(i + 4))), ty);
+            let dz1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zp.add(i + 4))), tz);
+            let r2_0 = _mm256_fmadd_pd(dz0, dz0, _mm256_fmadd_pd(dy0, dy0, _mm256_mul_pd(dx0, dx0)));
+            let r2_1 = _mm256_fmadd_pd(dz1, dz1, _mm256_fmadd_pd(dy1, dy1, _mm256_mul_pd(dx1, dx1)));
+            let r3_0 = _mm256_mul_pd(r2_0, _mm256_sqrt_pd(r2_0));
+            let r3_1 = _mm256_mul_pd(r2_1, _mm256_sqrt_pd(r2_1));
+            let dot0 = _mm256_fmadd_pd(dz0, vz, _mm256_fmadd_pd(dy0, vy, _mm256_mul_pd(dx0, vx)));
+            let dot1 = _mm256_fmadd_pd(dz1, vz, _mm256_fmadd_pd(dy1, vy, _mm256_mul_pd(dx1, vx)));
+            let num0 = _mm256_mul_pd(_mm256_loadu_pd(qp.add(i)), dot0);
+            let num1 = _mm256_mul_pd(_mm256_loadu_pd(qp.add(i + 4)), dot1);
+            let t0 = _mm256_div_pd(num0, r3_0);
+            let t1 = _mm256_div_pd(num1, r3_1);
+            af = _mm256_add_pd(af, t0);
+            af = _mm256_add_pd(af, t1);
+            i += 8;
+        }
+        if i < nb {
+            let dx = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(xp.add(i))), tx);
+            let dy = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(yp.add(i))), ty);
+            let dz = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(zp.add(i))), tz);
             let r2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
             let r3 = _mm256_mul_pd(r2, _mm256_sqrt_pd(r2));
-            let dot = _mm256_fmadd_pd(
-                dz,
-                _mm256_set1_pd(g.vz),
-                _mm256_fmadd_pd(dy, _mm256_set1_pd(g.vy), _mm256_mul_pd(dx, _mm256_set1_pd(g.vx))),
-            );
+            let dot = _mm256_fmadd_pd(dz, vz, _mm256_fmadd_pd(dy, vy, _mm256_mul_pd(dx, vx)));
             let num = _mm256_mul_pd(_mm256_loadu_pd(qp.add(i)), dot);
             af = _mm256_add_pd(af, _mm256_div_pd(num, r3));
-            i += 4;
         }
         super::finish_vector_fp64(xs, ys, zs, qs, g, nb, hsum4(af))
     }
@@ -302,13 +356,39 @@ mod x86 {
         let (xp, yp, zp, qp) = (xs.as_ptr(), ys.as_ptr(), zs.as_ptr(), qs.as_ptr());
         let (mut flo, mut fhi, mut elo, mut ehi) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
         let mut i = 0;
-        while i < nb {
-            let (q, r2) = point_terms8_f32(xp, yp, zp, qp, i, t);
-            acc8(&mut flo, &mut fhi, _mm256_div_ps(q, r2));
-            if energy {
+        if energy {
+            while i + 16 <= nb {
+                let (q0, r2_0) = point_terms8_f32(xp, yp, zp, qp, i, t);
+                let (q1, r2_1) = point_terms8_f32(xp, yp, zp, qp, i + 8, t);
+                let f0 = _mm256_div_ps(q0, r2_0);
+                let f1 = _mm256_div_ps(q1, r2_1);
+                let e0 = _mm256_div_ps(q0, _mm256_sqrt_ps(r2_0));
+                let e1 = _mm256_div_ps(q1, _mm256_sqrt_ps(r2_1));
+                acc8(&mut flo, &mut fhi, f0);
+                acc8(&mut flo, &mut fhi, f1);
+                acc8(&mut elo, &mut ehi, e0);
+                acc8(&mut elo, &mut ehi, e1);
+                i += 16;
+            }
+            if i < nb {
+                let (q, r2) = point_terms8_f32(xp, yp, zp, qp, i, t);
+                acc8(&mut flo, &mut fhi, _mm256_div_ps(q, r2));
                 acc8(&mut elo, &mut ehi, _mm256_div_ps(q, _mm256_sqrt_ps(r2)));
             }
-            i += 8;
+        } else {
+            while i + 16 <= nb {
+                let (q0, r2_0) = point_terms8_f32(xp, yp, zp, qp, i, t);
+                let (q1, r2_1) = point_terms8_f32(xp, yp, zp, qp, i + 8, t);
+                let f0 = _mm256_div_ps(q0, r2_0);
+                let f1 = _mm256_div_ps(q1, r2_1);
+                acc8(&mut flo, &mut fhi, f0);
+                acc8(&mut flo, &mut fhi, f1);
+                i += 16;
+            }
+            if i < nb {
+                let (q, r2) = point_terms8_f32(xp, yp, zp, qp, i, t);
+                acc8(&mut flo, &mut fhi, _mm256_div_ps(q, r2));
+            }
         }
         let sf = hsum4(_mm256_add_pd(flo, fhi));
         let se = if energy { hsum4(_mm256_add_pd(elo, ehi)) } else { 0.0 };
@@ -324,7 +404,26 @@ mod x86 {
         let (xp, yp, zp, qp) = (xs.as_ptr(), ys.as_ptr(), zs.as_ptr(), qs.as_ptr());
         let (mut lo, mut hi) = (_mm256_setzero_pd(), _mm256_setzero_pd());
         let mut i = 0;
-        while i < nb {
+        while i + 16 <= nb {
+            let dx0 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), tx);
+            let dy0 = _mm256_sub_ps(_mm256_loadu_ps(yp.add(i)), ty);
+            let dz0 = _mm256_sub_ps(_mm256_loadu_ps(zp.add(i)), tz);
+            let dx1 = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i + 8)), tx);
+            let dy1 = _mm256_sub_ps(_mm256_loadu_ps(yp.add(i + 8)), ty);
+            let dz1 = _mm256_sub_ps(_mm256_loadu_ps(zp.add(i + 8)), tz);
+            let r2_0 = _mm256_fmadd_ps(dz0, dz0, _mm256_fmadd_ps(dy0, dy0, _mm256_mul_ps(dx0, dx0)));
+            let r2_1 = _mm256_fmadd_ps(dz1, dz1, _mm256_fmadd_ps(dy1, dy1, _mm256_mul_ps(dx1, dx1)));
+            let r3_0 = _mm256_mul_ps(r2_0, _mm256_sqrt_ps(r2_0));
+            let r3_1 = _mm256_mul_ps(r2_1, _mm256_sqrt_ps(r2_1));
+            let dot0 = _mm256_fmadd_ps(dz0, vz, _mm256_fmadd_ps(dy0, vy, _mm256_mul_ps(dx0, vx)));
+            let dot1 = _mm256_fmadd_ps(dz1, vz, _mm256_fmadd_ps(dy1, vy, _mm256_mul_ps(dx1, vx)));
+            let t0 = _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(qp.add(i)), dot0), r3_0);
+            let t1 = _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(qp.add(i + 8)), dot1), r3_1);
+            acc8(&mut lo, &mut hi, t0);
+            acc8(&mut lo, &mut hi, t1);
+            i += 16;
+        }
+        if i < nb {
             let dx = _mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), tx);
             let dy = _mm256_sub_ps(_mm256_loadu_ps(yp.add(i)), ty);
             let dz = _mm256_sub_ps(_mm256_loadu_ps(zp.add(i)), tz);
@@ -332,7 +431,6 @@ mod x86 {
             let r3 = _mm256_mul_ps(r2, _mm256_sqrt_ps(r2));
             let dot = _mm256_fmadd_ps(dz, vz, _mm256_fmadd_ps(dy, vy, _mm256_mul_ps(dx, vx)));
             acc8(&mut lo, &mut hi, _mm256_div_ps(_mm256_mul_ps(_mm256_loadu_ps(qp.add(i)), dot), r3));
-            i += 8;
         }
         super::finish_vector_fp32(xs, ys, zs, qs, g, nb, hsum4(_mm256_add_pd(lo, hi)))
     }
@@ -368,7 +466,16 @@ mod x86 {
             i += 8;
         }
         if i < nb {
-            let (q, r2, _) = point_terms4(xp, yp, zp, qp, i, g);
+            let (q, r2) = point_terms4_hoisted(
+                xp,
+                yp,
+                zp,
+                qp,
+                i,
+                _mm256_set1_pd(g.tx),
+                _mm256_set1_pd(g.ty),
+                _mm256_set1_pd(g.tz),
+            );
             af = _mm256_add_pd(af, _mm256_div_pd(q, r2));
             if energy {
                 ae = _mm256_add_pd(ae, _mm256_div_pd(q, _mm256_sqrt_pd(r2)));

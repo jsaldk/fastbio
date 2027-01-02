@@ -1,7 +1,7 @@
 use crate::cuda::FieldGpu;
 use crate::simd::{self, RunSums, SimdBackend, TargetGeom};
 use crate::topology::{QmChargesData, Target, Topology};
-use crate::trajectory::{Frame, NetCdfStream, Trajectory};
+use crate::trajectory::{Frame, Trajectory, TrajectoryStream};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -234,7 +234,7 @@ fn eval_target_cpu_into(
 #[allow(clippy::too_many_arguments)]
 pub fn compute_fields_stream(
     topo: &Topology,
-    stream: &NetCdfStream,
+    stream: &TrajectoryStream,
     targets: &[Target],
     solvent_list: &[String],
     qm_charges: Option<&QmChargesData>,
@@ -278,8 +278,10 @@ pub fn compute_fields_stream(
 
     let simd = SimdBackend::detect();
     let workers = threads.max(1).min(n_frames.max(1));
+    let batch = (n_frames / (workers * 4)).clamp(1, 8);
     let next_frame = AtomicUsize::new(0);
     let stride_f = n_targets * n_comp;
+    let est_per_worker = n_frames.div_ceil(workers);
 
     struct WorkerBuf {
         frame_ids: Vec<usize>,
@@ -290,9 +292,13 @@ pub fn compute_fields_stream(
 
     let mut worker_bufs: Vec<WorkerBuf> = (0..workers)
         .map(|_| WorkerBuf {
-            frame_ids: Vec::new(),
-            fields: Vec::new(),
-            energies: Vec::new(),
+            frame_ids: Vec::with_capacity(est_per_worker),
+            fields: Vec::with_capacity(est_per_worker * stride_f),
+            energies: if calc_energy {
+                Vec::with_capacity(est_per_worker * stride_f)
+            } else {
+                Vec::new()
+            },
             err: None,
         })
         .collect();
@@ -311,44 +317,47 @@ pub fn compute_fields_stream(
             Vec::new()
         };
         loop {
-            let f = next_frame.fetch_add(1, Ordering::Relaxed);
-            if f >= n_frames {
+            let f0 = next_frame.fetch_add(batch, Ordering::Relaxed);
+            if f0 >= n_frames {
                 break;
             }
-            if let Err(e) = stream.read_frame_into(f, &mut raw_buf, &mut frame) {
-                wb.err = Some(e);
-                break;
-            }
-            let (qf64, qf32) = charges_of(f);
-            wb.frame_ids.push(f);
-            let f_base = wb.fields.len();
-            wb.fields.resize(f_base + stride_f, 0.0);
-            if calc_energy {
-                wb.energies.resize(f_base + stride_f, 0.0);
-            }
-            for t in 0..n_targets {
-                let off = f_base + t * n_comp;
-                let ce_opt = if calc_energy {
-                    Some(comp_e.as_mut_slice())
-                } else {
-                    None
-                };
-                eval_target_cpu_into(
-                    &frame,
-                    qf64,
-                    qf32,
-                    &targets[t],
-                    &target_runs[t],
-                    &schema,
-                    calc_energy,
-                    precision,
-                    simd,
-                    &mut comp_f,
-                    ce_opt,
-                );
-                wb.fields[off..off + n_comp].copy_from_slice(&comp_f);
+            let f1 = (f0 + batch).min(n_frames);
+            for f in f0..f1 {
+                if let Err(e) = stream.read_frame_into(f, &mut raw_buf, &mut frame) {
+                    wb.err = Some(e);
+                    return;
+                }
+                let (qf64, qf32) = charges_of(f);
+                wb.frame_ids.push(f);
+                let f_base = wb.fields.len();
+                wb.fields.resize(f_base + stride_f, 0.0);
                 if calc_energy {
-                    wb.energies[off..off + n_comp].copy_from_slice(&comp_e);
+                    wb.energies.resize(f_base + stride_f, 0.0);
+                }
+                for t in 0..n_targets {
+                    let off = f_base + t * n_comp;
+                    let ce_opt = if calc_energy {
+                        Some(comp_e.as_mut_slice())
+                    } else {
+                        None
+                    };
+                    eval_target_cpu_into(
+                        &frame,
+                        qf64,
+                        qf32,
+                        &targets[t],
+                        &target_runs[t],
+                        &schema,
+                        calc_energy,
+                        precision,
+                        simd,
+                        &mut comp_f,
+                        ce_opt,
+                    );
+                    wb.fields[off..off + n_comp].copy_from_slice(&comp_f);
+                    if calc_energy {
+                        wb.energies[off..off + n_comp].copy_from_slice(&comp_e);
+                    }
                 }
             }
         }

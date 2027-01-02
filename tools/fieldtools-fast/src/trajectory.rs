@@ -288,6 +288,57 @@ fn parse_netcdf3_header(
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn decode_netcdf3_f32_aos_to_soa_ssse3(
+    src: *const u8,
+    xs: *mut f32,
+    ys: *mut f32,
+    zs: *mut f32,
+    n: usize,
+) {
+    use std::arch::x86_64::*;
+    const fn shuf(z: i32, y: i32, x: i32, w: i32) -> i32 {
+        (z << 6) | (y << 4) | (x << 2) | w
+    }
+    let bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // 4 atoms = 48 bytes = [x0 y0 z0 x1] [y1 z1 x2 y2] [z2 x3 y3 z3]
+        let p = src.add(i * 12) as *const __m128i;
+        let v0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(p), bswap));
+        let v1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(p.add(1)), bswap));
+        let v2 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(p.add(2)), bswap));
+
+        // x0=v0[0], x1=v0[3], x2=v1[2], x3=v2[1]
+        let x_lo = _mm_shuffle_ps(v0, v1, shuf(2, 2, 3, 0)); // [x0, x1, x2, x2]
+        let x_hi = _mm_shuffle_ps(v1, v2, shuf(1, 1, 2, 2)); // [x2, x2, x3, x3]
+        let xv = _mm_shuffle_ps(x_lo, x_hi, shuf(2, 0, 1, 0)); // [x0, x1, x2, x3]
+
+        // y0=v0[1], y1=v1[0], y2=v1[3], y3=v2[2]
+        let y_lo = _mm_shuffle_ps(v0, v1, shuf(0, 0, 1, 1)); // [y0, y0, y1, y1]
+        let y_hi = _mm_shuffle_ps(v1, v2, shuf(2, 2, 3, 3)); // [y2, y2, y3, y3]
+        let yv = _mm_shuffle_ps(y_lo, y_hi, shuf(2, 0, 2, 0)); // [y0, y1, y2, y3]
+
+        // z0=v0[2], z1=v1[1], z2=v2[0], z3=v2[3]
+        let z_lo = _mm_shuffle_ps(v0, v1, shuf(1, 1, 2, 2)); // [z0, z0, z1, z1]
+        let z_hi = _mm_shuffle_ps(v2, v2, shuf(3, 3, 0, 0)); // [z2, z2, z3, z3]
+        let zv = _mm_shuffle_ps(z_lo, z_hi, shuf(2, 0, 2, 0)); // [z0, z1, z2, z3]
+
+        _mm_storeu_ps(xs.add(i), xv);
+        _mm_storeu_ps(ys.add(i), yv);
+        _mm_storeu_ps(zs.add(i), zv);
+        i += 4;
+    }
+    while i < n {
+        let off = i * 12;
+        *xs.add(i) = f32::from_be_bytes(*(src.add(off) as *const [u8; 4]));
+        *ys.add(i) = f32::from_be_bytes(*(src.add(off + 4) as *const [u8; 4]));
+        *zs.add(i) = f32::from_be_bytes(*(src.add(off + 8) as *const [u8; 4]));
+        i += 1;
+    }
+}
+
 #[inline]
 fn decode_netcdf3_frame_into(
     slice: &[u8],
@@ -301,6 +352,21 @@ fn decode_netcdf3_frame_into(
         frame.xs.resize(kept_atoms, 0.0);
         frame.ys.resize(kept_atoms, 0.0);
         frame.zs.resize(kept_atoms, 0.0);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("ssse3") && slice.len() >= kept_atoms * 12 {
+                unsafe {
+                    decode_netcdf3_f32_aos_to_soa_ssse3(
+                        slice.as_ptr(),
+                        frame.xs.as_mut_ptr(),
+                        frame.ys.as_mut_ptr(),
+                        frame.zs.as_mut_ptr(),
+                        kept_atoms,
+                    );
+                }
+                return;
+            }
+        }
         for (((x, y), z), c) in frame
             .xs
             .iter_mut()
@@ -431,6 +497,330 @@ impl NetCdfStream {
             frame,
         );
         Ok(())
+    }
+}
+
+/// Streaming CHARMM/NAMD/OpenMM DCD reader backed by `pread` into per-worker scratch buffers.
+/// Keeps peak RSS proportional to `threads * frame_bytes` instead of full trajectory size,
+/// and enables full multi-threaded decoding + field evaluation on DCD trajectories.
+pub struct DcdStream {
+    file: File,
+    is_le: bool,
+    orig_n_atoms: usize,
+    kept_atoms: usize,
+    coord_bytes: usize,
+    xyz_block_bytes: usize,
+    /// When `frame_offsets` is `None`, frames are stored at fixed stride `xyz_block_bytes`
+    /// starting at `data_start` (`n_frames` frames total). When `Some`, stores exact byte
+    /// offset of each frame's X-coordinate block (after any per-frame unit-cell block).
+    data_start: u64,
+    n_frames: usize,
+    frame_offsets: Option<Vec<u64>>,
+    keep_mask: Option<Vec<bool>>,
+}
+
+impl DcdStream {
+    /// Open `path` as a streaming DCD reader; returns `Ok(None)` for non-DCD files.
+    pub fn open(path: &Path, keep_mask: Option<&[bool]>) -> Result<Option<Self>, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("Failed to open trajectory {}: {}", path.display(), e))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat trajectory {}: {}", path.display(), e))?
+            .len() as usize;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut probe = [0u8; 8];
+        if file_len >= 8 {
+            pread_exact(file.as_raw_fd(), &mut probe, 0)?;
+        }
+        let is_dcd = ext == "dcd" || (file_len >= 8 && &probe[4..8] == b"CORD");
+        if !is_dcd {
+            return Ok(None);
+        }
+        if file_len < 100 {
+            return Err("DCD file too short".to_string());
+        }
+
+        let fd = file.as_raw_fd();
+        let mut hdr = [0u8; 92];
+        pread_exact(fd, &mut hdr, 0)?;
+        let le_hdr = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let is_le = le_hdr == 84;
+        let decode_u32 = |b: [u8; 4]| -> u32 {
+            if is_le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        let pread_u32 = |off: usize| -> Result<u32, String> {
+            if off.checked_add(4).map(|e| e > file_len).unwrap_or(true) {
+                return Err("Unexpected EOF in DCD".to_string());
+            }
+            let mut b = [0u8; 4];
+            pread_exact(fd, &mut b, off as u64)?;
+            Ok(decode_u32(b))
+        };
+
+        let hdr_len = decode_u32(hdr[0..4].try_into().unwrap()) as usize;
+        if hdr_len != 84 || &hdr[4..8] != b"CORD" {
+            return Err("Invalid DCD header (expected CORD)".to_string());
+        }
+        let has_extra_block = decode_u32(hdr[48..52].try_into().unwrap()) != 0;
+        let mut pos = 92usize;
+
+        // Title block
+        let title_len = pread_u32(pos)? as usize;
+        pos = pos
+            .checked_add(4)
+            .and_then(|p| p.checked_add(title_len))
+            .and_then(|p| p.checked_add(4))
+            .ok_or_else(|| "DCD title block length overflow".to_string())?;
+        if pos > file_len {
+            return Err("Unexpected EOF in DCD title block".to_string());
+        }
+
+        // Natoms block
+        let natom_blk_len = pread_u32(pos)? as usize;
+        if natom_blk_len != 4 {
+            return Err("Invalid DCD natom block".to_string());
+        }
+        let orig_n_atoms = pread_u32(pos + 4)? as usize;
+        pos = pos
+            .checked_add(12)
+            .ok_or_else(|| "DCD header overflow".to_string())?;
+        if pos > file_len {
+            return Err("Unexpected EOF in DCD natom block".to_string());
+        }
+
+        let kept_atoms = match keep_mask {
+            Some(m) => {
+                if m.len() != orig_n_atoms {
+                    return Err(format!(
+                        "TIP4P mask length {} != DCD atom count {}",
+                        m.len(),
+                        orig_n_atoms
+                    ));
+                }
+                m.iter().filter(|&&b| b).count()
+            }
+            None => orig_n_atoms,
+        };
+
+        let coord_bytes = orig_n_atoms
+            .checked_mul(4)
+            .ok_or_else(|| "DCD coordinate size overflow".to_string())?;
+        let single_arr_bytes = coord_bytes
+            .checked_add(8)
+            .ok_or_else(|| "DCD coordinate block overflow".to_string())?;
+        let xyz_block_bytes = single_arr_bytes
+            .checked_mul(3)
+            .ok_or_else(|| "DCD frame size overflow".to_string())?;
+
+        if !has_extra_block {
+            let rem = file_len - pos;
+            if rem < 4 {
+                return Err("No frames found in DCD".to_string());
+            }
+            if rem % xyz_block_bytes >= 4 {
+                return Err("Unexpected EOF in DCD coordinates".to_string());
+            }
+            let n_frames = rem / xyz_block_bytes;
+            if n_frames == 0 {
+                return Err("No frames found in DCD".to_string());
+            }
+            return Ok(Some(DcdStream {
+                file,
+                is_le,
+                orig_n_atoms,
+                kept_atoms,
+                coord_bytes,
+                xyz_block_bytes,
+                data_start: pos as u64,
+                n_frames,
+                frame_offsets: None,
+                keep_mask: keep_mask.map(|m| m.to_vec()),
+            }));
+        }
+
+        // Extra unit-cell block per frame: scan compact 4-byte headers to record exact offsets.
+        let mut frame_offsets = Vec::new();
+        while pos + 4 <= file_len {
+            let uc_len = pread_u32(pos)? as usize;
+            pos = pos
+                .checked_add(4)
+                .and_then(|p| p.checked_add(uc_len))
+                .and_then(|p| p.checked_add(4))
+                .ok_or_else(|| "DCD unit-cell block overflow".to_string())?;
+            if pos + 4 > file_len {
+                break;
+            }
+            if pos.checked_add(xyz_block_bytes).map(|e| e > file_len).unwrap_or(true) {
+                return Err("Unexpected EOF in DCD coordinates".to_string());
+            }
+            frame_offsets.push(pos as u64);
+            pos += xyz_block_bytes;
+        }
+        if frame_offsets.is_empty() {
+            return Err("No frames found in DCD".to_string());
+        }
+        let n_frames = frame_offsets.len();
+        Ok(Some(DcdStream {
+            file,
+            is_le,
+            orig_n_atoms,
+            kept_atoms,
+            coord_bytes,
+            xyz_block_bytes,
+            data_start: 0,
+            n_frames,
+            frame_offsets: Some(frame_offsets),
+            keep_mask: keep_mask.map(|m| m.to_vec()),
+        }))
+    }
+
+    pub fn n_frames(&self) -> usize {
+        self.n_frames
+    }
+
+    pub fn n_atoms(&self) -> usize {
+        self.kept_atoms
+    }
+
+    pub fn read_frame_into(
+        &self,
+        f: usize,
+        raw_buf: &mut Vec<u8>,
+        frame: &mut Frame,
+    ) -> Result<(), String> {
+        if raw_buf.len() < self.xyz_block_bytes {
+            raw_buf.resize(self.xyz_block_bytes, 0);
+        }
+        let offset = match &self.frame_offsets {
+            Some(offs) => offs[f],
+            None => self.data_start + (f as u64) * (self.xyz_block_bytes as u64),
+        };
+        let slice = &mut raw_buf[..self.xyz_block_bytes];
+        pread_exact(self.file.as_raw_fd(), slice, offset)?;
+
+        let single = self.coord_bytes + 8;
+        let is_le = self.is_le;
+        let read_u32 = |off: usize| -> usize {
+            let b: [u8; 4] = slice[off..off + 4].try_into().unwrap();
+            (if is_le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }) as usize
+        };
+        for axis in 0..3 {
+            let blk_len = read_u32(axis * single);
+            if blk_len != self.coord_bytes {
+                return Err(format!(
+                    "DCD coordinate block size {} != {}",
+                    blk_len, self.coord_bytes
+                ));
+            }
+        }
+
+        let x_bytes = &slice[4..4 + self.coord_bytes];
+        let y_bytes = &slice[single + 4..single + 4 + self.coord_bytes];
+        let z_bytes = &slice[2 * single + 4..2 * single + 4 + self.coord_bytes];
+
+        let copy_axis = |src: &[u8], dst: &mut Vec<f32>| {
+            if self.keep_mask.is_none() {
+                dst.resize(self.kept_atoms, 0.0);
+                if cfg!(target_endian = "little") && is_le {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            dst.as_mut_ptr() as *mut u8,
+                            self.coord_bytes,
+                        );
+                    }
+                } else if is_le {
+                    for (d, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                } else {
+                    for (d, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        *d = f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
+            } else {
+                let mask = self.keep_mask.as_deref().unwrap();
+                dst.clear();
+                dst.reserve(self.kept_atoms);
+                if is_le {
+                    for (a, c) in src.chunks_exact(4).enumerate().take(self.orig_n_atoms) {
+                        if mask[a] {
+                            dst.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                    }
+                } else {
+                    for (a, c) in src.chunks_exact(4).enumerate().take(self.orig_n_atoms) {
+                        if mask[a] {
+                            dst.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                    }
+                }
+            }
+        };
+
+        copy_axis(x_bytes, &mut frame.xs);
+        copy_axis(y_bytes, &mut frame.ys);
+        copy_axis(z_bytes, &mut frame.zs);
+        Ok(())
+    }
+}
+
+/// Unified streaming binary trajectory reader (NetCDF3 `.nc` or CHARMM/NAMD/OpenMM `.dcd`).
+pub enum TrajectoryStream {
+    NetCdf(NetCdfStream),
+    Dcd(DcdStream),
+}
+
+impl TrajectoryStream {
+    /// Open `path` as a streaming binary trajectory reader; returns `Ok(None)` for text formats.
+    pub fn open(path: &Path, keep_mask: Option<&[bool]>) -> Result<Option<Self>, String> {
+        if let Some(nc) = NetCdfStream::open(path, keep_mask)? {
+            return Ok(Some(TrajectoryStream::NetCdf(nc)));
+        }
+        if let Some(dcd) = DcdStream::open(path, keep_mask)? {
+            return Ok(Some(TrajectoryStream::Dcd(dcd)));
+        }
+        Ok(None)
+    }
+
+    pub fn n_frames(&self) -> usize {
+        match self {
+            TrajectoryStream::NetCdf(s) => s.n_frames(),
+            TrajectoryStream::Dcd(s) => s.n_frames(),
+        }
+    }
+
+    pub fn n_atoms(&self) -> usize {
+        match self {
+            TrajectoryStream::NetCdf(s) => s.n_atoms(),
+            TrajectoryStream::Dcd(s) => s.n_atoms(),
+        }
+    }
+
+    pub fn read_frame_into(
+        &self,
+        f: usize,
+        raw_buf: &mut Vec<u8>,
+        frame: &mut Frame,
+    ) -> Result<(), String> {
+        match self {
+            TrajectoryStream::NetCdf(s) => s.read_frame_into(f, raw_buf, frame),
+            TrajectoryStream::Dcd(s) => s.read_frame_into(f, raw_buf, frame),
+        }
     }
 }
 

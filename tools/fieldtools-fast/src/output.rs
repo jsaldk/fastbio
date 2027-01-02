@@ -1,3 +1,4 @@
+use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -35,6 +36,7 @@ pub fn write_results(
     component_names: &[String],
     data: &[Vec<Vec<f64>>],
     fmt: OutputFormat,
+    threads: usize,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -45,15 +47,19 @@ pub fn write_results(
     }
     let file =
         File::create(path).map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
-    let mut w = BufWriter::with_capacity(1 << 16, file);
+    let mut w = BufWriter::with_capacity(1 << 20, file);
 
     match resolve_format(path, fmt) {
         OutputFormat::Pickle | OutputFormat::Auto => {
             write_pickle_v2(&mut w, target_names, component_names, data)
         }
         OutputFormat::Json => write_json(&mut w, target_names, component_names, data),
-        OutputFormat::Tsv => write_delimited(&mut w, target_names, component_names, data, '\t'),
-        OutputFormat::Csv => write_delimited(&mut w, target_names, component_names, data, ','),
+        OutputFormat::Tsv => {
+            write_delimited(&mut w, target_names, component_names, data, '\t', threads)
+        }
+        OutputFormat::Csv => {
+            write_delimited(&mut w, target_names, component_names, data, ',', threads)
+        }
     }
     .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
 
@@ -141,12 +147,30 @@ fn write_json<W: Write>(
     w.write_all(b"\n}\n")
 }
 
+fn format_delimited_row(
+    out: &mut String,
+    tname: &str,
+    cname: &str,
+    vals: &[f64],
+    sep: char,
+) {
+    out.push_str(tname);
+    out.push(sep);
+    out.push_str(cname);
+    for &val in vals {
+        out.push(sep);
+        let _ = write!(out, "{:.12}", val);
+    }
+    out.push('\n');
+}
+
 fn write_delimited<W: Write>(
     w: &mut W,
     target_names: &[String],
     component_names: &[String],
     data: &[Vec<Vec<f64>>],
     sep: char,
+    threads: usize,
 ) -> std::io::Result<()> {
     let n_frames = data
         .first()
@@ -158,14 +182,55 @@ fn write_delimited<W: Write>(
         write!(w, "{}frame_{}", sep, f)?;
     }
     w.write_all(b"\n")?;
-    for (ti, tname) in target_names.iter().enumerate() {
-        for (ci, cname) in component_names.iter().enumerate() {
-            write!(w, "{}{}{}", tname, sep, cname)?;
-            for &val in &data[ti][ci] {
-                write!(w, "{}{:.12}", sep, val)?;
+
+    let n_targets = target_names.len();
+    let n_comp = component_names.len();
+    let total_rows = n_targets * n_comp;
+    let workers = threads.max(1).min(total_rows.max(1)).min(16);
+
+    if workers <= 1 || total_rows * n_frames < 4096 {
+        let mut row_buf = String::with_capacity(n_frames * 18 + 64);
+        for ti in 0..n_targets {
+            for ci in 0..n_comp {
+                row_buf.clear();
+                format_delimited_row(&mut row_buf, &target_names[ti], &component_names[ci], &data[ti][ci], sep);
+                w.write_all(row_buf.as_bytes())?;
             }
-            w.write_all(b"\n")?;
         }
+        return Ok(());
+    }
+
+    // Bounded-memory parallel row formatting (100% byte-identical order and formatting).
+    const ROW_BATCH: usize = 64;
+    let mut row_start = 0usize;
+    while row_start < total_rows {
+        let row_end = (row_start + ROW_BATCH).min(total_rows);
+        let batch_n = row_end - row_start;
+        let w_now = workers.min(batch_n);
+        let mut chunks: Vec<String> = Vec::with_capacity(w_now);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(w_now);
+            for wid in 0..w_now {
+                let r0 = row_start + wid * batch_n / w_now;
+                let r1 = row_start + (wid + 1) * batch_n / w_now;
+                handles.push(s.spawn(move || {
+                    let mut buf = String::with_capacity((r1 - r0) * (n_frames * 18 + 64));
+                    for r in r0..r1 {
+                        let ti = r / n_comp;
+                        let ci = r % n_comp;
+                        format_delimited_row(&mut buf, &target_names[ti], &component_names[ci], &data[ti][ci], sep);
+                    }
+                    buf
+                }));
+            }
+            for h in handles {
+                chunks.push(h.join().unwrap());
+            }
+        });
+        for c in &chunks {
+            w.write_all(c.as_bytes())?;
+        }
+        row_start = row_end;
     }
     Ok(())
 }
