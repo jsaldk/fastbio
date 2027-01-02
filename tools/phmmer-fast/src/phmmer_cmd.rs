@@ -3,12 +3,12 @@
 /// exact fixed-point int32 local Viterbi, emitting deterministic HMMER 3.4 tables.
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::fasta::{encode_aa, read_fasta, read_fasta_flat_aa};
+use crate::fasta::{encode_aa, read_fasta, read_fasta_compact_aa};
 use crate::ffi::{load_cuda_plugin, resolve_simd, viterbi_i32, Device, StripedMsvProfile, SIMD_AUTO};
 use crate::matrix::{build_single_seq_profile, evalue_from_bits, msv_threshold_u8, SCORE_SCALE};
-use crate::null2::{compute_null2_bias, Null2Work};
-use crate::pool::parallel_map;
+use crate::null2::{compute_null2_bias_fast, precompute_emit_odds, Null2Work};
 
 #[derive(Clone, Debug)]
 struct Hit {
@@ -31,6 +31,7 @@ fn build_hit(
     target_idx: usize,
     tseq: &[u8],
     prof: &crate::matrix::SearchProfile,
+    emit_odds: Option<&[f64]>,
     raw_sc_i32: i32,
     end_m: i32,
     end_t: i32,
@@ -39,6 +40,7 @@ fn build_hit(
     eval_thresh: f64,
     score_thresh: Option<f64>,
     use_null2: bool,
+    simd: i32,
     n2_work: &mut Null2Work,
 ) -> Option<Hit> {
     let raw_bits = raw_sc_i32 as f64 / SCORE_SCALE;
@@ -56,15 +58,17 @@ fn build_hit(
     }
 
     let (bias, from_m, from_t) = if use_null2 {
-        let r = compute_null2_bias(
+        let r = compute_null2_bias_fast(
             tseq,
             &prof.emit_i32,
+            emit_odds,
             prof.m_len,
             prof.k_alpha,
             prof.gap_open,
             prof.gap_ext,
             end_m,
             end_t,
+            simd,
             n2_work,
         );
         (r.bias_bits, r.from_m, r.from_t)
@@ -199,7 +203,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let simd = resolve_simd(simd_req);
 
     let queries = read_fasta(query_path).map_err(|e| format!("failed to read query {query_path}: {e}"))?;
-    let db = read_fasta_flat_aa(db_path).map_err(|e| format!("failed to read db {db_path}: {e}"))?;
+    let db = read_fasta_compact_aa(db_path, device == Device::Gpu, cpu)
+        .map_err(|e| format!("failed to read db {db_path}: {e}"))?;
     let n_targets = db.len();
     let db_len = db.seqs_flat.len() as u64;
 
@@ -243,12 +248,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         writeln!(w, "#------------------- ---------- ----- -------------------- ---------- ----- --------- ------ ----- --- --- --------- --------- ------ ----- ----- ----- ----- ----- ---------------------").map_err(|e| e.to_string())?;
     }
 
-    let mut msv_scores = vec![0u8; n_targets];
+    let mut msv_scores = if cuda.is_some() { vec![0u8; n_targets] } else { Vec::new() };
+    let mut single_n2_work = Null2Work::default();
 
     for q in &queries {
         let q_enc: Vec<u8> = q.seq.iter().map(|&b| encode_aa(b)).collect();
         let prof = build_single_seq_profile(q.name.clone(), "-".to_string(), q.desc.clone(), &q_enc, popen, pextend, &mx);
         let msv_cut = if max_mode { 0u8 } else { msv_threshold_u8(f1, prof.m_len, prof.msv_scale, prof.bias_b) };
+        let emit_odds = if use_null2 {
+            Some(precompute_emit_odds(&prof.emit_i32, prof.m_len, prof.k_alpha))
+        } else {
+            None
+        };
 
         let mut hits: Vec<Hit> = if let Some(gpu) = cuda {
             gpu.msv_batch(
@@ -284,13 +295,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     &mut v_et,
                 )?;
                 let mut out = Vec::new();
-                let mut n2_work = Null2Work::default();
                 for (ci, &tidx_i32) in cands.iter().enumerate() {
                     let tidx = tidx_i32 as usize;
                     if let Some(h) = build_hit(
                         tidx,
                         db.seq(tidx),
                         &prof,
+                        emit_odds.as_deref(),
                         v_sc[ci],
                         v_em[ci],
                         v_et[ci],
@@ -299,102 +310,129 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         eval_thresh,
                         score_thresh,
                         use_null2,
-                        &mut n2_work,
+                        simd,
+                        &mut single_n2_work,
                     ) {
                         out.push(h);
                     }
                 }
                 out
             }
+        } else if n_targets == 0 {
+            Vec::new()
         } else {
             let striped = StripedMsvProfile::pack(&prof.emit_u8, prof.m_len, prof.k_alpha, simd);
-            let chunk_size = ((n_targets + cpu - 1) / cpu).max(1);
-            let n_chunks = (n_targets + chunk_size - 1) / chunk_size;
-            let chunk_hits: Vec<Vec<Hit>> = parallel_map(n_chunks, cpu, |ci| {
-                let start = ci * chunk_size;
-                let end = (start + chunk_size).min(n_targets);
+            let n_workers = cpu.min(n_targets).max(1);
+            let block_sz: usize = if max_mode { 64 } else { 512 };
+            let n_blocks = (n_targets + block_sz - 1) / block_sz;
+            if n_workers <= 1 {
                 let mut work_u8 = vec![0u8; striped.work_bytes()];
                 let mut work_i32 = vec![0i32; 4 * (prof.m_len + 1)];
-                let mut n2_work = Null2Work::default();
+                let mut batch_scores = if max_mode { Vec::new() } else { vec![0u8; block_sz] };
                 let mut local = Vec::new();
-                if max_mode {
-                    for tidx in start..end {
-                        let tseq = db.seq(tidx);
-                        let (sc_i32, end_m, end_t) = viterbi_i32(
-                            tseq,
-                            &prof.emit_i32,
-                            prof.m_len,
-                            prof.k_alpha,
-                            prof.gap_open,
-                            prof.gap_ext,
-                            &mut work_i32,
-                            simd,
-                        );
-                        if let Some(h) = build_hit(
-                            tidx,
-                            tseq,
-                            &prof,
-                            sc_i32,
-                            end_m,
-                            end_t,
-                            db_len,
-                            n_targets,
-                            eval_thresh,
-                            score_thresh,
-                            use_null2,
-                            &mut n2_work,
-                        ) {
-                            local.push(h);
+                for bi in 0..n_blocks {
+                    let start = bi * block_sz;
+                    let end = (start + block_sz).min(n_targets);
+                    if max_mode {
+                        for tidx in start..end {
+                            let tseq = db.seq(tidx);
+                            let (sc_i32, end_m, end_t) = viterbi_i32(
+                                tseq, &prof.emit_i32, prof.m_len, prof.k_alpha,
+                                prof.gap_open, prof.gap_ext, &mut work_i32, simd,
+                            );
+                            if let Some(h) = build_hit(
+                                tidx, tseq, &prof, emit_odds.as_deref(), sc_i32, end_m, end_t,
+                                db_len, n_targets, eval_thresh, score_thresh, use_null2, simd, &mut single_n2_work,
+                            ) {
+                                local.push(h);
+                            }
                         }
-                    }
-                } else {
-                    let mut batch_scores = vec![0u8; end - start];
-                    striped.score_batch(
-                        &db.seqs_flat,
-                        &db.offsets,
-                        start,
-                        end,
-                        prof.bias_b,
-                        &mut batch_scores,
-                        &mut work_u8,
-                    );
-                    for (k, &ms) in batch_scores.iter().enumerate() {
-                        if ms < msv_cut {
-                            continue;
-                        }
-                        let tidx = start + k;
-                        let tseq = db.seq(tidx);
-                        let (sc_i32, end_m, end_t) = viterbi_i32(
-                            tseq,
-                            &prof.emit_i32,
-                            prof.m_len,
-                            prof.k_alpha,
-                            prof.gap_open,
-                            prof.gap_ext,
-                            &mut work_i32,
-                            simd,
+                    } else {
+                        let bcnt = end - start;
+                        striped.score_batch(
+                            &db.seqs_flat, &db.offsets, start, end, prof.bias_b,
+                            &mut batch_scores[..bcnt], &mut work_u8,
                         );
-                        if let Some(h) = build_hit(
-                            tidx,
-                            tseq,
-                            &prof,
-                            sc_i32,
-                            end_m,
-                            end_t,
-                            db_len,
-                            n_targets,
-                            eval_thresh,
-                            score_thresh,
-                            use_null2,
-                            &mut n2_work,
-                        ) {
-                            local.push(h);
+                        for k in 0..bcnt {
+                            if batch_scores[k] < msv_cut { continue; }
+                            let tidx = start + k;
+                            let tseq = db.seq(tidx);
+                            let (sc_i32, end_m, end_t) = viterbi_i32(
+                                tseq, &prof.emit_i32, prof.m_len, prof.k_alpha,
+                                prof.gap_open, prof.gap_ext, &mut work_i32, simd,
+                            );
+                            if let Some(h) = build_hit(
+                                tidx, tseq, &prof, emit_odds.as_deref(), sc_i32, end_m, end_t,
+                                db_len, n_targets, eval_thresh, score_thresh, use_null2, simd, &mut single_n2_work,
+                            ) {
+                                local.push(h);
+                            }
                         }
                     }
                 }
                 local
-            });
-            chunk_hits.into_iter().flatten().collect()
+            } else {
+                let next_blk = AtomicUsize::new(0);
+                let mut worker_hits: Vec<Vec<Hit>> = (0..n_workers).map(|_| Vec::new()).collect();
+                let db_ref = &db;
+                let prof_ref = &prof;
+                let striped_ref = &striped;
+                let odds_ref = emit_odds.as_deref();
+                std::thread::scope(|sc| {
+                    for slot in &mut worker_hits {
+                        let nb_ref = &next_blk;
+                        sc.spawn(move || {
+                            let mut work_u8 = vec![0u8; striped_ref.work_bytes()];
+                            let mut work_i32 = vec![0i32; 4 * (prof_ref.m_len + 1)];
+                            let mut batch_scores = if max_mode { Vec::new() } else { vec![0u8; block_sz] };
+                            let mut n2_work = Null2Work::default();
+                            loop {
+                                let bi = nb_ref.fetch_add(1, Ordering::Relaxed);
+                                if bi >= n_blocks { break; }
+                                let start = bi * block_sz;
+                                let end = (start + block_sz).min(n_targets);
+                                if max_mode {
+                                    for tidx in start..end {
+                                        let tseq = db_ref.seq(tidx);
+                                        let (sc_i32, end_m, end_t) = viterbi_i32(
+                                            tseq, &prof_ref.emit_i32, prof_ref.m_len, prof_ref.k_alpha,
+                                            prof_ref.gap_open, prof_ref.gap_ext, &mut work_i32, simd,
+                                        );
+                                        if let Some(h) = build_hit(
+                                            tidx, tseq, prof_ref, odds_ref, sc_i32, end_m, end_t,
+                                            db_len, n_targets, eval_thresh, score_thresh, use_null2, simd, &mut n2_work,
+                                        ) {
+                                            slot.push(h);
+                                        }
+                                    }
+                                } else {
+                                    let bcnt = end - start;
+                                    striped_ref.score_batch(
+                                        &db_ref.seqs_flat, &db_ref.offsets, start, end, prof_ref.bias_b,
+                                        &mut batch_scores[..bcnt], &mut work_u8,
+                                    );
+                                    for k in 0..bcnt {
+                                        if batch_scores[k] < msv_cut { continue; }
+                                        let tidx = start + k;
+                                        let tseq = db_ref.seq(tidx);
+                                        let (sc_i32, end_m, end_t) = viterbi_i32(
+                                            tseq, &prof_ref.emit_i32, prof_ref.m_len, prof_ref.k_alpha,
+                                            prof_ref.gap_open, prof_ref.gap_ext, &mut work_i32, simd,
+                                        );
+                                        if let Some(h) = build_hit(
+                                            tidx, tseq, prof_ref, odds_ref, sc_i32, end_m, end_t,
+                                            db_len, n_targets, eval_thresh, score_thresh, use_null2, simd, &mut n2_work,
+                                        ) {
+                                            slot.push(h);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                worker_hits.into_iter().flatten().collect()
+            }
         };
 
         // Strict deterministic order: highest exact int32 score first, then target_idx ascending
@@ -410,8 +448,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         writeln!(out_w, "    ------- ------ -----    ------- ------ -----    --------  -----------").map_err(|e| e.to_string())?;
 
         for h in &hits {
-            let tname = &db.names[h.target_idx];
-            let tdesc = &db.descs[h.target_idx];
+            let tname = db.name(h.target_idx);
+            let tdesc = db.desc(h.target_idx);
             writeln!(
                 out_w,
                 "  {:>9.2e} {:>6.1} {:>5.1}  {:>9.2e} {:>6.1} {:>5.1}    {:<8}  {}",

@@ -16,31 +16,56 @@ fn ssi_path(hmm_path: &str) -> String {
     format!("{hmm_path}.ssi")
 }
 
-/// Scan an ASCII `.hmm` file into exact byte ranges `(offset, len)` keyed by NAME and ACC.
+/// Scan an ASCII `.hmm` file in bounded streaming chunks into exact byte ranges `(offset, len)` keyed by NAME and ACC.
 fn scan_hmm_records(hmm_path: &str) -> io::Result<Vec<(String, String, u64, u64)>> {
-    let data = fs::read(hmm_path)?;
+    let file = File::open(hmm_path)?;
+    let mut reader = BufReader::with_capacity(1 << 18, file);
     let mut records = Vec::new();
-    let mut start = 0usize;
-    let mut pos = 0usize;
-    let n = data.len();
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut rec_start: u64 = 0;
+    let mut pos: u64 = 0;
+    let mut in_body = false;
+    let mut name = String::new();
+    let mut acc = String::new();
 
-    while pos < n {
-        let line_end = data[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| pos + p + 1)
-            .unwrap_or(n);
-        let line = &data[pos..line_end];
-        let trimmed = trim_ascii(line);
-        if trimmed == b"//" {
-            let rec = &data[start..line_end];
-            let (name, acc) = extract_name_acc(rec);
-            if !name.is_empty() || !acc.is_empty() {
-                records.push((name, acc, start as u64, rec.len() as u64));
-            }
-            start = line_end;
+    loop {
+        line_buf.clear();
+        let nread = reader.read_until(b'\n', &mut line_buf)?;
+        if nread == 0 {
+            break;
         }
-        pos = line_end;
+        let next_pos = pos + nread as u64;
+        let t = trim_ascii(&line_buf);
+        if t == b"//" {
+            if !name.is_empty() || !acc.is_empty() {
+                records.push((
+                    std::mem::take(&mut name),
+                    std::mem::take(&mut acc),
+                    rec_start,
+                    next_pos - rec_start,
+                ));
+            } else {
+                name.clear();
+                acc.clear();
+            }
+            rec_start = next_pos;
+            in_body = false;
+        } else if !in_body {
+            if t.starts_with(b"HMM ") || t == b"HMM" {
+                in_body = true;
+            } else if let Some(rest) = t.strip_prefix(b"NAME") {
+                let v = trim_ascii(rest);
+                if !v.is_empty() {
+                    name = String::from_utf8_lossy(v).into_owned();
+                }
+            } else if let Some(rest) = t.strip_prefix(b"ACC") {
+                let v = trim_ascii(rest);
+                if !v.is_empty() {
+                    acc = String::from_utf8_lossy(v).into_owned();
+                }
+            }
+        }
+        pos = next_pos;
     }
     Ok(records)
 }
@@ -61,29 +86,6 @@ fn trim_ascii(mut s: &[u8]) -> &[u8] {
         }
     }
     s
-}
-
-fn extract_name_acc(rec: &[u8]) -> (String, String) {
-    let mut name = String::new();
-    let mut acc = String::new();
-    for line in rec.split(|&b| b == b'\n') {
-        let t = trim_ascii(line);
-        if t.starts_with(b"HMM ") || t == b"HMM" {
-            break;
-        }
-        if let Some(rest) = t.strip_prefix(b"NAME") {
-            let v = trim_ascii(rest);
-            if !v.is_empty() {
-                name = String::from_utf8_lossy(v).into_owned();
-            }
-        } else if let Some(rest) = t.strip_prefix(b"ACC") {
-            let v = trim_ascii(rest);
-            if !v.is_empty() {
-                acc = String::from_utf8_lossy(v).into_owned();
-            }
-        }
-    }
-    (name, acc)
 }
 
 fn write_index(hmm_path: &str) -> io::Result<usize> {
