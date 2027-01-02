@@ -49,6 +49,307 @@ impl TlScratch {
 
 thread_local! {
     static TL_SCRATCH: RefCell<TlScratch> = RefCell::new(TlScratch::new());
+    static TL_STREAM_POOL: RefCell<Option<(Vec<u8>, Decompress)>> = const { RefCell::new(None) };
+}
+
+pub struct FastGzStream {
+    file: File,
+    read_buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+    dec: Decompress,
+    crc: Hasher,
+    member_out: u64,
+    total_out: usize,
+    max_bytes: usize,
+    members: usize,
+    in_member: bool,
+    done: bool,
+    failed: bool,
+}
+
+impl FastGzStream {
+    pub fn open(path: &Path, max_bytes: usize) -> Result<Self, (i32, &'static str)> {
+        let file = File::open(path).map_err(|_| (FASTGZ_ERR_IO, "cannot open gzip file"))?;
+        let (read_buf, dec) = TL_STREAM_POOL
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(|| (vec![0u8; READ_BUF_LEN], Decompress::new(false)));
+        Ok(Self {
+            file,
+            read_buf,
+            pos: 0,
+            len: 0,
+            eof: false,
+            dec,
+            crc: Hasher::new(),
+            member_out: 0,
+            total_out: 0,
+            max_bytes,
+            members: 0,
+            in_member: false,
+            done: false,
+            failed: false,
+        })
+    }
+
+    #[inline]
+    fn available(&self) -> &[u8] {
+        &self.read_buf[self.pos..self.len]
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.len {
+            self.pos = 0;
+            self.len = 0;
+        }
+    }
+
+    fn refill(&mut self) -> Result<usize, i32> {
+        if self.eof {
+            return Ok(self.len - self.pos);
+        }
+        if self.pos > 0 && self.pos < self.len {
+            self.read_buf.copy_within(self.pos..self.len, 0);
+            self.len -= self.pos;
+            self.pos = 0;
+        } else if self.pos >= self.len {
+            self.pos = 0;
+            self.len = 0;
+        }
+        if self.len == self.read_buf.len() {
+            return Ok(self.len);
+        }
+        loop {
+            match self.file.read(&mut self.read_buf[self.len..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(self.len - self.pos);
+                }
+                Ok(n) => {
+                    self.len += n;
+                    return Ok(self.len - self.pos);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(FASTGZ_ERR_IO),
+            }
+        }
+    }
+
+    fn read_exact_bytes(&mut self, dst: &mut [u8], mut hcrc: Option<&mut Hasher>) -> Result<(), i32> {
+        let mut off = 0usize;
+        while off < dst.len() {
+            if self.pos == self.len && self.refill()? == 0 {
+                return Err(FASTGZ_ERR_CORRUPT);
+            }
+            let take = (dst.len() - off).min(self.len - self.pos);
+            let s = &self.read_buf[self.pos..self.pos + take];
+            dst[off..off + take].copy_from_slice(s);
+            if let Some(ref mut h) = hcrc {
+                h.update(s);
+            }
+            self.consume(take);
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn skip_cstr(&mut self, hcrc: &mut Hasher) -> Result<(), i32> {
+        loop {
+            if self.pos == self.len && self.refill()? == 0 {
+                return Err(FASTGZ_ERR_CORRUPT);
+            }
+            let avail = &self.read_buf[self.pos..self.len];
+            if let Some(z) = memchr::memchr(0, avail) {
+                hcrc.update(&avail[..=z]);
+                self.consume(z + 1);
+                return Ok(());
+            }
+            hcrc.update(avail);
+            let n = avail.len();
+            self.consume(n);
+        }
+    }
+
+    fn finish_member_trailer(&mut self) -> Result<(), (i32, &'static str)> {
+        let mut trailer = [0u8; 8];
+        self.read_exact_bytes(&mut trailer, None)
+            .map_err(|c| (c, "truncated gzip trailer"))?;
+        let expect_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expect_isize = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        let actual_crc = std::mem::take(&mut self.crc).finalize();
+        if actual_crc != expect_crc {
+            return Err((FASTGZ_ERR_CORRUPT, "gzip CRC32 mismatch"));
+        }
+        if (self.member_out as u32) != expect_isize {
+            return Err((FASTGZ_ERR_CORRUPT, "gzip ISIZE mismatch"));
+        }
+        self.members += 1;
+        self.in_member = false;
+        Ok(())
+    }
+
+    pub fn read_chunk(&mut self, dst: &mut [u8]) -> Result<usize, (i32, &'static str)> {
+        if self.failed {
+            return Err((FASTGZ_ERR_CORRUPT, "gzip stream already failed"));
+        }
+        if self.done {
+            return Ok(0);
+        }
+        if dst.is_empty() {
+            return Err((FASTGZ_ERR_ARG, "empty output buffer"));
+        }
+        let res = self.read_chunk_inner(dst);
+        if res.is_err() {
+            self.failed = true;
+        }
+        res
+    }
+
+    fn read_chunk_inner(&mut self, dst: &mut [u8]) -> Result<usize, (i32, &'static str)> {
+        let mut written = 0usize;
+        while written < dst.len() {
+            if !self.in_member {
+                if self.available().is_empty() {
+                    let n = self.refill().map_err(|c| (c, "read error"))?;
+                    if n == 0 {
+                        if self.members == 0 {
+                            return Err((FASTGZ_ERR_CORRUPT, "empty gzip file"));
+                        }
+                        self.done = true;
+                        return Ok(written);
+                    }
+                }
+                let mut hdr = [0u8; 10];
+                let mut hcrc = Hasher::new();
+                self.read_exact_bytes(&mut hdr, Some(&mut hcrc))
+                    .map_err(|c| (c, "truncated gzip header or trailing garbage"))?;
+                if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 0x08 {
+                    return Err((FASTGZ_ERR_CORRUPT, "invalid gzip magic or method"));
+                }
+                let flg = hdr[3];
+                if (flg & 0xe0) != 0 {
+                    return Err((FASTGZ_ERR_CORRUPT, "reserved gzip header flag bits set"));
+                }
+                if (flg & 0x04) != 0 {
+                    let mut xl = [0u8; 2];
+                    self.read_exact_bytes(&mut xl, Some(&mut hcrc))
+                        .map_err(|c| (c, "truncated FEXTRA length"))?;
+                    let mut rem = u16::from_le_bytes(xl) as usize;
+                    let mut tmp = [0u8; 256];
+                    while rem > 0 {
+                        let take = rem.min(tmp.len());
+                        self.read_exact_bytes(&mut tmp[..take], Some(&mut hcrc))
+                            .map_err(|c| (c, "truncated FEXTRA payload"))?;
+                        rem -= take;
+                    }
+                }
+                if (flg & 0x08) != 0 {
+                    self.skip_cstr(&mut hcrc)
+                        .map_err(|c| (c, "unterminated FNAME"))?;
+                }
+                if (flg & 0x10) != 0 {
+                    self.skip_cstr(&mut hcrc)
+                        .map_err(|c| (c, "unterminated FCOMMENT"))?;
+                }
+                if (flg & 0x02) != 0 {
+                    let mut crc16_bytes = [0u8; 2];
+                    let expected_crc16 = (hcrc.finalize() & 0xffff) as u16;
+                    self.read_exact_bytes(&mut crc16_bytes, None)
+                        .map_err(|c| (c, "truncated FHCRC"))?;
+                    if u16::from_le_bytes(crc16_bytes) != expected_crc16 {
+                        return Err((FASTGZ_ERR_CORRUPT, "FHCRC mismatch"));
+                    }
+                }
+                self.dec.reset(false);
+                self.crc = Hasher::new();
+                self.member_out = 0;
+                self.in_member = true;
+            }
+
+            if self.available().is_empty() {
+                let n = self.refill().map_err(|c| (c, "read error during inflate"))?;
+                if n == 0 {
+                    return Err((FASTGZ_ERR_CORRUPT, "truncated deflate stream"));
+                }
+            }
+
+            let rem_budget = self.max_bytes.saturating_sub(self.total_out);
+            let in_before = self.dec.total_in();
+            let out_before = self.dec.total_out();
+            let (status, in_used, out_used) = if rem_budget == 0 {
+                let mut probe = [0u8; 1];
+                let st = self
+                    .dec
+                    .decompress(&self.read_buf[self.pos..self.len], &mut probe, FlushDecompress::None)
+                    .map_err(|_| (FASTGZ_ERR_CORRUPT, "corrupt deflate payload"))?;
+                let iu = (self.dec.total_in() - in_before) as usize;
+                let ou = (self.dec.total_out() - out_before) as usize;
+                self.consume(iu);
+                if ou > 0 {
+                    return Err((FASTGZ_ERR_TOO_LARGE, "decompressed gzip exceeds max_file_bytes"));
+                }
+                (st, iu, 0usize)
+            } else {
+                let take = (dst.len() - written).min(rem_budget);
+                let st = self
+                    .dec
+                    .decompress(
+                        &self.read_buf[self.pos..self.len],
+                        &mut dst[written..written + take],
+                        FlushDecompress::None,
+                    )
+                    .map_err(|_| (FASTGZ_ERR_CORRUPT, "corrupt deflate payload"))?;
+                let iu = (self.dec.total_in() - in_before) as usize;
+                let ou = (self.dec.total_out() - out_before) as usize;
+                self.consume(iu);
+                if ou > 0 {
+                    self.crc.update(&dst[written..written + ou]);
+                    self.member_out = self.member_out.wrapping_add(ou as u64);
+                    self.total_out += ou;
+                    written += ou;
+                }
+                (st, iu, ou)
+            };
+
+            match status {
+                Status::StreamEnd => {
+                    self.finish_member_trailer()?;
+                }
+                Status::Ok | Status::BufError => {
+                    if in_used == 0 && out_used == 0 {
+                        if written == dst.len() {
+                            break;
+                        }
+                        if self.total_out == self.max_bytes && rem_budget > 0 {
+                            continue;
+                        }
+                        let n = self.refill().map_err(|c| (c, "read error"))?;
+                        if n == 0 {
+                            return Err((FASTGZ_ERR_CORRUPT, "unexpected EOF in deflate stream"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    fn recycle(self) {
+        let Self { mut read_buf, mut dec, .. } = self;
+        dec.reset(false);
+        if read_buf.len() == READ_BUF_LEN {
+            let _ = TL_STREAM_POOL.try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    read_buf.fill(0);
+                    *slot = Some((read_buf, dec));
+                }
+            });
+        }
+    }
 }
 
 struct SliceReader<'a> {
@@ -568,6 +869,82 @@ pub unsafe extern "C" fn fastgz_free_vec(ptr: *mut u8, len: usize, cap: usize) {
     drop(Vec::from_raw_parts(ptr, len, cap));
 }
 
+/// C ABI: open a bounded RFC 1952 streaming gzip reader that inflates directly into
+/// caller-owned chunk buffers (0 bytes of decoded payload retained in Rust).
+#[no_mangle]
+pub unsafe extern "C" fn fastgz_stream_open(
+    path_ptr: *const u8,
+    path_len: usize,
+    max_bytes: u64,
+    out_stream: *mut *mut FastGzStream,
+    err_ptr: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if path_ptr.is_null() || out_stream.is_null() {
+        write_err(err_ptr, err_cap, "null pointer argument");
+        return FASTGZ_ERR_ARG;
+    }
+    *out_stream = std::ptr::null_mut();
+    let path = match path_from_raw_bytes(slice::from_raw_parts(path_ptr, path_len)) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            write_err(err_ptr, err_cap, msg);
+            return code;
+        }
+    };
+    let max_b = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    match FastGzStream::open(path, max_b) {
+        Ok(st) => {
+            *out_stream = Box::into_raw(Box::new(st));
+            FASTGZ_OK
+        }
+        Err((code, msg)) => {
+            write_err(err_ptr, err_cap, msg);
+            code
+        }
+    }
+}
+
+/// C ABI: read the next chunk of validated decompressed bytes directly into `dst_ptr[..dst_cap]`.
+/// Returns `FASTGZ_OK` with `*out_written == 0` at validated EOF.
+#[no_mangle]
+pub unsafe extern "C" fn fastgz_stream_read(
+    stream: *mut FastGzStream,
+    dst_ptr: *mut u8,
+    dst_cap: usize,
+    out_written: *mut usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    if stream.is_null() || dst_ptr.is_null() || out_written.is_null() || dst_cap == 0 {
+        write_err(err_ptr, err_cap, "null or empty stream read argument");
+        return FASTGZ_ERR_ARG;
+    }
+    *out_written = 0;
+    let st = &mut *stream;
+    let dst = slice::from_raw_parts_mut(dst_ptr, dst_cap);
+    match st.read_chunk(dst) {
+        Ok(n) => {
+            *out_written = n;
+            FASTGZ_OK
+        }
+        Err((code, msg)) => {
+            write_err(err_ptr, err_cap, msg);
+            code
+        }
+    }
+}
+
+/// C ABI: close a `FastGzStream` handle and recycle its fixed read/inflate scratch.
+#[no_mangle]
+pub unsafe extern "C" fn fastgz_stream_close(stream: *mut FastGzStream) {
+    if stream.is_null() {
+        return;
+    }
+    let st = Box::from_raw(stream);
+    st.recycle();
+}
+
 /// Fused C ABI: read plain `.pdb` (`is_gz == 0`) or `.pdb.gz` (`is_gz != 0`) into a reusable
 /// thread-local buffer, validate gzip + `max_bytes`, and parse canonical single-chain CA atoms
 /// in pure Rust with zero Python GIL contention and zero raw-bytes copy into Python.
@@ -666,4 +1043,89 @@ pub unsafe extern "C" fn fastgz_free_f64_vec(ptr: *mut f64, len: usize, cap: usi
         return;
     }
     drop(Vec::from_raw_parts(ptr, len, cap));
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn gz_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn test_stream_multimember_exact_cap_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("fastgz_stream_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = b"ATOM      1  CA  ALA A   1       1.000   2.000   3.000\n".repeat(400);
+        let p2 = b"ATOM      2  CA  GLY A   2       4.000   5.000   6.000\n".repeat(300);
+        let mut combined = gz_bytes(&p1);
+        combined.extend_from_slice(&gz_bytes(&[]));
+        combined.extend_from_slice(&gz_bytes(&p2));
+        let expected_len = p1.len() + p2.len();
+
+        let f_ok = dir.join("multi.gz");
+        std::fs::write(&f_ok, &combined).unwrap();
+
+        // Exact cap succeeds in small 4 KiB chunks.
+        let mut st = FastGzStream::open(&f_ok, expected_len).unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = st.read_chunk(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        st.recycle();
+        assert_eq!(out.len(), expected_len);
+        assert_eq!(&out[..p1.len()], &p1[..]);
+        assert_eq!(&out[p1.len()..], &p2[..]);
+
+        // Cap of expected_len - 1 fails closed with FASTGZ_ERR_TOO_LARGE.
+        let mut st_small = FastGzStream::open(&f_ok, expected_len - 1).unwrap();
+        let mut got_err = None;
+        loop {
+            match st_small.read_chunk(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) => {
+                    got_err = Some(e);
+                    break;
+                }
+            }
+        }
+        st_small.recycle();
+        assert_eq!(got_err.map(|e| e.0), Some(FASTGZ_ERR_TOO_LARGE));
+
+        // Corrupt CRC fails closed with FASTGZ_ERR_CORRUPT.
+        let mut bad = combined.clone();
+        let n = bad.len();
+        bad[n - 8] ^= 0x01;
+        let f_bad = dir.join("bad_crc.gz");
+        std::fs::write(&f_bad, &bad).unwrap();
+        let mut st_bad = FastGzStream::open(&f_bad, expected_len).unwrap();
+        let mut bad_err = None;
+        loop {
+            match st_bad.read_chunk(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) => {
+                    bad_err = Some(e);
+                    break;
+                }
+            }
+        }
+        st_bad.recycle();
+        assert_eq!(bad_err.map(|e| e.0), Some(FASTGZ_ERR_CORRUPT));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

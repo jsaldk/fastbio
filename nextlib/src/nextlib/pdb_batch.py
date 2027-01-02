@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import struct
 import threading
+import traceback
 from typing import Callable, Iterator
 import zlib
 
@@ -192,6 +193,26 @@ class _FastGzHandle:
         lib.fastgz_decompress_file_bounded.restype = ctypes.c_int32
         lib.fastgz_free_vec.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
         lib.fastgz_free_vec.restype = None
+        lib.fastgz_stream_open.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.fastgz_stream_open.restype = ctypes.c_int32
+        lib.fastgz_stream_read.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.fastgz_stream_read.restype = ctypes.c_int32
+        lib.fastgz_stream_close.argtypes = [ctypes.c_void_p]
+        lib.fastgz_stream_close.restype = None
         lib.fastgz_load_pdb_ca_file_bounded.argtypes = [
             ctypes.c_char_p,
             ctypes.c_size_t,
@@ -214,17 +235,13 @@ class _FastGzHandle:
 
     def decompress_file(self, path: Path, max_bytes: int) -> bytes:
         path_b = os.fsencode(path)
-        out_ptr = ctypes.c_void_p()
-        out_len = ctypes.c_size_t(0)
-        out_cap = ctypes.c_size_t(0)
+        stream_ptr = ctypes.c_void_p()
         err_buf = ctypes.create_string_buffer(256)
-        rc = self._lib.fastgz_decompress_file_bounded(
+        rc = self._lib.fastgz_stream_open(
             path_b,
             len(path_b),
             max_bytes,
-            ctypes.byref(out_ptr),
-            ctypes.byref(out_len),
-            ctypes.byref(out_cap),
+            ctypes.byref(stream_ptr),
             err_buf,
             len(err_buf),
         )
@@ -233,14 +250,34 @@ class _FastGzHandle:
             if rc == FASTGZ_ERR_IO:
                 raise OSError(f"{path}: {msg}")
             raise ValueError(f"{path}: {msg}")
+        chunk_len = min(max(1, max_bytes), 65536)
+        chunk_buf = (ctypes.c_ubyte * chunk_len)()
+        chunk_mv = memoryview(chunk_buf)
+        written = ctypes.c_size_t(0)
         try:
-            n = out_len.value
-            if n == 0 or not out_ptr.value:
-                return b""
-            return ctypes.string_at(out_ptr.value, n)
+            with BytesIO() as out:
+                while True:
+                    rc = self._lib.fastgz_stream_read(
+                        stream_ptr.value,
+                        ctypes.byref(chunk_buf),
+                        chunk_len,
+                        ctypes.byref(written),
+                        err_buf,
+                        len(err_buf),
+                    )
+                    if rc != FASTGZ_OK:
+                        msg = err_buf.value.decode("utf-8", "replace") or f"fastgz rc={rc}"
+                        if rc == FASTGZ_ERR_IO:
+                            raise OSError(f"{path}: {msg}")
+                        raise ValueError(f"{path}: {msg}")
+                    n = written.value
+                    if n == 0:
+                        return out.getvalue()
+                    out.write(chunk_mv[:n])
         finally:
-            if out_ptr.value:
-                self._lib.fastgz_free_vec(out_ptr.value, out_len.value, out_cap.value)
+            chunk_mv.release()
+            if stream_ptr.value:
+                self._lib.fastgz_stream_close(stream_ptr.value)
 
     def load_pdb_ca_file(self, stem: str, path: Path, is_gz: bool, max_bytes: int) -> tuple[FastChain, int]:
         path_b = os.fsencode(path)
@@ -745,7 +782,15 @@ def _run_atomic_bounded(
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     if workers == 1 or len(specs) <= 1:
-        return [fn(sp) for sp in specs]
+        results_1: list = []
+        try:
+            for sp in specs:
+                results_1.append(fn(sp))
+            return results_1
+        except BaseException as exc:
+            results_1.clear()
+            traceback.clear_frames(exc.__traceback__)
+            raise
     results: list = [None] * len(specs)
     cancel_evt = threading.Event()
 
@@ -755,31 +800,40 @@ def _run_atomic_bounded(
             return idx, None
         try:
             return idx, fn(sp)
-        except BaseException:
+        except BaseException as exc:
             cancel_evt.set()
+            traceback.clear_frames(exc.__traceback__)
             raise
 
     indexed = iter(enumerate(specs))
     window = max(workers, workers * 2)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = deque(pool.submit(_guarded, item) for item in islice(indexed, window))
-        try:
-            while pending:
-                fut = pending.popleft()
-                idx, val = fut.result()
-                results[idx] = val
-                if not cancel_evt.is_set():
-                    try:
-                        nxt = next(indexed)
-                    except StopIteration:
-                        continue
-                    pending.append(pool.submit(_guarded, nxt))
-        except BaseException:
-            cancel_evt.set()
-            for fut in pending:
-                fut.cancel()
-            raise
-    return results
+    pending: deque = deque()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for item in islice(indexed, window):
+                pending.append(pool.submit(_guarded, item))
+            try:
+                while pending:
+                    fut = pending.popleft()
+                    idx, val = fut.result()
+                    results[idx] = val
+                    if not cancel_evt.is_set():
+                        try:
+                            nxt = next(indexed)
+                        except StopIteration:
+                            continue
+                        pending.append(pool.submit(_guarded, nxt))
+            except BaseException:
+                cancel_evt.set()
+                for fut in pending:
+                    fut.cancel()
+                raise
+        return results
+    except BaseException as exc:
+        pending.clear()
+        results.clear()
+        traceback.clear_frames(exc.__traceback__)
+        raise
 
 
 def load_pdb_batch_bytes(
@@ -960,14 +1014,25 @@ def load_family_chains(
                 b.release(held)
             # Fallback path: read decoded bytes under bounded lease and call fallback_parser.
             with read_pdb_bytes_leased(sp, budget=b, use_fastgz=True, fastgz_lib=fastgz_lib) as raw:
-                return fallback_parser(sp.stem, raw)
+                try:
+                    return fallback_parser(sp.stem, raw)
+                except BaseException as exc:
+                    raw = b""
+                    traceback.clear_frames(exc.__traceback__)
+                    raise
 
         with read_pdb_bytes_leased(sp, budget=b, use_fastgz=False, fastgz_lib=fastgz_lib) as raw:
             try:
-                return parse_fast_single_chain_ca(sp.stem, raw)
-            except FastPdbFallbackRequired:
-                if fallback_parser is not None:
-                    return fallback_parser(sp.stem, raw)
+                try:
+                    return parse_fast_single_chain_ca(sp.stem, raw)
+                except FastPdbFallbackRequired as fb_exc:
+                    if fallback_parser is not None:
+                        traceback.clear_frames(fb_exc.__traceback__)
+                        return fallback_parser(sp.stem, raw)
+                    raise
+            except BaseException as exc:
+                raw = b""
+                traceback.clear_frames(exc.__traceback__)
                 raise
 
     return _run_atomic_bounded(specs, _load, workers)
