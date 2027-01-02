@@ -1,0 +1,119 @@
+namespace standalone
+
+priv fn base_id(x: u8) -> u8 {
+    let b = x & 223u8
+    if b == 'A' { return 0 }
+    if b == 'C' { return 1 }
+    if b == 'G' { return 2 }
+    if b == 'T' { return 3 }
+    4
+}
+
+priv fn interval(mut out: std.bytes.Bytes, a: u64, b: u64) {
+    out.push_u64(a)
+    out.push_bytes(b" - ")
+    out.push_u64(b)
+    out.push_byte('\n')
+}
+
+priv fn emit(mode: str, header: [u8], seq: [u8], c: Counts, mut out: std.bytes.Bytes) {
+    if mode == "sga" {
+        if seq.len() < 40 { return }
+        for b in seq { if base_id(b) == 4 { return } }
+        let i = 0u64
+        while i < header.len() && header[i] != ' ' && header[i] != '\t' { i += 1 }
+        out.push_bytes(header[0..i])
+        out.push_byte('\n')
+        for b in seq { out.push_byte(b & 223u8) }
+        out.push_byte('\n')
+        return
+    }
+    out.push_bytes(header)
+    out.push_byte('\n')
+    if mode == "blastmask" { dust(seq, mut out) }
+    else { window(seq, c, mut out) }
+}
+
+priv fn fasta(mode: str, data: [u8], c: Counts) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let seq = std.bytes.Bytes.new()
+    let p = 0u64
+    let a = 0u64
+    let b = 0u64
+    while p < data.len() {
+        let e = std.bytes.find_byte(data, p, data.len(), '\n')
+        let end = if e > p && data[e-1] == '\r' { e-1 } else { e }
+        if end > p && data[p] == '>' {
+            if b > a { emit(mode, data[a..b], seq, c, mut out) }
+            a = p
+            b = end
+            seq.clear()
+        } else {
+            for i in p..end {
+                if data[i] > 32 || mode == "sga" { seq.push_byte(data[i]) }
+            }
+        }
+        p = e + 1
+    }
+    if b > a { emit(mode, data[a..b], seq, c, mut out) }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    let a = std.sys.Env.arg(1) ?? ""
+    let b = std.sys.Env.arg(2) ?? ""
+    let c = std.sys.Env.arg(3) ?? ""
+    let d = std.sys.Env.arg(4) ?? ""
+    let e = std.sys.Env.arg(5) ?? ""
+    let f = std.sys.Env.arg(6) ?? ""
+    let g = std.sys.Env.arg(7) ?? ""
+    let h = std.sys.Env.arg(8) ?? ""
+    let i = std.sys.Env.arg(9) ?? ""
+    let j = std.sys.Env.arg(10) ?? ""
+    let k = std.sys.Env.arg(11) ?? ""
+    assert std.sys.Env.arg(12).is_none()
+    if mode == "snap" {
+        assert a == "index" && c == "." && d == "-t" && e == "1" && f == "--simd" && g == "scalar" && std.sys.Env.arg(8).is_none()
+        let data = std.sys.Fs.read(b)?
+        snap(data.view_of())?
+        return
+    }
+    if mode == "kaiju" {
+        if a == "kaijup" {
+            assert b == "-a" && c == "mem" && d == "-f" && f == "-i" && h == "-z" && i == "1" && j == "-o"
+            let data = std.sys.Fs.read(g)?
+            let db = std.sys.Fs.read(e)?
+            std.sys.Fs.write_atomic(k, proteins(data.view_of(), db.view_of()))?
+            return
+        }
+        assert a == "mkbwt" && b == "-n" && c == "1" && d == "-a" && e == "DNA" && f == "-o" && g == "index" && std.sys.Env.arg(9).is_none()
+        let data = std.sys.Fs.read(h)?
+        kaiju(data.view_of())?
+        return
+    }
+    if mode == "sga" {
+        assert a == "preprocess" && std.sys.Env.arg(3).is_none()
+        let data = std.sys.Fs.read(b)?
+        std.sys.Stdio.write_out(fasta(mode, data.view_of(), counts(b"")))?
+        return
+    }
+    assert (mode == "windowmasker" && a == "-ustat") || (mode == "blastmask" && a == "--program" && b == "dustmasker")
+    assert c == "-in" && std.sys.Env.arg(9).is_none()
+    let data = std.sys.Fs.read(d)?
+    let hist = if mode == "windowmasker" { std.sys.Fs.read(b)? } else { std.Vec.new<u8>() }
+    assert mode != "windowmasker" || hist.len() > 0
+    let out = fasta(mode, data.view_of(), counts(hist.view_of()))
+    if e == "-out" {
+        assert g == "-t" && h == "1"
+        std.sys.Fs.write_atomic(f, out)?
+    } else {
+        assert e == "-t" && f == "1" && std.sys.Env.arg(7).is_none()
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+test "repeat and empty records" {
+    let c = counts(b"")
+    assert fasta("blastmask", b">a\nAAAAAAAAAAAAAAAA\n>b\n", c).to_str()? == ">a\n0 - 15\n>b\n"
+}

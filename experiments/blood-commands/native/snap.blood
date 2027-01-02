@@ -1,0 +1,115 @@
+namespace standalone
+
+priv struct RefData {
+    names: std.Vec<u64>,
+    offsets: std.Vec<u64>,
+    dna: std.bytes.Bytes,
+}
+
+priv fn reference(data: [u8], padding: u64) -> RefData {
+    let r = RefData { names: std.Vec.new<u64>(), offsets: std.Vec.new<u64>(), dna: std.bytes.Bytes.new() }
+    let p = 0u64
+    while p < data.len() {
+        let next = std.bytes.find_byte(data, p, data.len(), '\n')
+        let end = if next > p && data[next-1] == '\r' { next-1 } else { next }
+        if p < end && data[p] == '>' {
+            if r.names.len() > 0 {
+                for j in 0u64..padding { r.dna.push_byte(4) }
+            }
+            r.names.push(p+1)
+            r.names.push(end)
+            r.offsets.push(r.dna.len())
+        } else {
+            for j in p..end {
+                if padding > 0 || data[j] > 32 { r.dna.push_byte(base_id(data[j])) }
+            }
+        }
+        p = next+1
+    }
+    assert r.names.len() > 0
+    for j in 0u64..padding { r.dna.push_byte(4) }
+    r.offsets.push(r.dna.len())
+    r
+}
+
+@overflow(wrap)
+priv fn seed_hash(x: u64) -> u64 {
+    let z = x * 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+priv fn snap(data: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let r = reference(data, 500)
+    let n = r.dna.len()
+    let chroms = r.offsets.len()-1
+    let list = std.Vec.new<u64>()
+    let key = 0u64
+    let valid = 0u64
+    // Pack the 40-bit key with the position for one stable integer sort.
+    assert n <= 16777216
+    for pos in 0u64..n {
+        let b = r.dna.byte(pos)
+        if b >= 4 { valid = 0; continue }
+        valid += 1
+        key = ((key << 2) | b.to_u64()) & 0xFFFFFFFFFFu64
+        if valid >= 20 { list.push((key << 24) | (pos - 19)) }
+    }
+    list.sort()
+    let hits = list.len()
+    let entries = 0u64
+    for i in 0u64..hits {
+        if i == 0 || list[i] >> 24 != list[i-1] >> 24 { entries += 1 }
+    }
+    let size = (entries * 13 + 9) / 10
+    if size < 16 { size = 16 }
+    let slots = std.Vec.filled(size, std.u64.MAX)
+    let extra = std.bytes.Bytes.new()
+    for pass in 0u64..2u64 {
+        let p = 0u64
+        while p < hits {
+            let a = p
+            let code = list[a] >> 24
+            p += 1
+            while p < hits && list[p] >> 24 == code { p += 1 }
+            if (p-a == 1) != (pass == 0) { continue }
+            let value = list[a] & 0xFFFFFFu64
+            if pass == 1 {
+                value = 0x80000000u64 | (extra.len()/4)
+                extra.push_u32_le((p-a).to_u32())
+                for j in a..p { extra.push_u32_le((list[j] & 0xFFFFFFu64).to_u32()) }
+            }
+            let hash = seed_hash(code)
+            let idx = std.u64.mul_hi(hash, size)
+            while slots[idx] != std.u64.MAX { idx = (idx + 1) % size }
+            slots[idx] = (hash & 0xFFFFFFFF00000000u64) | value
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"SNAPFAST")
+    out.push_u32_le(2)
+    out.push_u32_le(20)
+    out.push_u32_le(chroms.to_u32())
+    out.push_u32_le(500)
+    out.push_u64_le(n)
+    out.push_u64_le(size)
+    out.push_u64_le(extra.len()/4)
+    out.push_u64_le(entries)
+    out.push_u64_le(hits)
+    for i in 0u64..chroms {
+        let h = data[r.names[2*i]..r.names[2*i+1]]
+        out.push_u32_le(h.len().to_u32())
+        out.push_bytes(h)
+        out.push_u64_le(r.offsets[i])
+        out.push_u64_le(r.offsets[i+1]-r.offsets[i]-500)
+    }
+    while out.len() % 8 != 0 { out.push_byte(0) }
+    out.push_bytes(r.dna)
+    while out.len() % 8 != 0 { out.push_byte(0) }
+    for i in 0u64..size { out.push_u64_le(slots[i]) }
+    out.push_bytes(extra)
+    std.sys.Stdio.eprintln("[snap-fast] index: seed=20 slack=0.3 threads=1 simd=scalar device=Cpu")
+    std.sys.Fs.write_atomic("snap_fast.idx", out)?
+    std.sys.Stdio.eprintln("[snap-fast] indexed $chroms chroms, $n bp, $entries unique seeds, $hits hits -> .")
+}

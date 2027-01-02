@@ -1,0 +1,71 @@
+namespace standalone
+
+priv fn kaiju(data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = reference(data, 0)
+    let count = r.offsets.len()-1
+    let n = r.dna.len()+count
+    let ranks = std.Vec.new<u64>()
+    let owner = std.Vec.new<u64>()
+    let longest = 0u64
+    for i in 0u64..count {
+        let size = r.offsets[i+1]-r.offsets[i]
+        if size > longest { longest = size }
+        for j in r.offsets[i]..r.offsets[i+1] {
+            ranks.push(count + 1 + r.dna.byte(j).to_u64())
+            owner.push(i)
+        }
+        ranks.push(i+1)
+        owner.push(i)
+    }
+    let order = suffixes(move ranks)
+    let ids = std.Vec.new<u64>()
+    let by_id = std.Vec.filled(count, 0u64)
+    let transform = std.bytes.Bytes.new()
+    transform.push_u64_le(n)
+    transform.push_u32_le(count.to_u32())
+    transform.push_u32_le(6)
+    transform.push_bytes(b"*ACGTN")
+    for pos in order {
+        let i = owner[pos]
+        if pos == r.offsets[i]+i {
+            by_id[i] = ids.len()
+            ids.push(i)
+            transform.push_byte(0)
+        } else {
+            transform.push_byte(1 + r.dna.byte(pos-i-1))
+        }
+    }
+    let file = std.bytes.Bytes.new()
+    let sbits = bits(count)
+    let pbits = bits(longest)
+    let width = (7 + sbits + pbits) / 8
+    file.push_u64_le(n)
+    file.push_u64_le((n-1)/32 - (count-1)/32)
+    file.push_u32_le(5)
+    file.push_u32_le(width.to_u32())
+    file.push_u32_le(sbits.to_u32())
+    file.push_u32_le(pbits.to_u32())
+    file.push_u64_le((1u64 << pbits) - 1)
+    file.push_u64_le(31)
+    file.push_u32_le(count.to_u32())
+    for i in ids {
+        let a = r.names[2*i]
+        let end = r.names[2*i+1]
+        let k = a
+        while k < end && k-a < 255 && data[k] != ' ' && data[k] != '\t' { k += 1 }
+        file.push_byte((k-a).to_u8())
+        file.push_bytes(data[a..k])
+    }
+    for i in ids { file.push_u32_le(i.to_u32()) }
+    for i in ids { file.push_u64_le(r.offsets[i+1]-r.offsets[i]) }
+    let row = ((count+31)/32)*32
+    while row < n {
+        let pos = order[row]
+        let i = owner[pos]
+        let value = (by_id[i] << pbits) | (pos-r.offsets[i]-i)
+        for j in 0u64..width { file.push_byte(((value >> (8*(width-1-j))) & 255).to_u8()) }
+        row += 32
+    }
+    std.sys.Fs.write_atomic("index.bwt", transform)?
+    std.sys.Fs.write_atomic("index.sa", file)?
+}

@@ -1,0 +1,115 @@
+namespace standalone
+
+@overflow(wrap)
+priv fn ambiguity(i: u64) -> u8 {
+    let z = (i + 1) * 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    ((z ^ (z >> 31)) & 3).to_u8()
+}
+
+// SDUST: retain the best ratio and farthest endpoint per live start.
+// A slot is retired before reuse, so scratch space is constant.
+priv fn segment(seq: [u8], off: u64, mut out: std.bytes.Bytes) {
+    if seq.len() < 3 { return }
+    let count: [u64; 64] = [0u64; 64]
+    let numer: [u64; 64] = [0u64; 64]
+    let denom: [u64; 64] = [0u64; 64]
+    let tri: [u64; 64] = [0u64; 64]
+    let previous: [u64; 256] = [0u64; 256]
+    let latest = 0u64
+    let left = 0u64
+    let pairs = 0u64
+    let lo = 0u64
+    let hi = 0u64
+    let have = false
+    let n = seq.len() - 2
+    for t in 0u64..(n + 62) {
+        if t >= 62 {
+            let at = left & 63
+            if denom[at] > 0 {
+                let stop = left + denom[at] + 2
+                if have && left > hi + 1 {
+                    interval(mut out, off + lo, off + hi)
+                    have = false
+                }
+                if !have { lo = left }
+                if !have || stop > hi { hi = stop }
+                have = true
+                denom[at] = 0
+            }
+            let old = tri[at]
+            count[old] -= 1
+            pairs -= count[old]
+            left += 1
+        }
+        if t >= n { continue }
+        let x = (seq[t].to_u64() << 4) | (seq[t+1].to_u64() << 2) | seq[t+2].to_u64()
+        tri[t & 63] = x
+        pairs += count[x]
+        count[x] += 1
+        // A qualifying suffix must contain a triplet at least five times.
+        // If every count is <=4 then pairs <= 1.5*length <= 2*(length-1)
+        // for length >=4, and shorter suffixes cannot pass either.
+        let k0 = x*4
+        if previous[k0] > latest { latest = previous[k0] }
+        previous[k0] = previous[k0+1]
+        previous[k0+1] = previous[k0+2]
+        previous[k0+2] = previous[k0+3]
+        previous[k0+3] = t+1
+        if count[x] == 1 || latest <= left || pairs <= 2*(t+1-latest) { continue }
+        let bins: [u64; 64] = [0u64; 64]
+        let top = 2u64
+        let div = 1u64
+        let r = 0u64
+        let j = t + 1
+        while j > left {
+            j -= 1
+            let k = j & 63
+            let v = tri[k]
+            r += bins[v]
+            bins[v] += 1
+            if denom[k] > 0 && numer[k] * div > top * denom[k] {
+                top = numer[k]
+                div = denom[k]
+            }
+            let d = t - j
+            if r > 2 * d && r * div >= top * d {
+                numer[k] = r
+                denom[k] = d
+                top = r
+                div = d
+            }
+        }
+    }
+    if have { interval(mut out, off + lo, off + hi) }
+}
+
+priv fn dust(seq: [u8], mut out: std.bytes.Bytes) {
+    let part = std.bytes.Bytes.with_capacity(seq.len())
+    let p = 0u64
+    let ordinal = 0u64
+    let first = 0u64
+    while p < seq.len() {
+        let b = base_id(seq[p])
+        if b < 4 {
+            part.push_byte(b)
+            p += 1
+            continue
+        }
+        let a = p
+        while p < seq.len() && base_id(seq[p]) == 4 { p += 1 }
+        if p - a > 64 {
+            segment(part, first, mut out)
+            interval(mut out, a, p - 1)
+            part.clear()
+            first = p
+        } else {
+            for i in a..p {
+                part.push_byte(ambiguity(ordinal))
+                ordinal += 1
+            }
+        }
+    }
+    segment(part, first, mut out)
+}

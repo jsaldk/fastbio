@@ -1,0 +1,5 @@
+Package {
+    name: "standalone"
+    version: "0.1.0"
+    entry: "standalone.main"
+}

@@ -1,0 +1,172 @@
+namespace standalone
+
+// Small, read-only exact-search index. Positions are grouped by BWT symbol,
+// and each group is sorted by row. One lower_bound gives C[c] + Occ(c,row).
+priv struct Protein {
+    names: std.Vec<u64>,
+    alphabet: std.Vec<u8>,
+    start: std.Vec<u64>,
+    positions: std.Vec<u64>,
+    owner: std.Vec<u64>,
+}
+
+priv fn little(data: [u8], p: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..n { v |= data[p+i].to_u64() << (8*i) }
+    v
+}
+
+priv fn protein_index(db: [u8]) -> Protein {
+    let n = little(db, 0, 8)
+    let docs = little(db, 8, 4)
+    let k = little(db, 12, 4)
+    assert k == 21 && n <= db.len() && docs > 0 && docs <= n
+    assert db[17..16+k] == b"ACDEFGHIKLMNPQRSTVWY"
+    let map = std.Vec.filled(256, 0u8)
+    for i in 1u64..k { map[db[16+i].to_u64()] = i.to_u8() }
+    let h = 16+k
+    assert little(db, h, 8) == n && little(db, h+48, 4) == docs
+    let names = std.Vec.new<u64>()
+    let p = h + 52
+    for i in 0u64..docs {
+        names.push(p+1)
+        p += 1 + db[p].to_u64()
+        names.push(p)
+    }
+    p += docs*12 + little(db, h+8, 8)*little(db, h+20, 4)
+    assert little(db,p,4) == k && little(db,p+4,8) == n
+    let raw = p + 20
+    let bounds = raw + n + k*(8*little(db,p+12,4)+2*little(db,p+16,4))
+    let decode = std.Vec.filled(256, 0u8)
+    for i in 0u64..k {
+        let a = little(db,bounds+4*i,4)
+        let b = little(db,bounds+4*i+4,4)
+        assert a < b && b <= 256
+        for j in a..b { decode[j] = i.to_u8() }
+    }
+    let start = std.Vec.filled(k+1, 0u64)
+    for i in 0u64..n { start[1+decode[db[raw+i].to_u64()].to_u64()] += 1 }
+    for i in 0u64..k { start[i+1] += start[i] }
+    assert start[1] == docs
+    let pos = std.Vec.filled(n, 0u64)
+    let next = std.Vec.filled(n, 0u64)
+    let cursor = std.Vec.new<u64>()
+    for x in start { cursor.push(x) }
+    for i in 0u64..n {
+        let c = decode[db[raw+i].to_u64()].to_u64()
+        next[i] = cursor[c]
+        pos[cursor[c]] = i
+        cursor[c] += 1
+    }
+    // A chain starts at a document terminator and ends at the original
+    // name's rank. Store that rank for every row, avoiding SA checkpoints.
+    let owner = std.Vec.filled(n, std.u64.MAX)
+    for i in 0u64..docs {
+        let j = i
+        let steps = 0u64
+        while next[j] >= docs {
+            j = next[j]
+            steps += 1
+            assert steps < n
+        }
+        let id = next[j]
+        j = i
+        while true {
+            owner[j] = id
+            j = next[j]
+            if j < docs { break }
+        }
+    }
+    Protein { names: move names, alphabet: move map, start: move start, positions: move pos, owner: move owner }
+}
+
+priv fn rank_before(f: Protein, c: u64, row: u64) -> u64 {
+    let a = f.start[c]
+    let b = f.start[c+1]
+    while a < b {
+        let mid = (a+b)/2
+        if f.positions[mid] < row { a = mid+1 } else { b = mid }
+    }
+    a
+}
+
+priv fn protein_match(f: Protein, db: [u8], name: [u8], seq: [u8], mut out: std.bytes.Bytes) {
+    let best = 11u64
+    let ids = std.Vec.new<u64>()
+    let eligible = false
+    let p = 0u64
+    while p < seq.len() {
+        let first = p
+        while p < seq.len() && seq[p] != 0 { p += 1 }
+        if p-first >= 11 { eligible = true }
+        let e = p
+        while e-first >= best {
+            let a = 0u64
+            let b = f.owner.len()
+            let i = e
+            while i > first {
+                let c = seq[i-1].to_u64()
+                let l = rank_before(f, c, a)
+                let r = rank_before(f, c, b)
+                if l >= r { break }
+                a = l
+                b = r
+                i -= 1
+            }
+            if e-i >= best {
+                if e-i > best { ids.clear(); best = e-i }
+                for j in a..b { ids.push(f.owner[j]) }
+            }
+            if i <= first+1 { break }
+            e -= 1
+        }
+        p += 1
+    }
+    if ids.len() == 0 {
+        out.push_bytes(b"U\t")
+        out.push_bytes(name)
+        if !eligible { out.push_bytes(b"\t0") }
+        out.push_byte('\n')
+        return
+    }
+    ids.sort()
+    out.push_bytes(b"C\t")
+    out.push_bytes(name)
+    out.push_byte('\t')
+    out.push_u64(best)
+    out.push_byte('\t')
+    for j in 0u64..ids.len() {
+        if j > 0 && ids[j] == ids[j-1] { continue }
+        let at = 2*ids[j]
+        out.push_bytes(db[f.names[at]..f.names[at+1]])
+        out.push_byte(',')
+    }
+    out.push_bytes(b"\t\n")
+}
+
+priv fn proteins(data: [u8], db: [u8]) -> std.bytes.Bytes {
+    let index = protein_index(db)
+    let out = std.bytes.Bytes.new()
+    let seq = std.bytes.Bytes.new()
+    let p = 0u64
+    let a = 0u64
+    let b = 0u64
+    while p < data.len() {
+        let e = std.bytes.find_byte(data, p, data.len(), '\n')
+        let end = if e > p && data[e-1] == '\r' { e-1 } else { e }
+        if end > p && data[p] == '>' {
+            if b > a { protein_match(index, db, data[a..b], seq, mut out) }
+            a = p+1
+            b = end
+            seq.clear()
+        } else {
+            for j in p..end {
+                let x = data[j] & 223u8
+                if x >= 'A' && x <= 'Z' { seq.push_byte(index.alphabet[x.to_u64()]) }
+            }
+        }
+        p = e+1
+    }
+    if b > a { protein_match(index, db, data[a..b], seq, mut out) }
+    out
+}
