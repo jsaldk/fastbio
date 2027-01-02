@@ -62,3 +62,7 @@ Peak RSS for v0.2.0 `1t` reflects clean read-only file-backed `mmap` pages count
 ## License
 
 MIT
+
+## Experimental decimal output
+
+Build with `cargo build --release --features blood-backport` to try the packed decimal formatter on `sizes -i`. It appends up to eight digits at a time using a technique from [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). See [the MIT notice](BLOOD-LICENSE.txt). The default build keeps the original formatter. Both builds use Rust and the existing C helpers.

@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Clean-room pure-std Rust + C11 runtime-dispatched AVX-512/AVX2/scalar drop-in replacement for ufasta 0.0.3"
 
+[features]
+blood-backport = []
+
 [[bin]]
 name = "ufasta-fast"
 path = "src/main.rs"
