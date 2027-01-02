@@ -1,0 +1,6 @@
+/nearest
+/full
+/measure
+/*.o
+/__pycache__/
+/tree
