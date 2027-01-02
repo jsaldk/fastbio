@@ -1,0 +1,57 @@
+--- a/src/strucclustutils/structurealign.cpp
++++ b/src/strucclustutils/structurealign.cpp
+@@ -19,6 +19,7 @@
+ #endif
+ #include <cmath>
+ #include <cstdint>
++#include "fastbio_shared.h"
+ #include <memory>
+ 
+ // need for sorting the results
+@@ -135,19 +136,7 @@
+     std::vector<size_t> shared(n * S, 0);
+     std::vector<size_t> region(n, SIZE_MAX);
+     std::vector<size_t> nearest(n, SIZE_MAX);
+-    for (size_t i = 0; i < n; i++) {
+-        size_t most = 0;
+-        for (size_t s = 0; s < S; s++) {
+-            size_t cnt = 0;
+-            for (int q : qPos[i]) {
+-                cnt += (standinMap[s][q] >= 0);
+-            }
+-            shared[i * S + s] = cnt;
+-            if (cnt > most) {
+-                most = cnt; region[i] = standinRegion[s]; nearest[i] = s;
+-            }
+-        }
+-    }
++    fastbio_shared(qPos, standinMap, standinRegion, qLen, shared, region, nearest);
+ 
+     std::vector<double> sum(n, 0.0);
+     std::vector<int> cnt(n, 0);
+@@ -750,9 +739,13 @@
+                     unsigned int targetId = t3DiDbr.sequenceReader->getId(dbKey);
+                     const bool isIdentity = (queryId == targetId && (par.includeIdentity || sameDB))? true : false;
+ 
++                    const int targetSeqLen = static_cast<int>(t3DiDbr.sequenceReader->getSeqLen(targetId));
++                    if(Util::canBeCovered(par.covThr, par.covMode, qSeq3Di.L, targetSeqLen) == false){
++                        rejected++;
++                        continue;
++                    }
+                     char * targetSeq3Di = t3DiDbr.sequenceReader->getData(targetId, thread_idx);
+                     char * targetSeqAA = tAADbr.sequenceReader->getData(targetId, thread_idx);
+-                    const int targetSeqLen = static_cast<int>(t3DiDbr.sequenceReader->getSeqLen(targetId));
+ 
+                     const char *targetSeq3Di21 = targetSeq3Di;
+                     if (target3Di12St) {
+@@ -764,10 +757,6 @@
+                     }
+                     tSeq3Di.mapSequence(targetId, dbKey, targetSeq3Di21, targetSeqLen);
+                     tSeqAA.mapSequence(targetId, dbKey, targetSeqAA, targetSeqLen);
+-                    if(Util::canBeCovered(par.covThr, par.covMode, qSeq3Di.L, targetSeqLen) == false){
+-                        rejected++;
+-                        continue;
+-                    }
+                     std::pair<double, double> targetMuLambda;
+                     const std::pair<double, double> *targetMuLambdaPtr = NULL;
+                     if (evaluer.uses12StModel() && tSeq12St) {
