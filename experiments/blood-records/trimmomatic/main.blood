@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace trimmomatic
+
+priv fn pct(n: u64, total: u64) -> str {
+    let v = 0u64
+    if total > 0 {
+        v = (n * 10000) / total
+        let r = (n * 10000) % total
+        if 2 * r > total || (2 * r == total && v % 2 == 1) { v += 1 }
+    }
+    let top = v / 100
+    let a = v / 10 % 10
+    let b = v % 10
+    "$top.$a$b"
+}
+
+priv fn filter_reads(src: [u8], minimum: u64, mut output: std.bytes.Bytes, mut log: std.bytes.Bytes) -> str {
+    let pos = 0u64
+    let count = 0u64
+    let kept = 0u64
+    let lo = [0u64; 4]
+    let hi = [0u64; 4]
+    while pos < src.len() {
+        for j in 0u64..4u64 {
+            assert pos < src.len()
+            lo[j] = pos
+            let end = std.bytes.find_byte(src, pos, src.len(), '\n')
+            hi[j] = if end > pos && src[end - 1] == '\r' { end - 1 } else { end }
+            pos = if end < src.len() { end + 1 } else { end }
+        }
+        assert src[lo[0]] == '@' && src[lo[2]] == '+'
+        let len = hi[1] - lo[1]
+        assert hi[3] - lo[3] == len
+        log.push_bytes(src[lo[0] + 1..hi[0]])
+        count += 1
+        if len < minimum {
+            log.push_bytes(b" 0 0 0 0\n")
+            continue
+        }
+        kept += 1
+        for j in 0u64..4u64 {
+            output.push_bytes(src[lo[j]..hi[j]])
+            output.push_byte('\n')
+        }
+        log.push_byte(' ')
+        log.push_u64(len)
+        log.push_bytes(b" 0 ")
+        log.push_u64(len)
+        log.push_bytes(b" 0\n")
+    }
+    let lost = count - kept
+    let survive = pct(kept, count)
+    let drop = pct(lost, count)
+    "Input Reads: $count Surviving: $kept ($survive%) Dropped: $lost ($drop%)"
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    assert arg(0) == "SE" && arg(1) == "-threads" && arg(2) == "1"
+    assert (arg(3) == "-phred33" || arg(3) == "-phred64") && arg(4) == "-trimlog"
+    assert std.sys.Env.arg(9).is_none()
+    let threshold = std.text.parse_u64(std.text.strip_prefix(arg(8), "MINLEN:")?)?
+    assert arg(5) != arg(6) && arg(5) != arg(7) && arg(6) != arg(7)
+    for i in 5u64..8u64 { assert !std.text.ends_with(arg(i), ".gz") }
+    let msg = "TrimmomaticSE: Started with arguments:"
+    for i in 1u64..9u64 {
+        std.text.push(mut msg, " ")
+        std.text.push(mut msg, arg(i))
+    }
+    std.sys.Stdio.eprintln(msg)
+    let data = std.sys.Fs.read(arg(6))?
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let log = std.bytes.Bytes.with_capacity(data.len() / 4)
+    let line = filter_reads(data, threshold, mut out, mut log)
+    std.sys.Fs.write_atomic(arg(7), out)?
+    std.sys.Fs.write_atomic(arg(5), log)?
+    std.sys.Stdio.eprintln(line)
+    std.sys.Stdio.eprintln("TrimmomaticSE: Completed successfully")
+}
+
+test "trim log and exact name" {
+    let out = std.bytes.Bytes.new()
+    let log = std.bytes.Bytes.new()
+    let line = filter_reads(b"@a b\r\nXX\r\n+\r\n!!\r\n@z\nX\n+\n!", 2, mut out, mut log)
+    assert line == "Input Reads: 2 Surviving: 1 (50.00%) Dropped: 1 (50.00%)"
+    assert out.to_str()? == "@a b\nXX\n+\n!!\n"
+    assert log.to_str()? == "a b 2 0 2 0\nz 0 0 0 0\n"
+}
