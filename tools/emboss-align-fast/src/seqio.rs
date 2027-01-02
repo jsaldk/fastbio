@@ -1,7 +1,8 @@
 //! FASTA reading with EMBOSS 6.6.0 semantics (`seqReadNcbi`, `ajSeqParseNcbi`,
 //! `ajSeqParseFasta`, `seqSetName`, `seqAppendWarn`, sequence type checks).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 
 #[derive(Clone, Debug)]
 pub struct Seq {
@@ -282,14 +283,162 @@ fn set_name(id: &[u8], counter: &mut u32) -> String {
 /// Keeps what EMBOSS keeps after reading and type checking: letters and '*'.
 /// Gap characters and the other symbols accepted by `seqAppendWarn` are
 /// removed by the ACD sequence type check.
+#[inline]
 fn clean_line(line: &[u8], out: &mut Vec<u8>) {
-    out.extend(line.iter().copied().filter(|c| c.is_ascii_alphabetic() || *c == b'*'));
+    if line.iter().all(|&c| c.is_ascii_alphabetic() || c == b'*') {
+        out.extend_from_slice(line);
+    } else {
+        out.extend(line.iter().copied().filter(|c| c.is_ascii_alphabetic() || *c == b'*'));
+    }
 }
 
 const NUC_CHARS: &[u8] = b"ACGTUBDHKMNRSVWXY?.~-";
 
 pub fn looks_nucleotide(seq: &[u8]) -> bool {
     seq.iter().all(|c| NUC_CHARS.contains(&c.to_ascii_uppercase()))
+}
+
+/// Streaming FASTA reader with the exact same EMBOSS 6.6.0 header/sequence
+/// semantics as `read_fasta`, scanning directly over a 256 KiB read buffer to
+/// avoid whole-file buffering and per-line copies.
+pub struct FastaReader {
+    reader: BufReader<File>,
+    path: String,
+    pending_header: Option<Vec<u8>>,
+    line_buf: Vec<u8>,
+    started: bool,
+    eof: bool,
+    seq_hint: usize,
+}
+
+impl FastaReader {
+    pub fn open(path: &str) -> Result<FastaReader, String> {
+        let f = File::open(path).map_err(|e| format!("Unable to read sequence '{}': {}", path, e))?;
+        Ok(FastaReader {
+            reader: BufReader::with_capacity(256 << 10, f),
+            path: path.to_string(),
+            pending_header: None,
+            line_buf: Vec::new(),
+            started: false,
+            eof: false,
+            seq_hint: 512,
+        })
+    }
+
+    /// Reads the next line (without trailing '\n' or '\r') and passes it to `f`.
+    /// Returns Ok(false) on EOF.
+    #[inline]
+    fn with_next_line<T, F: FnOnce(&[u8]) -> Result<T, String>>(&mut self, f: F) -> Result<Option<T>, String> {
+        if self.eof {
+            return Ok(None);
+        }
+        let buf = self
+            .reader
+            .fill_buf()
+            .map_err(|e| format!("Unable to read sequence '{}': {}", self.path, e))?;
+        if buf.is_empty() {
+            self.eof = true;
+            return Ok(None);
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line = if nl > 0 && buf[nl - 1] == b'\r' { &buf[..nl - 1] } else { &buf[..nl] };
+            let res = f(line)?;
+            self.reader.consume(nl + 1);
+            return Ok(Some(res));
+        }
+        self.line_buf.clear();
+        self.line_buf.extend_from_slice(buf);
+        let n = buf.len();
+        self.reader.consume(n);
+        loop {
+            let b = self
+                .reader
+                .fill_buf()
+                .map_err(|e| format!("Unable to read sequence '{}': {}", self.path, e))?;
+            if b.is_empty() {
+                self.eof = true;
+                break;
+            }
+            if let Some(nl) = b.iter().position(|&c| c == b'\n') {
+                self.line_buf.extend_from_slice(&b[..nl]);
+                self.reader.consume(nl + 1);
+                break;
+            }
+            self.line_buf.extend_from_slice(b);
+            let m = b.len();
+            self.reader.consume(m);
+        }
+        if self.line_buf.last() == Some(&b'\r') {
+            self.line_buf.pop();
+        }
+        Ok(Some(f(&self.line_buf)?))
+    }
+
+    fn header_to_name(&self, line: &[u8], counter: &mut u32) -> Result<String, String> {
+        let id = parse_ncbi_id(line).ok_or_else(|| {
+            format!("Unable to read sequence '{}': unsupported header '{}'", self.path, String::from_utf8_lossy(line))
+        })?;
+        Ok(set_name(&id, counter))
+    }
+
+    /// Reads the next FASTA record into `dst` (reusing its `seq` allocation).
+    /// Returns `Ok(true)` if a record was read, `Ok(false)` at EOF.
+    pub fn read_next_into(&mut self, dst: &mut Seq, counter: &mut u32) -> Result<bool, String> {
+        dst.seq.clear();
+        if let Some(hdr) = self.pending_header.take() {
+            dst.name = self.header_to_name(&hdr, counter)?;
+        } else {
+            if self.eof {
+                return Ok(false);
+            }
+            // Skip leading blank lines before the first record.
+            let mut found_header: Option<String> = None;
+            let path = self.path.clone();
+            let started = self.started;
+            while let Some(opt_name) = self.with_next_line(|line| {
+                if !started && line.iter().all(|c| c.is_ascii_whitespace()) {
+                    return Ok(None);
+                }
+                if !line.starts_with(b">") {
+                    return Err(format!("Unable to read sequence '{}': only FASTA input is supported", path));
+                }
+                let id = parse_ncbi_id(line).ok_or_else(|| {
+                    format!("Unable to read sequence '{}': unsupported header '{}'", path, String::from_utf8_lossy(line))
+                })?;
+                Ok(Some(set_name(&id, counter)))
+            })? {
+                if let Some(name) = opt_name {
+                    self.started = true;
+                    found_header = Some(name);
+                    break;
+                }
+            }
+            match found_header {
+                Some(name) => dst.name = name,
+                None => return Ok(false),
+            }
+        }
+        if dst.seq.capacity() < self.seq_hint {
+            dst.seq.reserve(self.seq_hint - dst.seq.len());
+        }
+        let mut next_hdr: Option<Vec<u8>> = None;
+        while let Some(is_hdr) = self.with_next_line(|line| {
+            if line.starts_with(b">") {
+                next_hdr = Some(line.to_vec());
+                Ok(true)
+            } else {
+                clean_line(line, &mut dst.seq);
+                Ok(false)
+            }
+        })? {
+            if is_hdr {
+                self.pending_header = next_hdr.take();
+                break;
+            }
+        }
+        self.seq_hint = dst.seq.len().clamp(64, 4096);
+        Ok(true)
+    }
 }
 
 /// Reads every record of a FASTA file. `counter` is the global EMBOSS_nnn
@@ -382,5 +531,33 @@ mod tests {
         assert_eq!(nm(">pdb|1ABC|A chain"), "1ABCA");
         assert_eq!(nm(">sp|P69905"), "P69905");
         assert_eq!(nm(">foo:bar:baz"), "baz");
+    }
+
+    #[test]
+    fn streaming_reader_matches_parse_fasta() {
+        let mut data = String::from("\n  \r\n>sp|P69905|HBA_HUMAN desc\r\nMVLS PA123\r\nDKTN*VKAA\n>x|y\n");
+        for _ in 0..4500 {
+            data.push_str("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n");
+        }
+        data.push_str(">no_trailing_nl\nACGT");
+        let tmp = std::env::temp_dir().join(format!("eaf_seqio_test_{}.fa", std::process::id()));
+        std::fs::write(&tmp, data.as_bytes()).unwrap();
+        let path = tmp.to_string_lossy().into_owned();
+        let mut c1 = 0u32;
+        let expected = parse_fasta(data.as_bytes(), &path, &mut c1).unwrap();
+        let mut c2 = 0u32;
+        let mut rdr = FastaReader::open(&path).unwrap();
+        let mut got = Vec::new();
+        let mut cur = Seq { name: String::new(), seq: Vec::new() };
+        while rdr.read_next_into(&mut cur, &mut c2).unwrap() {
+            got.push(cur.clone());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(c1, c2);
+        assert_eq!(expected.len(), got.len());
+        for (a, b) in expected.iter().zip(got.iter()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.seq, b.seq);
+        }
     }
 }

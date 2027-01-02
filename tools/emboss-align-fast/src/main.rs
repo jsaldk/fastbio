@@ -4,13 +4,15 @@ use std::process::ExitCode;
 use emboss_align_fast::align::aj_round_float;
 use emboss_align_fast::cfmt::{emboss_real, rundate};
 use emboss_align_fast::cli::{self, Options};
-use emboss_align_fast::engine::{AlignParams, Device, Engine};
+use emboss_align_fast::engine::{AlignParams, Device, Engine, WindowBuf};
 use emboss_align_fast::matrix::Matrix;
 use emboss_align_fast::report::{self, Program, ReportCtx};
-use emboss_align_fast::seqio::{self, Seq, SeqType};
+use emboss_align_fast::seqio::{self, FastaReader, Seq, SeqType};
 use emboss_align_fast::simd::Isa;
 
 const CHUNK: usize = 16384;
+const STREAM_WINDOW_SEQS: usize = 1024;
+const STREAM_WINDOW_BYTES: usize = 1 << 20;
 
 fn program_from(name: &str) -> Option<Program> {
     let base = name.rsplit('/').next().unwrap_or(name);
@@ -102,6 +104,11 @@ fn run(o: Options) -> Result<(), String> {
     let mut counter = 0u32;
     let a_all = seqio::read_fasta(&apath, &mut counter)?;
     let a_list: Vec<Seq> = if o.mvn { a_all } else { vec![a_all.into_iter().next().unwrap()] };
+    for s in &a_list {
+        if s.seq.is_empty() {
+            return Err(format!("Error: Sequence '{}' is empty", s.name));
+        }
+    }
     let a_protein = match o.a_protein {
         Some(p) => p,
         None => !seqio::looks_nucleotide(&a_list[0].seq),
@@ -117,15 +124,6 @@ fn run(o: Options) -> Result<(), String> {
             }
         }
     };
-    let bs = seqio::read_fasta(&bpath, &mut counter)?;
-    for b in &bs {
-        seqio::check_type(b, btype).map_err(|e| format!("Error: {}\nError: Unable to read sequence '{}'", e, bpath))?;
-    }
-    for s in a_list.iter().chain(bs.iter()) {
-        if s.seq.is_empty() {
-            return Err(format!("Error: Sequence '{}' is empty", s.name));
-        }
-    }
 
     let mname = o.datafile.clone().unwrap_or_else(|| if a_protein { "EBLOSUM62".into() } else { "EDNAFULL".into() });
     let matrix = Matrix::load(&mname)?;
@@ -148,17 +146,10 @@ fn run(o: Options) -> Result<(), String> {
     let threads = o.threads.unwrap_or_else(default_threads);
     let engine = Engine::new(&matrix, params, threads, device)?;
 
-    // output
-    let (report_file, mut out): (String, Box<dyn Write>) = if o.stdout || o.outfile.as_deref() == Some("stdout") {
-        ("stdout".into(), Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())))
-    } else {
-        let name = o
-            .outfile
-            .clone()
-            .unwrap_or_else(|| format!("{}.{}", a_list[0].name.to_ascii_lowercase(), o.program.name()));
-        let f = std::fs::File::create(&name).map_err(|e| format!("Error: Unable to create '{}': {}", name, e))?;
-        (name, Box::new(std::io::BufWriter::with_capacity(1 << 20, f)))
-    };
+    let bfile_bytes = std::fs::metadata(&bpath).map(|m| m.len()).unwrap_or(0);
+    let est_cells = (a_list[0].seq.len() as u64).saturating_mul(bfile_bytes);
+    let use_stream_cpu = !o.mvn && !engine.has_gpu_for(est_cells);
+
     let ctx = ReportCtx {
         program: o.program,
         matrix: &matrix,
@@ -168,36 +159,75 @@ fn run(o: Options) -> Result<(), String> {
         format: o.format,
         width: o.width,
     };
-    let header = report::global_header(o.program, &o.echo, o.format, &report_file, &rundate());
-    let werr = |e: std::io::Error| format!("Error: write failed: {}", e);
-    let mut wrote_header = false;
 
-    for a in &a_list {
-        let acodes: Vec<u8> = a.seq.iter().map(|&c| matrix.code(c)).collect();
-        let bcodes: Vec<Vec<u8>> = bs.iter().map(|b| b.seq.iter().map(|&c| matrix.code(c)).collect()).collect();
-        for start in (0..bs.len()).step_by(CHUNK) {
-            let end = (start + CHUNK).min(bs.len());
-            let refs: Vec<&[u8]> = bcodes[start..end].iter().map(|v| v.as_slice()).collect();
-            let t0 = std::time::Instant::now();
-            let alns = engine.align_many(&acodes, &refs);
-            let t1 = std::time::Instant::now();
-            let blocks = format_parallel(&ctx, a, &bs[start..end], &alns, threads);
-            emboss_align_fast::engine::prof_add(2, (t1 - t0).as_nanos() as u64);
-            emboss_align_fast::engine::prof_add(3, t1.elapsed().as_nanos() as u64);
-            if !wrote_header && !blocks.is_empty() {
-                out.write_all(header.as_bytes()).map_err(werr)?;
-                wrote_header = true;
-            }
-            for blk in blocks {
-                out.write_all(&blk).map_err(werr)?;
+    let make_out = |a_first: &Seq| -> Result<(String, Box<dyn Write + Send>), String> {
+        if o.stdout || o.outfile.as_deref() == Some("stdout") {
+            Ok(("stdout".into(), Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout()))))
+        } else {
+            let name = o
+                .outfile
+                .clone()
+                .unwrap_or_else(|| format!("{}.{}", a_first.name.to_ascii_lowercase(), o.program.name()));
+            let f = std::fs::File::create(&name).map_err(|e| format!("Error: Unable to create '{}': {}", name, e))?;
+            Ok((name, Box::new(std::io::BufWriter::with_capacity(1 << 20, f))))
+        }
+    };
+
+    if use_stream_cpu {
+        let mut reader = FastaReader::open(&bpath)?;
+        let mut first_win = WindowBuf::default();
+        let n0 = first_win.fill_from_reader(
+            &mut reader, &bpath, btype, &matrix, &mut counter, STREAM_WINDOW_SEQS, STREAM_WINDOW_BYTES,
+        )?;
+        if n0 == 0 {
+            return Err(format!("Unable to read sequence '{}'", bpath));
+        }
+        let (report_file, out) = make_out(&a_list[0])?;
+        let header = report::global_header(o.program, &o.echo, o.format, &report_file, &rundate());
+        let acodes: Vec<u8> = a_list[0].seq.iter().map(|&c| matrix.code(c)).collect();
+        engine.stream_format_cpu(&a_list[0], &acodes, &ctx, &header, out, first_win, |w| {
+            w.fill_from_reader(&mut reader, &bpath, btype, &matrix, &mut counter, STREAM_WINDOW_SEQS, STREAM_WINDOW_BYTES)
+        })?;
+    } else {
+        let bs = seqio::read_fasta(&bpath, &mut counter)?;
+        for b in &bs {
+            seqio::check_type(b, btype).map_err(|e| format!("Error: {}\nError: Unable to read sequence '{}'", e, bpath))?;
+            if b.seq.is_empty() {
+                return Err(format!("Error: Sequence '{}' is empty", b.name));
             }
         }
+        let (report_file, mut out) = make_out(&a_list[0])?;
+        let header = report::global_header(o.program, &o.echo, o.format, &report_file, &rundate());
+        let werr = |e: std::io::Error| format!("Error: write failed: {}", e);
+        let mut wrote_header = false;
+        let bcodes: Vec<Vec<u8>> = bs.iter().map(|b| b.seq.iter().map(|&c| matrix.code(c)).collect()).collect();
+
+        for a in &a_list {
+            let acodes: Vec<u8> = a.seq.iter().map(|&c| matrix.code(c)).collect();
+            for start in (0..bs.len()).step_by(CHUNK) {
+                let end = (start + CHUNK).min(bs.len());
+                let refs: Vec<&[u8]> = bcodes[start..end].iter().map(|v| v.as_slice()).collect();
+                let t0 = std::time::Instant::now();
+                let alns = engine.align_many(&acodes, &refs);
+                let t1 = std::time::Instant::now();
+                let blocks = format_parallel(&ctx, a, &bs[start..end], &alns, threads);
+                emboss_align_fast::engine::prof_add(2, (t1 - t0).as_nanos() as u64);
+                emboss_align_fast::engine::prof_add(3, t1.elapsed().as_nanos() as u64);
+                if !wrote_header && !blocks.is_empty() {
+                    out.write_all(header.as_bytes()).map_err(werr)?;
+                    wrote_header = true;
+                }
+                for blk in blocks {
+                    out.write_all(&blk).map_err(werr)?;
+                }
+            }
+        }
+        out.write_all(report::global_tail().as_bytes()).map_err(werr)?;
+        out.flush().map_err(werr)?;
     }
-    out.write_all(report::global_tail().as_bytes()).map_err(werr)?;
-    out.flush().map_err(werr)?;
     if std::env::var("EAF_PROFILE").is_ok() {
         let g = |i: usize| emboss_align_fast::engine::PROF[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-        eprintln!("profile: dp(cpu-sum) {:.3}s traceback(cpu-sum) {:.3}s align(wall) {:.3}s format(wall) {:.3}s", g(0), g(1), g(2), g(3));
+        eprintln!("profile: dp(cpu-sum) {:.3}s traceback(cpu-sum) {:.3}s align(wall) {:.3}s format(cpu/wall) {:.3}s", g(0), g(1), g(2), g(3));
     }
     Ok(())
 }
