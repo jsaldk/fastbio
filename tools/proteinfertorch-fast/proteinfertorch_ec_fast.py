@@ -19,22 +19,19 @@ Outputs: TSV (sequence_id, ec_number, specificity_level, class, probability,
 description) sorted stably by sequence_id, and optional EC FASTA (input order) with headers
 ">{description} ec={EC} ec_prob={p:.2f}" followed by the original sequence lines.
 """
+from __future__ import annotations
+
 import argparse
 import collections
 import contextlib
 import csv
 import json
+import math
 import os
 import time
 
 os.environ.setdefault("PROTEINFERTORCH_SKIP_PERPLEXITY", "1")
 PFT_ROOT = os.environ.get("PROTEINFER_ROOT", ".")
-
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from safetensors.torch import load_file
 
 SNAP = "models--samirchar--proteinfertorch-ec-clustered-13704042/snapshots/1d7e430ba835a03136496249e51ec1e4aedf332c"
 DEFAULT_WEIGHTS = f"{PFT_ROOT}/models/{SNAP}"
@@ -52,94 +49,141 @@ AMBIGUOUS_AA_MAPPING = {
     ".": "",
 }
 
-
-class FastResidual(nn.Module):
-    """Exact math of proteinfertorch.proteinfer.Residual without redundant pointwise padding masks."""
-
-    def __init__(self, input_channels: int, kernel_size: int, dilation: int, bottleneck_factor: float):
-        super().__init__()
-        bottleneck_out = int(np.floor(input_channels * bottleneck_factor))
-        self.bn_activation_1 = nn.Sequential(
-            nn.BatchNorm1d(input_channels, eps=0.001, momentum=0.01),
-            nn.ReLU(inplace=True),
-        )
-        self.masked_conv1 = nn.Conv1d(
-            in_channels=input_channels,
-            out_channels=bottleneck_out,
-            padding="same",
-            kernel_size=kernel_size,
-            stride=1,
-            dilation=dilation,
-        )
-        self.bn_activation_2 = nn.Sequential(
-            nn.BatchNorm1d(bottleneck_out, eps=0.001, momentum=0.01),
-            nn.ReLU(inplace=True),
-        )
-        self.masked_conv2 = nn.Conv1d(
-            in_channels=bottleneck_out,
-            out_channels=input_channels,
-            padding="same",
-            kernel_size=1,
-            stride=1,
-            dilation=1,
-        )
-
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        out = self.bn_activation_1(x)
-        out.masked_fill_(pad_mask, 0.0)
-        out = self.masked_conv1(out)
-        out = self.bn_activation_2(out)
-        out = self.masked_conv2(out)
-        out.add_(x)
-        return out
+_MODEL_CLASSES: tuple[type, type] | None = None
 
 
-class FastProteInfer(nn.Module):
-    """Bit-exact standalone ProteInfer ResNet-V2 with 6 in-place masks instead of 23 torch.where copies."""
+def _get_model_classes() -> tuple[type, type]:
+    global _MODEL_CLASSES
+    if _MODEL_CLASSES is not None:
+        return _MODEL_CLASSES
+    import torch
+    import torch.nn as nn
 
-    def __init__(
-        self,
-        num_labels: int = 32102,
-        input_channels: int = 20,
-        output_channels: int = 1100,
-        kernel_size: int = 9,
-        dilation_base: int = 3,
-        num_resnet_blocks: int = 5,
-        bottleneck_factor: float = 0.5,
-    ):
-        super().__init__()
-        self.conv1 = nn.Conv1d(
-            in_channels=input_channels,
-            out_channels=output_channels,
-            padding="same",
-            kernel_size=kernel_size,
-            stride=1,
-            dilation=1,
-        )
-        self.resnet_blocks = nn.ModuleList([
-            FastResidual(
-                input_channels=output_channels,
-                kernel_size=kernel_size,
-                dilation=dilation_base**i,
-                bottleneck_factor=bottleneck_factor,
+    class FastResidual(nn.Module):
+        """Exact math of proteinfertorch.proteinfer.Residual without redundant pointwise padding masks."""
+
+        def __init__(self, input_channels: int, kernel_size: int, dilation: int, bottleneck_factor: float):
+            super().__init__()
+            bottleneck_out = int(math.floor(input_channels * bottleneck_factor))
+            self.bn_activation_1 = nn.Sequential(
+                nn.BatchNorm1d(input_channels, eps=0.001, momentum=0.01),
+                nn.ReLU(inplace=True),
             )
-            for i in range(num_resnet_blocks)
-        ])
-        self.output_layer = nn.Linear(in_features=output_channels, out_features=num_labels)
+            self.masked_conv1 = nn.Conv1d(
+                in_channels=input_channels,
+                out_channels=bottleneck_out,
+                padding="same",
+                kernel_size=kernel_size,
+                stride=1,
+                dilation=dilation,
+            )
+            self.bn_activation_2 = nn.Sequential(
+                nn.BatchNorm1d(bottleneck_out, eps=0.001, momentum=0.01),
+                nn.ReLU(inplace=True),
+            )
+            self.masked_conv2 = nn.Conv1d(
+                in_channels=bottleneck_out,
+                out_channels=input_channels,
+                padding="same",
+                kernel_size=1,
+                stride=1,
+                dilation=1,
+            )
 
-    def forward(self, x_ncl: torch.Tensor, seq_lens: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        # x_ncl is (B, input_channels, L) with padding slots already 0.0.
-        features = self.conv1(x_ncl)
-        for blk in self.resnet_blocks:
-            features = blk(features, pad_mask)
-        features.masked_fill_(pad_mask, 0.0)
-        features_sum = torch.sum(features, dim=-1)
-        seq_lens_f = torch.clamp(seq_lens.unsqueeze(-1).float(), min=1.0)
-        pooled = features_sum / seq_lens_f
-        return self.output_layer(pooled)
+        def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+            out = self.bn_activation_1(x)
+            out.masked_fill_(pad_mask, 0.0)
+            out = self.masked_conv1(out)
+            out = self.bn_activation_2(out)
+            out = self.masked_conv2(out)
+            out.add_(x)
+            return out
+
+    class FastProteInfer(nn.Module):
+        """Bit-exact standalone ProteInfer ResNet-V2 with 6 in-place masks instead of 23 torch.where copies."""
+
+        def __init__(
+            self,
+            num_labels: int = 32102,
+            input_channels: int = 20,
+            output_channels: int = 1100,
+            kernel_size: int = 9,
+            dilation_base: int = 3,
+            num_resnet_blocks: int = 5,
+            bottleneck_factor: float = 0.5,
+        ):
+            super().__init__()
+            self.conv1 = nn.Conv1d(
+                in_channels=input_channels,
+                out_channels=output_channels,
+                padding="same",
+                kernel_size=kernel_size,
+                stride=1,
+                dilation=1,
+            )
+            self.resnet_blocks = nn.ModuleList([
+                FastResidual(
+                    input_channels=output_channels,
+                    kernel_size=kernel_size,
+                    dilation=dilation_base**i,
+                    bottleneck_factor=bottleneck_factor,
+                )
+                for i in range(num_resnet_blocks)
+            ])
+            self.output_layer = nn.Linear(in_features=output_channels, out_features=num_labels)
+
+        def forward(self, x_ncl: torch.Tensor, seq_lens: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+            # x_ncl is (B, input_channels, L) with padding slots already 0.0.
+            features = self.conv1(x_ncl)
+            for blk in self.resnet_blocks:
+                features = blk(features, pad_mask)
+            features.masked_fill_(pad_mask, 0.0)
+            features_sum = torch.sum(features, dim=-1)
+            seq_lens_f = torch.clamp(seq_lens.unsqueeze(-1).float(), min=1.0)
+            pooled = features_sum / seq_lens_f
+            return self.output_layer(pooled)
+
+    _MODEL_CLASSES = (FastResidual, FastProteInfer)
+    return _MODEL_CLASSES
 
 
-def load_fast_proteinfer(weights_dir: str, device: torch.device, dtype: torch.dtype) -> FastProteInfer:
+def __getattr__(name: str):
+    if name == "FastResidual":
+        cls = _get_model_classes()[0]
+        globals()[name] = cls
+        return cls
+    if name == "FastProteInfer":
+        cls = _get_model_classes()[1]
+        globals()[name] = cls
+        return cls
+    if name == "np":
+        import numpy as np
+        globals()[name] = np
+        return np
+    if name == "torch":
+        import torch
+        globals()[name] = torch
+        return torch
+    if name == "nn":
+        import torch.nn as nn
+        globals()[name] = nn
+        return nn
+    if name == "F":
+        import torch.nn.functional as F
+        globals()[name] = F
+        return F
+    if name == "load_file":
+        from safetensors.torch import load_file
+        globals()[name] = load_file
+        return load_file
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def load_fast_proteinfer(weights_dir: str, device, dtype):
+    import torch
+    from safetensors.torch import load_file
+
+    _, fast_proteinfer_cls = _get_model_classes()
     with open(os.path.join(weights_dir, "config.json"), "r") as fh:
         cfg = json.load(fh)
     model_kwargs = {
@@ -156,7 +200,7 @@ def load_fast_proteinfer(weights_dir: str, device: torch.device, dtype: torch.dt
         if k in cfg
     }
     with torch.device("meta"):
-        model = FastProteInfer(**model_kwargs)
+        model = fast_proteinfer_cls(**model_kwargs)
     sd = load_file(os.path.join(weights_dir, "model.safetensors"), device=str(device))
     if dtype != torch.float32:
         sd = {k: (v.to(dtype=dtype) if torch.is_floating_point(v) else v) for k, v in sd.items()}
@@ -179,6 +223,8 @@ def parse_fasta(path, aa_vocab):
     """Returns descriptions, raw sequence-block (start, end) byte offsets, flat uint8
     residue codes, per-record cleaned lengths. Mirrors read_fasta + clean_amino_acid_sequence:
     upper-case, ambiguous->mapped, '*-.', whitespace and any other char dropped."""
+    import numpy as np
+
     lut = np.full(256, 255, dtype=np.uint8)
     for i, aa in enumerate(aa_vocab):
         lut[ord(aa)] = lut[ord(aa.lower())] = i
@@ -211,6 +257,8 @@ def parse_fasta(path, aa_vocab):
 
 def deduplicate_kept(keep, starts, lengths, flat):
     """Deduplicate identical cleaned sequences among kept indices; returns (unique_orig_indices, inv_for_keep)."""
+    import numpy as np
+
     seen = {}
     uniq_orig = []
     inv = np.empty(len(keep), dtype=np.int64)
@@ -281,6 +329,10 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+
     use_cuda = (not args.cpu) and torch.cuda.is_available()
     dev = torch.device("cuda:0" if use_cuda else "cpu")
     model_dtype = torch.float16 if use_cuda else torch.float32
