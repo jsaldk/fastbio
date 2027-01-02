@@ -105,6 +105,9 @@ extern "C" {
 
 pub struct Workspace {
     ptr: *mut UsaWsRaw,
+    m1_buf: Vec<i32>,
+    m2_buf: Vec<i32>,
+    dpair_buf: Vec<f32>,
 }
 
 unsafe impl Send for Workspace {}
@@ -113,7 +116,12 @@ impl Workspace {
     pub fn new() -> Self {
         let ptr = unsafe { usa_ws_new() };
         assert!(!ptr.is_null(), "usa_ws_new failed");
-        Self { ptr }
+        Self {
+            ptr,
+            m1_buf: Vec::new(),
+            m2_buf: Vec::new(),
+            dpair_buf: Vec::new(),
+        }
     }
 
     pub fn align_monomer(
@@ -123,17 +131,50 @@ impl Workspace {
         o: &UsaOpts,
         seed_invmap: Option<&[i32]>,
     ) -> AlignResult {
+        self.align_monomer_opt(a, b, o, seed_invmap, true)
+    }
+
+    pub fn align_monomer_compact(
+        &mut self,
+        a: &Chain,
+        b: &Chain,
+        o: &UsaOpts,
+        seed_invmap: Option<&[i32]>,
+    ) -> AlignResult {
+        self.align_monomer_opt(a, b, o, seed_invmap, false)
+    }
+
+    fn align_monomer_opt(
+        &mut self,
+        a: &Chain,
+        b: &Chain,
+        o: &UsaOpts,
+        seed_invmap: Option<&[i32]>,
+        keep_arrays: bool,
+    ) -> AlignResult {
         let ca = chain_raw(a);
         let cb = chain_raw(b);
         let cap = a.n.min(b.n) + 1;
-        let mut m1 = vec![0i32; cap];
-        let mut m2 = vec![0i32; cap];
-        let mut dpair = vec![0f32; cap];
-        let mut raw = empty_raw(&mut m1, &mut m2, &mut dpair);
+        if self.m1_buf.len() < cap {
+            self.m1_buf.resize(cap, 0);
+            self.m2_buf.resize(cap, 0);
+            self.dpair_buf.resize(cap, 0.0);
+        }
+        let mut raw = empty_raw(&mut self.m1_buf[..cap], &mut self.m2_buf[..cap], &mut self.dpair_buf[..cap]);
         let sp = seed_invmap.map(|s| s.as_ptr()).unwrap_or(std::ptr::null());
         let rc = unsafe { usa_align_monomer(self.ptr, &ca, &cb, o, sp, &mut raw) };
         debug_assert_eq!(rc, 0);
-        unpack_result(&raw, a, b, m1, m2, dpair)
+        let l_ali = raw.l_ali.max(0) as usize;
+        let (m1, m2, dpair) = if keep_arrays {
+            (
+                self.m1_buf[..=l_ali].to_vec(),
+                self.m2_buf[..=l_ali].to_vec(),
+                self.dpair_buf[..=l_ali].to_vec(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        unpack_result_slices(&raw, a, b, &self.m1_buf[..=l_ali], &self.m2_buf[..=l_ali], m1, m2, dpair)
     }
 
     pub fn score_fixed(
@@ -256,6 +297,47 @@ fn empty_raw(m1: &mut [i32], m2: &mut [i32], dpair: &mut [f32]) -> UsaResultRaw 
         m1: m1.as_mut_ptr(),
         m2: m2.as_mut_ptr(),
         dpair: dpair.as_mut_ptr(),
+    }
+}
+
+fn unpack_result_slices(
+    raw: &UsaResultRaw,
+    a: &Chain,
+    b: &Chain,
+    m1_s: &[i32],
+    m2_s: &[i32],
+    m1: Vec<i32>,
+    m2: Vec<i32>,
+    dpair: Vec<f32>,
+) -> AlignResult {
+    let l_ali = raw.l_ali.max(0) as usize;
+    let mut n_eq = 0usize;
+    for k in 1..=l_ali {
+        let i = m1_s[k] as usize;
+        let j = m2_s[k] as usize;
+        if i >= 1 && i <= a.n && j >= 1 && j <= b.n && a.seq[i] == b.seq[j] {
+            n_eq += 1;
+        }
+    }
+    AlignResult {
+        tm1: raw.tm1,
+        tm2: raw.tm2,
+        tm_ave: raw.tm_ave,
+        tm_fix: raw.tm_fix,
+        tm_d0: raw.tm_d0,
+        d0_1: raw.d0_1,
+        d0_2: raw.d0_2,
+        d0_ave: raw.d0_ave,
+        d0_fix_out: raw.d0_fix_out,
+        rmsd: raw.rmsd,
+        l_ali,
+        n_eq,
+        u: raw.u,
+        t: raw.t,
+        have_matrix: raw.have_matrix != 0,
+        m1,
+        m2,
+        dpair,
     }
 }
 
