@@ -40,6 +40,7 @@ pub struct Esm2Weights {
     pub final_ln_w_off: usize,
     pub final_ln_b_off: usize,
     pub layers: Vec<Esm2LayerOffsets>,
+    pub layer_byte_ranges: Vec<(usize, usize)>,
 }
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {
@@ -110,32 +111,58 @@ impl Esm2Weights {
         let num_tensors = read_u32(&mmap, 48) as usize;
         let table = parse_tensor_table(&mmap, num_tensors)?;
 
-        let get = |name: &str| -> Result<usize> {
+        let get_span = |name: &str| -> Result<(usize, usize)> {
             table
                 .get(name)
-                .map(|&(off, _)| off)
+                .copied()
                 .ok_or_else(|| anyhow!("Missing ESM2 tensor '{name}'"))
         };
+        let get = |name: &str| -> Result<usize> { Ok(get_span(name)?.0) };
 
         let embed_off = get("embed_tokens.weight")?;
         let final_ln_w_off = get("emb_layer_norm_after.weight")?;
         let final_ln_b_off = get("emb_layer_norm_after.bias")?;
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
+        let mut layer_byte_ranges = Vec::with_capacity(cfg.num_layers);
         for l in 0..cfg.num_layers {
+            let names = [
+                format!("layers.{l}.attn_ln.weight"),
+                format!("layers.{l}.attn_ln.bias"),
+                format!("layers.{l}.qkv.weight"),
+                format!("layers.{l}.qkv.bias"),
+                format!("layers.{l}.o_proj.weight"),
+                format!("layers.{l}.o_proj.bias"),
+                format!("layers.{l}.ffn_ln.weight"),
+                format!("layers.{l}.ffn_ln.bias"),
+                format!("layers.{l}.fc1.weight"),
+                format!("layers.{l}.fc1.bias"),
+                format!("layers.{l}.fc2.weight"),
+                format!("layers.{l}.fc2.bias"),
+            ];
+            let mut spans = [(0usize, 0usize); 12];
+            let mut lo = usize::MAX;
+            let mut hi = 0usize;
+            for (idx, nm) in names.iter().enumerate() {
+                let (off, len) = get_span(nm)?;
+                spans[idx] = (off, len);
+                lo = lo.min(off);
+                hi = hi.max(off + len);
+            }
+            layer_byte_ranges.push((lo, hi));
             layers.push(Esm2LayerOffsets {
-                attn_ln_w: get(&format!("layers.{l}.attn_ln.weight"))?,
-                attn_ln_b: get(&format!("layers.{l}.attn_ln.bias"))?,
-                qkv_w: get(&format!("layers.{l}.qkv.weight"))?,
-                qkv_b: get(&format!("layers.{l}.qkv.bias"))?,
-                o_w: get(&format!("layers.{l}.o_proj.weight"))?,
-                o_b: get(&format!("layers.{l}.o_proj.bias"))?,
-                ffn_ln_w: get(&format!("layers.{l}.ffn_ln.weight"))?,
-                ffn_ln_b: get(&format!("layers.{l}.ffn_ln.bias"))?,
-                fc1_w: get(&format!("layers.{l}.fc1.weight"))?,
-                fc1_b: get(&format!("layers.{l}.fc1.bias"))?,
-                fc2_w: get(&format!("layers.{l}.fc2.weight"))?,
-                fc2_b: get(&format!("layers.{l}.fc2.bias"))?,
+                attn_ln_w: spans[0].0,
+                attn_ln_b: spans[1].0,
+                qkv_w: spans[2].0,
+                qkv_b: spans[3].0,
+                o_w: spans[4].0,
+                o_b: spans[5].0,
+                ffn_ln_w: spans[6].0,
+                ffn_ln_b: spans[7].0,
+                fc1_w: spans[8].0,
+                fc1_b: spans[9].0,
+                fc2_w: spans[10].0,
+                fc2_b: spans[11].0,
             });
         }
 
@@ -146,6 +173,7 @@ impl Esm2Weights {
             final_ln_w_off,
             final_ln_b_off,
             layers,
+            layer_byte_ranges,
         })
     }
 
@@ -162,6 +190,27 @@ impl Esm2Weights {
     #[inline]
     pub fn u16_slice(&self, byte_off: usize, len: usize) -> &[u16] {
         bytemuck::cast_slice(&self.mmap[byte_off..byte_off + len * 2])
+    }
+
+    /// Release resident page-cache pages for a finished layer range to keep CPU RSS bounded.
+    pub fn release_range(&self, start_off: usize, end_off: usize) {
+        #[cfg(unix)]
+        {
+            let page_mask = !4095usize;
+            let start = (start_off + 4095) & page_mask;
+            let end = end_off.min(self.mmap.len()) & page_mask;
+            if end > start {
+                unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                        end - start,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (start_off, end_off);
     }
 }
 

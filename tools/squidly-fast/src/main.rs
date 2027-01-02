@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use squidly_fast::esm2::{parse_precision, Esm2Engine};
 use squidly_fast::fasta::read_fasta;
-use squidly_fast::squidly_head::{predict_ensemble, SquidlyPrediction};
+use squidly_fast::squidly_head::predict_ensemble_batch;
 use squidly_fast::weights::{Esm2Weights, SquidlyWeights};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -162,17 +162,12 @@ fn main() -> Result<()> {
 
     let t_head = Instant::now();
     let sq_w = squidly_w.as_ref().unwrap();
-    let mut preds: Vec<SquidlyPrediction> = Vec::with_capacity(records.len());
-    for (rec, emb) in records.iter().zip(embs.iter()) {
-        preds.push(predict_ensemble(
-            sq_w,
-            &rec.id,
-            emb,
-            rec.seq.len(),
-            cli.mean_prob,
-            cli.mean_var,
-        ));
-    }
+    let head_items: Vec<(&str, &[f32], usize)> = records
+        .iter()
+        .zip(embs.iter())
+        .map(|(rec, emb)| (rec.id.as_str(), emb.as_slice(), rec.seq.len()))
+        .collect();
+    let preds = predict_ensemble_batch(sq_w, &head_items, cli.mean_prob, cli.mean_var);
     let head_s = t_head.elapsed().as_secs_f64();
     let inf_s = esm_s + head_s;
     eprintln!(
